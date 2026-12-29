@@ -1,6 +1,6 @@
 # Build & distribution outputs
-build/
-dist/
+/build/
+/dist/
 *.AppImage
 *.zip
 *.exe
@@ -13,10 +13,10 @@ dist/
 *.ico
 
 # Runtime user data
-saves/
-scenarios/
-mods/
-settings.cfg
+/saves/
+/scenarios/
+/mods/
+/settings.cfg
 
 # Editor / OS / temporary files
 .vscode/
