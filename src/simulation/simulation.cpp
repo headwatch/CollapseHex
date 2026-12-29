@@ -130,18 +130,34 @@ void Simulation::new_game(const WorldGenConfig& cfg, NationId human_nation_id) {
 }
 
 bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
+    auto unique_div_ids = [](const std::vector<DivisionId>& src) {
+        std::vector<DivisionId> out;
+        out.reserve(src.size());
+        std::unordered_set<DivisionId> seen;
+        for (DivisionId id : src) {
+            if (seen.insert(id).second) out.push_back(id);
+        }
+        return out;
+    };
+
     switch (cmd.type) {
         case CommandType::CustomizeNation: {
-            NationId target = cmd.nation_id != 0 ? cmd.nation_id : issuer;
-            if (auto* nat = state_.find_nation(target)) {
+            if (issuer == kNeutralNation) return false;
+            if (cmd.nation_id != 0 && cmd.nation_id != issuer) return false;
+            if (!std::isfinite(cmd.color.r) || !std::isfinite(cmd.color.g) || !std::isfinite(cmd.color.b)) {
+                return false;
+            }
+            if (auto* nat = state_.find_nation(issuer)) {
                 std::string old_name = nat->name;
                 if (!cmd.text.empty()) {
                     nat->name = cmd.text.substr(0, 48);
                 }
-                nat->color = cmd.color;
+                nat->color.r = clamp_val(cmd.color.r, 0.0f, 1.0f);
+                nat->color.g = clamp_val(cmd.color.g, 0.0f, 1.0f);
+                nat->color.b = clamp_val(cmd.color.b, 0.0f, 1.0f);
                 nat->color.a = 1.0f;
                 if (state_.sim_time > 0.1f && old_name != nat->name) {
-                    state_.push_history(HistoryCategory::Diplomacy, target,
+                    state_.push_history(HistoryCategory::Diplomacy, issuer,
                                         "Переименование: " + old_name + " -> " + nat->name);
                 }
                 return true;
@@ -153,7 +169,7 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             if (cmd.target_tile < 0 || cmd.target_tile >= static_cast<TileId>(state_.tiles.size())) return false;
             if (state_.tiles[cmd.target_tile].biome == Biome::Water) return false;
             bool any = false;
-            for (DivisionId did : cmd.div_ids) {
+            for (DivisionId did : unique_div_ids(cmd.div_ids)) {
                 auto* d = state_.find_division(did);
                 if (!d || d->owner != issuer || d->embarked) continue;
                 d->merge_target_id = 0;
@@ -190,7 +206,7 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             if (line.empty()) return false;
 
             std::vector<Division*> divs;
-            for (DivisionId did : cmd.div_ids) {
+            for (DivisionId did : unique_div_ids(cmd.div_ids)) {
                 if (auto* d = state_.find_division(did)) {
                     if (d->owner == issuer && !d->embarked) divs.push_back(d);
                 }
@@ -245,7 +261,7 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             auto* anchor = state_.find_division(cmd.anchor_div_id);
             if (!anchor || anchor->owner != issuer || anchor->embarked) return false;
             bool any = false;
-            for (DivisionId did : cmd.div_ids) {
+            for (DivisionId did : unique_div_ids(cmd.div_ids)) {
                 if (did == anchor->id) continue;
                 auto* d = state_.find_division(did);
                 if (!d || d->owner != issuer || d->embarked) continue;
@@ -272,6 +288,10 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             if (cmd.div_ids.empty()) return false;
             auto* src = state_.find_division(cmd.div_ids[0]);
             if (!src || src->owner != issuer || src->embarked) return false;
+            if (!std::isfinite(cmd.split_light) || !std::isfinite(cmd.split_heavy) ||
+                cmd.split_light < 0.0f || cmd.split_heavy < 0.0f) {
+                return false;
+            }
             float sl = clamp_val(std::round(cmd.split_light), 0.0f, src->light_count);
             float sh = clamp_val(std::round(cmd.split_heavy), 0.0f, src->heavy_count);
             if ((sl < Division::kMinAliveUnits && sh < Division::kMinAliveUnits) ||
@@ -296,7 +316,7 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
         case CommandType::SplitByType: {
             bool any = false;
             std::vector<Division> spawned;
-            for (DivisionId did : cmd.div_ids) {
+            for (DivisionId did : unique_div_ids(cmd.div_ids)) {
                 auto* d = state_.find_division(did);
                 if (!d || d->owner != issuer || d->embarked) continue;
                 if (d->displayed_light() >= 1 && d->displayed_heavy() >= 1) {
@@ -319,7 +339,7 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
         case CommandType::EqualizeDivisions: {
             std::vector<Division*> divs;
             float sum_l = 0.0f, sum_h = 0.0f;
-            for (DivisionId did : cmd.div_ids) {
+            for (DivisionId did : unique_div_ids(cmd.div_ids)) {
                 auto* d = state_.find_division(did);
                 if (!d || d->owner != issuer || d->embarked || d->is_empty()) continue;
                 divs.push_back(d);
@@ -496,7 +516,7 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             if (clean.empty() && cmd.accept) return false;
 
             bool any = false;
-            for (DivisionId did : cmd.div_ids) {
+            for (DivisionId did : unique_div_ids(cmd.div_ids)) {
                 auto* d = state_.find_division(did);
                 if (!d || d->owner != issuer || d->embarked) continue;
                 d->merge_target_id = 0;
@@ -690,6 +710,10 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             auto* z = state_.find_zone(state_.tiles[au->home_tile].zone_id);
             if (!z || z->energy < kAirdropEnergyCost) return false;
 
+            if (!std::isfinite(cmd.metal_amount) || !std::isfinite(cmd.energy_amount) ||
+                cmd.metal_amount < 0.0f || cmd.energy_amount < 0.0f) {
+                return false;
+            }
             const float max_m = dst_has_ap ? kAirAirportCargoMetalPayload : kAirdropMetalPayload;
             const float max_e = dst_has_ap ? kAirAirportCargoEnergyPayload : kAirdropEnergyPayload;
             float want_m = (cmd.metal_amount > 0.0f) ? std::min(cmd.metal_amount, max_m) : max_m;
@@ -776,6 +800,10 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
                 ship->path.clear();
             }
 
+            if (!std::isfinite(cmd.metal_amount) || !std::isfinite(cmd.energy_amount) ||
+                cmd.metal_amount < 0.0f || cmd.energy_amount < 0.0f) {
+                return false;
+            }
             float want_m = (cmd.metal_amount > 0.0f) ? std::min(cmd.metal_amount, kNavalDropMetalPayload) : kNavalDropMetalPayload;
             float want_e = (cmd.energy_amount > 0.0f) ? std::min(cmd.energy_amount, kNavalDropEnergyPayload) : kNavalDropEnergyPayload;
             float send_m = std::min(want_m, src_z->metal);
@@ -1080,6 +1108,12 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
         case CommandType::SendTribute: {
             if (state_.rules.is_mechanic_disabled(MechanicFlag::DisableDiplomacy)) return false;
             if (cmd.target_nation == kNeutralNation || cmd.target_nation == issuer) return false;
+            if (!std::isfinite(cmd.metal_amount) || !std::isfinite(cmd.energy_amount) ||
+                cmd.metal_amount < 0.0f || cmd.energy_amount < 0.0f) {
+                return false;
+            }
+            const Nation* tgt = state_.find_nation(cmd.target_nation);
+            if (!tgt || !tgt->alive) return false;
             SupplyZone* src_z = state_.richest_zone(issuer);
             SupplyZone* dst_z = state_.richest_zone(cmd.target_nation);
             if (!src_z || !dst_z) return false;
@@ -1108,10 +1142,30 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             if (cmd.target_nation == kNeutralNation || cmd.target_nation == issuer) return false;
             const Nation* tgt = state_.find_nation(cmd.target_nation);
             if (!tgt || !tgt->alive) return false;
+            if (cmd.sub_type < static_cast<uint8_t>(ProposalType::MilitaryAccessOneWay) ||
+                cmd.sub_type > static_cast<uint8_t>(ProposalType::UltimatumTerritory)) {
+                return false;
+            }
+            if (!std::isfinite(cmd.metal_amount) || !std::isfinite(cmd.energy_amount) ||
+                !std::isfinite(cmd.duration) ||
+                cmd.metal_amount < 0.0f || cmd.energy_amount < 0.0f || cmd.duration < 0.0f) {
+                return false;
+            }
             auto pt = static_cast<ProposalType>(cmd.sub_type);
             if (pt == ProposalType::PeaceTreaty && !state_.diplomacy.are_at_war(issuer, cmd.target_nation)) return false;
             if (pt == ProposalType::Alliance && state_.diplomacy.are_at_war(issuer, cmd.target_nation)) return false;
-            if (pt == ProposalType::CallToArms && (!state_.diplomacy.are_allied(issuer, cmd.target_nation) || cmd.third_nation == kNeutralNation)) return false;
+            if (pt == ProposalType::CallToArms &&
+                (!state_.diplomacy.are_allied(issuer, cmd.target_nation) ||
+                 cmd.third_nation == kNeutralNation || cmd.third_nation == issuer ||
+                 cmd.third_nation == cmd.target_nation ||
+                 !state_.diplomacy.are_at_war(issuer, cmd.third_nation))) {
+                return false;
+            }
+            if (is_ultimatum_proposal(pt) &&
+                (state_.diplomacy.are_at_war(issuer, cmd.target_nation) ||
+                 !state_.diplomacy.can_declare_war(issuer, cmd.target_nation))) {
+                return false;
+            }
             if (pt == ProposalType::NonAggressionPact && !state_.diplomacy.can_propose_nap(issuer, cmd.target_nation)) return false;
             if (pt == ProposalType::MilitaryAccessOneWay && state_.diplomacy.has_access(issuer, cmd.target_nation)) return false;
             if (pt == ProposalType::MilitaryAccessMutual &&
@@ -1138,8 +1192,16 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             p.to = cmd.target_nation;
             p.type = pt;
             p.third_nation = cmd.third_nation;
-            p.metal = std::max(0.0f, cmd.metal_amount);
-            p.energy = std::max(0.0f, cmd.energy_amount);
+            if (pt == ProposalType::PeaceTreaty) {
+                const SupplyZone* src_z = state_.richest_zone(issuer);
+                float max_m = src_z ? std::max(0.0f, src_z->metal) : 0.0f;
+                float max_e = src_z ? std::max(0.0f, src_z->energy) : 0.0f;
+                p.metal = clamp_val(cmd.metal_amount, 0.0f, max_m);
+                p.energy = clamp_val(cmd.energy_amount, 0.0f, max_e);
+            } else {
+                p.metal = clamp_val(cmd.metal_amount, 0.0f, 10000.0f);
+                p.energy = clamp_val(cmd.energy_amount, 0.0f, 10000.0f);
+            }
             float def_nap = clamp_val(state_.rules.nap_duration_sec, 60.0f, 900.0f);
             float max_nap = std::max(900.0f, def_nap);
             p.duration = (cmd.duration > 1.0f) ? clamp_val(cmd.duration, 60.0f, max_nap) : def_nap;

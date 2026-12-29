@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace ch {
 
@@ -11,7 +12,13 @@ constexpr float kTwoPi = 6.28318530717958647692f;
 
 template <typename T>
 constexpr T clamp_val(T v, T lo, T hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
+    if constexpr (std::is_floating_point_v<T>) {
+        if (!(v >= lo)) return lo;
+        if (v > hi) return hi;
+        return v;
+    } else {
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
 }
 
 constexpr float lerp(float a, float b, float t) {

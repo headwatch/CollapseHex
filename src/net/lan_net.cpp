@@ -969,6 +969,8 @@ void LanHost::tick(float dt, Simulation& sim, bool game_started, const WorldGenC
         }
 
         if (c.full_reload_cd > 0.0f) c.full_reload_cd = std::max(0.0f, c.full_reload_cd - dt);
+        c.cmd_tokens = std::min(40.0f, c.cmd_tokens + dt * 25.0f);
+        c.diplo_tokens = std::min(5.0f, c.diplo_tokens + dt * 0.5f);
 
         bool closed = false;
         bool got_data = false;
@@ -987,6 +989,7 @@ void LanHost::tick(float dt, Simulation& sim, bool game_started, const WorldGenC
             while (pop_frame(c.rx_buf, mt, payload, invalid_frame)) {
                 ByteReader r(payload.data(), payload.size());
                 if (mt == MsgType::C2S_Hello) {
+                    if (!c.awaiting_hello) continue;
                     c.player_name = r.str().substr(0, 48);
                     std::string pw_hash = (r.remaining() > 0) ? r.str() : std::string{};
                     std::vector<std::pair<std::string, std::string>> client_mods;
@@ -1053,10 +1056,17 @@ void LanHost::tick(float dt, Simulation& sim, bool game_started, const WorldGenC
                         send_full_reload_to(c, sim);
                     }
                 } else if (mt == MsgType::C2S_SelectNation) {
+                    if (game_started) continue;
+                    if (c.cmd_tokens < 1.0f) continue;
+                    c.cmd_tokens -= 1.0f;
                     NationId want = r.u16();
                     std::string name = r.str();
                     Color4 col = r.color4();
-                    if (r.ok()) {
+                    if (r.ok() && std::isfinite(col.r) && std::isfinite(col.g) && std::isfinite(col.b)) {
+                        col.r = clamp_val(col.r, 0.0f, 1.0f);
+                        col.g = clamp_val(col.g, 0.0f, 1.0f);
+                        col.b = clamp_val(col.b, 0.0f, 1.0f);
+                        col.a = 1.0f;
                         if (want == 0) {
                             if (!c.is_spectator && c.nation_id != 0) {
                                 if (auto* old_n = sim.state().find_nation(c.nation_id)) {
@@ -1105,14 +1115,20 @@ void LanHost::tick(float dt, Simulation& sim, bool game_started, const WorldGenC
                         }
                     }
                 } else if (mt == MsgType::C2S_SetReady) {
+                    if (game_started) continue;
+                    if (c.cmd_tokens < 1.0f) continue;
+                    c.cmd_tokens -= 1.0f;
                     bool rdy = (r.u8() != 0);
                     if (r.ok()) {
                         c.is_ready = rdy;
                         lobby_dirty = true;
                     }
                 } else if (mt == MsgType::C2S_SetSpectator) {
+                    if (c.cmd_tokens < 1.0f) continue;
+                    c.cmd_tokens -= 1.0f;
                     bool spec = (r.u8() != 0);
                     if (r.ok()) {
+                        if (game_started && !spec) continue;
                         if (spec) {
                             if (c.nation_id != 0) {
                                 if (auto* old_n = sim.state().find_nation(c.nation_id)) {
@@ -1141,6 +1157,13 @@ void LanHost::tick(float dt, Simulation& sim, bool game_started, const WorldGenC
                     if (c.is_spectator || c.nation_id == 0) continue;
                     GameCommand cmd;
                     if (read_command(r, cmd)) {
+                        // In lobby only nation name/color customization is permitted.
+                        if (!game_started && cmd.type != CommandType::CustomizeNation) continue;
+                        if (c.cmd_tokens < 1.0f) continue;
+                        if (cmd.type == CommandType::SendProposal && c.diplo_tokens < 1.0f) continue;
+                        c.cmd_tokens -= 1.0f;
+                        if (cmd.type == CommandType::SendProposal) c.diplo_tokens -= 1.0f;
+                        if (cmd.type == CommandType::CustomizeNation) cmd.nation_id = c.nation_id;
                         if (sim.apply_command(cmd, c.nation_id)) {
                             snapshot_dirty_ = true;
                         }

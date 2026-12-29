@@ -51,6 +51,8 @@ struct ClientSlot {
     float close_timer = 0.0f;
     float idle_timer = 0.0f;
     float full_reload_cd = 0.0f;
+    float cmd_tokens = 40.0f;
+    float diplo_tokens = 5.0f;
     std::vector<uint8_t> rx_buf;
     std::vector<uint8_t> tx_buf;
 };

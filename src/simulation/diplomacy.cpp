@@ -22,6 +22,8 @@ float nation_power(const GameState& state, NationId id) {
 }
 
 void transfer_resources(GameState& state, NationId from, NationId to, float metal, float energy) {
+    if (!std::isfinite(metal)) metal = 0.0f;
+    if (!std::isfinite(energy)) energy = 0.0f;
     if (metal <= 0.0f && energy <= 0.0f) return;
     SupplyZone* src_z = state.richest_zone(from);
     SupplyZone* dst_z = state.richest_zone(to);
@@ -479,6 +481,7 @@ uint32_t DiplomacyState::add_proposal(GameState& state, DiploProposal p) {
             return existing.id;
         }
     }
+    if (proposals.size() >= 64) return 0;
     p.id = next_proposal_id++;
     if (p.expires_in <= 0.0f) p.expires_in = 45.0f;
     p.summary = build_summary(state, p);
@@ -773,12 +776,15 @@ AiEvalResult DiplomacyState::evaluate_ai_proposal(GameState& state, const DiploP
         case ProposalType::PeaceTreaty: {
             if (!are_at_war(p.from, p.to)) return AiEvalResult::Decline;
             // Willing to accept peace if losing, evenly matched with offer, or offered solid tribute
-            float score = (ratio - 0.85f) * 60.0f + p.metal * 0.45f + p.energy * 0.30f + rel * 0.25f;
+            const SupplyZone* src_z = state.richest_zone(p.from);
+            float actual_metal = (src_z && std::isfinite(p.metal)) ? clamp_val(p.metal, 0.0f, std::max(0.0f, src_z->metal)) : 0.0f;
+            float actual_energy = (src_z && std::isfinite(p.energy)) ? clamp_val(p.energy, 0.0f, std::max(0.0f, src_z->energy)) : 0.0f;
+            float score = (ratio - 0.85f) * 60.0f + actual_metal * 0.45f + actual_energy * 0.30f + rel * 0.25f;
             if (score >= 12.0f) {
                 apply_accepted_proposal(state, p);
                 return AiEvalResult::Accept;
             }
-            if (score >= -18.0f && p.metal < 60.0f) {
+            if (score >= -18.0f && actual_metal < 60.0f) {
                 // Counter-offer demanding tribute for peace!
                 DiploProposal counter;
                 counter.from = p.to;

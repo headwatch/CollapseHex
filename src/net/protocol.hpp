@@ -4,6 +4,8 @@
 #include "simulation/commands.hpp"
 #include "simulation/game_state.hpp"
 #include "simulation/save_load.hpp"
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -103,7 +105,9 @@ inline void write_command(ByteWriter& w, const GameCommand& c) {
 }
 
 inline bool read_command(ByteReader& r, GameCommand& c) {
-    c.type = static_cast<CommandType>(r.u8());
+    uint8_t raw_type = r.u8();
+    if (!r.ok() || raw_type < 1 || raw_type > 29) return false;
+    c.type = static_cast<CommandType>(raw_type);
     c.tile = r.i32();
     c.target_tile = r.i32();
     c.slot = r.i32();
@@ -115,12 +119,15 @@ inline bool read_command(ByteReader& r, GameCommand& c) {
     c.split_light = r.f32();
     c.split_heavy = r.f32();
     uint16_t dc = r.u16();
+    if (!r.ok() || dc > 512) return false;
     c.div_ids.resize(dc);
     for (uint16_t i = 0; i < dc; ++i) c.div_ids[i] = r.u32();
     uint16_t pc = r.u16();
+    if (!r.ok() || pc > 256) return false;
     c.path_tiles.resize(pc);
     for (uint16_t i = 0; i < pc; ++i) c.path_tiles[i] = r.i32();
     c.text = r.str();
+    if (c.text.size() > 128) c.text.resize(128);
     c.color = r.color4();
 
     c.target_nation = r.u16();
@@ -130,7 +137,19 @@ inline bool read_command(ByteReader& r, GameCommand& c) {
     c.energy_amount = r.f32();
     c.duration = r.f32();
     c.accept = (r.u8() != 0);
-    return r.ok();
+    if (!r.ok()) return false;
+    if (!std::isfinite(c.split_light) || !std::isfinite(c.split_heavy) ||
+        !std::isfinite(c.metal_amount) || !std::isfinite(c.energy_amount) ||
+        !std::isfinite(c.duration) ||
+        !std::isfinite(c.color.r) || !std::isfinite(c.color.g) ||
+        !std::isfinite(c.color.b) || !std::isfinite(c.color.a)) {
+        return false;
+    }
+    c.color.r = clamp_val(c.color.r, 0.0f, 1.0f);
+    c.color.g = clamp_val(c.color.g, 0.0f, 1.0f);
+    c.color.b = clamp_val(c.color.b, 0.0f, 1.0f);
+    c.color.a = 1.0f;
+    return true;
 }
 
 inline void write_lobby(ByteWriter& w, const LobbyState& ls) {

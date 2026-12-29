@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -4324,6 +4325,258 @@ static void test_division_zero_unit_elimination_and_clean_counts() {
     pass("Zero-unit & sub-unit division elimination, integer equalize/split, carrier detach & save cleanup");
 }
 
+static void test_multiplayer_anticheat_hardening() {
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    const float inf_v = std::numeric_limits<float>::infinity();
+
+    // 1. clamp_val is NaN-safe and clamps -Inf cleanly
+    CHECK(clamp_val(nan_v, 0.0f, 100.0f) == 0.0f);
+    CHECK(std::isfinite(clamp_val(nan_v, -5.0f, 10.0f)));
+    CHECK(clamp_val(-inf_v, 0.0f, 100.0f) == 0.0f);
+    CHECK(clamp_val(inf_v, 0.0f, 100.0f) == 100.0f);
+
+    // 2. Wire deserialization rejects NaN, Inf, invalid CommandType, and oversized vectors
+    {
+        GameCommand bad;
+        bad.type = CommandType::SplitDivision;
+        bad.split_light = nan_v;
+        net::ByteWriter w;
+        net::write_command(w, bad);
+        net::ByteReader r(w.data().data(), w.data().size());
+        GameCommand out;
+        CHECK(!net::read_command(r, out));
+    }
+    {
+        GameCommand bad;
+        bad.type = CommandType::SendTribute;
+        bad.metal_amount = inf_v;
+        net::ByteWriter w;
+        net::write_command(w, bad);
+        net::ByteReader r(w.data().data(), w.data().size());
+        GameCommand out;
+        CHECK(!net::read_command(r, out));
+    }
+    {
+        GameCommand bad;
+        bad.type = static_cast<CommandType>(99);
+        net::ByteWriter w;
+        net::write_command(w, bad);
+        net::ByteReader r(w.data().data(), w.data().size());
+        GameCommand out;
+        CHECK(!net::read_command(r, out));
+    }
+    {
+        net::ByteWriter w;
+        w.u8(static_cast<uint8_t>(CommandType::MoveDivisions));
+        w.i32(0); w.i32(0); w.i32(0); w.u8(0);
+        w.u32(0); w.u32(0); w.u32(0); w.u16(0);
+        w.f32(0.0f); w.f32(0.0f);
+        w.u16(600); // exceeds 512 div_ids cap
+        net::ByteReader r(w.data().data(), w.data().size());
+        GameCommand out;
+        CHECK(!net::read_command(r, out));
+    }
+
+    WorldGenConfig wcfg;
+    wcfg.freq_n = 6;
+    wcfg.num_nations = 4;
+    wcfg.seed = 9101ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+
+    TileId t1 = find_tile(st, 1, Biome::Water, false, true);
+    TileId t2 = find_tile(st, 2, Biome::Water, false, true);
+    CHECK(t1 != kInvalidTile && t2 != kInvalidTile);
+
+    // 3. EqualizeDivisions deduplicates div_ids (blocks infinite army dupe)
+    st.divisions.clear();
+    Division big;
+    big.id = st.next_div_id++;
+    big.owner = 1;
+    big.tile = t1;
+    big.light_count = 10.0f;
+    big.heavy_count = 6.0f;
+    Division small_d;
+    small_d.id = st.next_div_id++;
+    small_d.owner = 1;
+    small_d.tile = t1;
+    small_d.light_count = 2.0f;
+    small_d.heavy_count = 0.0f;
+    st.divisions.push_back(big);
+    st.divisions.push_back(small_d);
+
+    GameCommand eq;
+    eq.type = CommandType::EqualizeDivisions;
+    eq.div_ids = {big.id, big.id, big.id, small_d.id};
+    CHECK(sim.apply_command(eq, 1));
+    float total_l = 0.0f, total_h = 0.0f;
+    for (const auto& d : st.divisions) { total_l += d.light_count; total_h += d.heavy_count; }
+    CHECK(std::abs(total_l - 12.0f) < 0.01f);
+    CHECK(std::abs(total_h - 6.0f) < 0.01f);
+
+    // 4. Simulation rejects NaN in SplitDivision & SendTribute, and spoofing in CustomizeNation
+    GameCommand sp_nan;
+    sp_nan.type = CommandType::SplitDivision;
+    sp_nan.div_ids = {big.id};
+    sp_nan.split_light = nan_v;
+    CHECK(!sim.apply_command(sp_nan, 1));
+
+    GameCommand tr_nan;
+    tr_nan.type = CommandType::SendTribute;
+    tr_nan.target_nation = 2;
+    tr_nan.metal_amount = nan_v;
+    CHECK(!sim.apply_command(tr_nan, 1));
+
+    std::string orig_n2 = st.find_nation(2)->name;
+    GameCommand spoof;
+    spoof.type = CommandType::CustomizeNation;
+    spoof.nation_id = 2;
+    spoof.text = "Hacked";
+    spoof.color = Color4::from_hex(0x000000);
+    CHECK(!sim.apply_command(spoof, 1));
+    CHECK(st.find_nation(2)->name == orig_n2);
+
+    // 5. PeaceTreaty cannot bribe AI with fake metal sender does not own; invalid ProposalType rejected
+    GameCommand bad_prop;
+    bad_prop.type = CommandType::SendProposal;
+    bad_prop.target_nation = 2;
+    bad_prop.sub_type = 99;
+    CHECK(!sim.apply_command(bad_prop, 1));
+
+    CHECK(st.diplomacy.declare_war(st, 1, 2));
+    // Make nation 2 vastly stronger and nation 1 completely broke
+    st.find_nation(1)->tile_count = 1;
+    st.find_nation(1)->total_light = 1.0f;
+    st.find_nation(1)->total_heavy = 0.0f;
+    st.find_nation(2)->tile_count = 40;
+    st.find_nation(2)->total_light = 30.0f;
+    st.find_nation(2)->total_heavy = 20.0f;
+    for (auto& z : st.zones) {
+        if (z.nation_id == 1) { z.metal = 0.0f; z.energy = 0.0f; }
+    }
+    GameCommand fake_peace;
+    fake_peace.type = CommandType::SendProposal;
+    fake_peace.target_nation = 2;
+    fake_peace.sub_type = static_cast<uint8_t>(ProposalType::PeaceTreaty);
+    fake_peace.metal_amount = 100000.0f;
+    fake_peace.energy_amount = 100000.0f;
+    CHECK(sim.apply_command(fake_peace, 1));
+    CHECK(st.diplomacy.are_at_war(1, 2)); // AI must not accept fake money peace!
+
+    // 6. LanHost guards: lobby command lock, mid-game nation lock, one-way spectator, rate limit
+    Simulation hsim, csim1, csim2;
+    hsim.new_game(wcfg, 1);
+    csim1.new_game(wcfg, 1);
+    csim2.new_game(wcfg, 1);
+    hsim.state().find_nation(3)->controller = ControllerType::AI;
+    hsim.state().find_nation(4)->controller = ControllerType::AI;
+
+    net::LanHost host;
+    CHECK(host.start(28612, "AntiCheatRoom", 0));
+    host.set_host_nation(1);
+
+    net::LanClient cli1;
+    CHECK(cli1.connect_to("127.0.0.1", 28612, "Tester1"));
+    bool s1 = false, s2 = false, s3 = false;
+    for (int i = 0; i < 15; ++i) {
+        host.tick(0.01f, hsim, false, wcfg);
+        cli1.tick(0.01f, csim1, s1, s2, s3);
+    }
+    CHECK(cli1.is_connected());
+    NationId c1_nat = cli1.assigned_nation();
+    CHECK(c1_nat == 2);
+
+    // In lobby (!game_started): DeclareWar & BuildStructure are blocked; CustomizeNation is allowed
+    GameCommand lobby_war;
+    lobby_war.type = CommandType::DeclareWar;
+    lobby_war.target_nation = 3;
+    cli1.send_command(lobby_war);
+    GameCommand lobby_build;
+    lobby_build.type = CommandType::BuildStructure;
+    lobby_build.tile = find_tile(hsim.state(), c1_nat, Biome::Water, false, true);
+    lobby_build.sub_type = static_cast<uint8_t>(BuildingType::Mine);
+    cli1.send_command(lobby_build);
+    GameCommand lobby_ren;
+    lobby_ren.type = CommandType::CustomizeNation;
+    lobby_ren.nation_id = 1; // try spoofing host id: host forces cmd.nation_id = c.nation_id -> rejected or locked to c1_nat
+    lobby_ren.text = "LegitName";
+    lobby_ren.color = Color4::from_hex(0x22C55E);
+    cli1.send_command(lobby_ren);
+    for (int i = 0; i < 10; ++i) {
+        host.tick(0.01f, hsim, false, wcfg);
+        cli1.tick(0.01f, csim1, s1, s2, s3);
+    }
+    CHECK(!hsim.state().diplomacy.are_at_war(c1_nat, 3));
+    CHECK(hsim.state().find_nation(1)->name != "LegitName");
+    CHECK(hsim.state().find_nation(c1_nat)->name == "LegitName");
+    bool any_building = false;
+    for (const auto& t : hsim.state().tiles) {
+        if (t.owner != c1_nat) continue;
+        for (const auto& sl : t.slots) if (sl.type == BuildingType::Mine && !sl.operational) any_building = true;
+    }
+    CHECK(!any_building);
+
+    // Mid-game: C2S_SelectNation cannot switch to AI nation 3
+    host.broadcast_start(hsim, wcfg);
+    for (int i = 0; i < 5; ++i) {
+        host.tick(0.01f, hsim, true, wcfg);
+        cli1.tick(0.01f, csim1, s1, s2, s3);
+    }
+    cli1.send_select_nation(3, "Hijack", Color4::from_hex(0xEF4444));
+    for (int i = 0; i < 10; ++i) {
+        host.tick(0.01f, hsim, true, wcfg);
+        cli1.tick(0.01f, csim1, s1, s2, s3);
+    }
+    CHECK(cli1.assigned_nation() == c1_nat);
+    CHECK(hsim.state().find_nation(3)->controller == ControllerType::AI);
+
+    // Mid-game: voluntary resign to spectator succeeds, returning from spectator is blocked
+    cli1.send_set_spectator(true);
+    for (int i = 0; i < 10; ++i) {
+        host.tick(0.01f, hsim, true, wcfg);
+        cli1.tick(0.01f, csim1, s1, s2, s3);
+    }
+    CHECK(cli1.is_spectator());
+    cli1.send_set_spectator(false);
+    for (int i = 0; i < 10; ++i) {
+        host.tick(0.01f, hsim, true, wcfg);
+        cli1.tick(0.01f, csim1, s1, s2, s3);
+    }
+    CHECK(cli1.is_spectator());
+    CHECK(hsim.state().find_nation(3)->controller == ControllerType::AI);
+    cli1.disconnect();
+
+    // Rate limit: flooding 80 rapid CustomizeNation commands stops well below 80
+    net::LanClient cli2;
+    CHECK(cli2.connect_to("127.0.0.1", 28612, "Flooder"));
+    for (int i = 0; i < 15; ++i) {
+        host.tick(0.01f, hsim, true, wcfg);
+        cli2.tick(0.01f, csim2, s1, s2, s3);
+    }
+    CHECK(cli2.is_connected());
+    NationId c2_nat = cli2.assigned_nation();
+    CHECK(c2_nat != 0);
+    for (int i = 0; i < 80; ++i) {
+        GameCommand sp;
+        sp.type = CommandType::CustomizeNation;
+        sp.text = "Spam" + std::to_string(i);
+        sp.color = Color4::from_hex(0x3B82F6);
+        cli2.send_command(sp);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    host.tick(0.001f, hsim, true, wcfg);
+    host.tick(0.001f, hsim, true, wcfg);
+    const std::string& final_name = hsim.state().find_nation(c2_nat)->name;
+    CHECK(final_name.rfind("Spam", 0) == 0);
+    int applied_idx = std::atoi(final_name.c_str() + 4);
+    CHECK(applied_idx >= 30 && applied_idx < 45);
+
+    cli2.disconnect();
+    host.stop();
+    pass("Multiplayer anti-cheat hardening (NaN/Inf, dupe, spoofing, lobby lock, nation lock, rate limit)");
+}
+
 int main() {
     test_goldberg_geometry();
     test_world_gen();
@@ -4395,6 +4648,7 @@ int main() {
     test_world_gen_extremes_and_expanded_params();
     test_schema_v11_roundtrip_and_editor_generator_tab();
     test_division_zero_unit_elimination_and_clean_counts();
+    test_multiplayer_anticheat_hardening();
     std::printf("\nALL %d TESTS PASSED\n", g_passed);
     return 0;
 }
