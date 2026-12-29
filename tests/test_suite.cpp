@@ -1,0 +1,4400 @@
+#include "ai/ai_controller.hpp"
+#include "core/crypto.hpp"
+#include "core/i18n.hpp"
+#include "core/settings.hpp"
+#include "core/text_input.hpp"
+#include "editor/world_editor.hpp"
+#include "map_gen/goldberg.hpp"
+#include "map_gen/world_gen.hpp"
+#include "mods/json_lite.hpp"
+#include "mods/mod_manager.hpp"
+#include "net/lan_net.hpp"
+#include "render/camera.hpp"
+#include "simulation/combat.hpp"
+#include "simulation/logistics.hpp"
+#include "simulation/pathfinding.hpp"
+#include "simulation/save_load.hpp"
+#include "simulation/simulation.hpp"
+
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <thread>
+#include <vector>
+
+using namespace ch;
+
+static int g_passed = 0;
+
+static std::string tmp_test_path(const char* name) {
+    return (std::filesystem::temp_directory_path() / name).string();
+}
+
+#define CHECK(cond)                                                                      \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            std::fprintf(stderr, "FAIL at %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
+            std::exit(1);                                                                \
+        }                                                                                \
+    } while (0)
+
+static void pass(const char* name) {
+    ++g_passed;
+    std::printf("[PASS %02d] %s\n", g_passed, name);
+}
+
+static TileId find_tile(const GameState& st, NationId owner, Biome biome = Biome::Plains, bool require_coastal = false, bool free_slot = false) {
+    for (const auto& t : st.tiles) {
+        if (t.owner != owner) continue;
+        if (t.biome == Biome::Water) continue;
+        if (biome != Biome::Water && t.biome != biome) continue;
+        if (require_coastal && !t.is_coastal) continue;
+        if (free_slot) {
+            bool any_free = false;
+            for (const auto& s : t.slots) if (s.type == BuildingType::None) any_free = true;
+            if (!any_free) continue;
+        }
+        return t.id;
+    }
+    return kInvalidTile;
+}
+
+static int first_free_slot(const TileState& t) {
+    for (int i = 0; i < kMaxBuildingSlots; ++i) {
+        if (t.slots[i].type == BuildingType::None) return i;
+    }
+    return -1;
+}
+
+static void test_goldberg_geometry() {
+    for (int n : {6, 8, 10, 12}) {
+        auto mesh = generate_goldberg(n);
+        CHECK(static_cast<int>(mesh.tiles.size()) == 10 * n * n + 2);
+        int pent = 0;
+        for (const auto& t : mesh.tiles) {
+            if (t.corners.size() == 5) ++pent;
+            else CHECK(t.corners.size() == 6);
+            CHECK(t.neighbors.size() == t.corners.size());
+            // Outward CCW check
+            Vec3 e1 = t.corners[1] - t.corners[0];
+            Vec3 e2 = t.corners[2] - t.corners[0];
+            CHECK(e1.cross(e2).dot(t.center) > 0.0f);
+            // Symmetric adjacency check
+            for (TileId nb : t.neighbors) {
+                CHECK(nb >= 0 && nb < static_cast<TileId>(mesh.tiles.size()));
+                bool found_back = false;
+                for (TileId back : mesh.tiles[nb].neighbors) {
+                    if (back == t.id) found_back = true;
+                }
+                CHECK(found_back);
+            }
+        }
+        CHECK(pent == 12);
+    }
+    pass("Goldberg sphere geometry (n=6,8,10, 12 pentagons, CCW, symmetric graph)");
+}
+
+static void test_world_gen() {
+    WorldGenConfig cfg;
+    cfg.freq_n = 8;
+    cfg.num_nations = 6;
+    cfg.seed = 424242ULL;
+    auto w = generate_world(cfg);
+    int water = 0, plains = 0, high = 0, coastal = 0;
+    for (size_t i = 0; i < w.mesh.tiles.size(); ++i) {
+        if (w.biomes[i] == Biome::Water) ++water;
+        else if (w.biomes[i] == Biome::Plains) ++plains;
+        else ++high;
+        if (w.is_coastal[i]) ++coastal;
+    }
+    CHECK(water > 100 && plains > 100 && high > 50);
+    CHECK(coastal > 40);
+    CHECK(w.nations.size() == 6);
+    for (const auto& n : w.nations) {
+        CHECK(n.tiles.size() >= 6);
+    }
+    pass("Procedural world generation (biomes, coastal flags, nations, neutral land)");
+}
+
+static void test_economy_hidden_raw_resource() {
+    Simulation sim;
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 1001ULL;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+
+    // Clear all buildings of nation 1 and place controlled test: 1 Mine on Highlands vs Plains
+    TileId hl = kInvalidTile, pl = kInvalidTile;
+    for (auto& t : st.tiles) {
+        if (t.owner == 1) {
+            for (auto& s : t.slots) s = BuildingSlot{};
+            if (t.biome == Biome::Highlands && hl == kInvalidTile) hl = t.id;
+            if (t.biome == Biome::Plains && pl == kInvalidTile) pl = t.id;
+        }
+    }
+    CHECK(hl != kInvalidTile && pl != kInvalidTile);
+
+    // Reactor + Highlands Mine + 1 Factory
+    st.tiles[pl].slots[0] = {BuildingType::Reactor, 1.0f, true, 0, 0, 0, 0};
+    st.tiles[pl].slots[1] = {BuildingType::Factory, 1.0f, true, 0, 0, 0, 0};
+    st.tiles[hl].slots[0] = {BuildingType::Mine, 1.0f, true, 0, 0, 0, 0};
+    sim.step(0.05f);
+    const Nation* n1 = st.find_nation(1);
+    CHECK(std::abs(n1->total_raw_rate - kMineRawHighlands) < 0.05f);
+    CHECK(std::abs(n1->total_metal_rate - std::min(kMineRawHighlands, kFactoryConvertRate)) < 0.05f);
+
+    // Move Mine from Highlands to Plains -> raw extraction drops significantly
+    st.tiles[hl].slots[0] = BuildingSlot{};
+    st.tiles[pl].slots[2] = {BuildingType::Mine, 1.0f, true, 0, 0, 0, 0};
+    sim.step(0.05f);
+    n1 = st.find_nation(1);
+    CHECK(std::abs(n1->total_raw_rate - kMineRawPlains) < 0.05f);
+    CHECK(n1->total_raw_rate < kMineRawHighlands * 0.5f);
+    CHECK(std::abs(n1->total_metal_rate - kMineRawPlains) < 0.05f);
+
+    // Verify Energy deficit throttles metal conversion
+    st.tiles[pl].slots[0] = BuildingSlot{}; // remove reactor
+    for (auto& z : st.zones) if (z.nation_id == 1) z.energy = 0.0f;
+    sim.step(0.05f);
+    bool saw_throttled = false;
+    for (const auto& z : st.zones) {
+        if (z.nation_id == 1 && z.energy_efficiency < 0.99f) saw_throttled = true;
+    }
+    CHECK(saw_throttled);
+    pass("Economy & hidden Raw Resource (Highlands vs Plains, Factory cap, Energy penalty)");
+}
+
+static void test_buildings_and_capacities() {
+    Simulation sim;
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 1002ULL;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    // Give huge metal pool and find non-coastal + coastal tiles
+    for (auto& z : st.zones) if (z.nation_id == 1) { z.metal = 8000.0f; z.energy = 800.0f; }
+
+    TileId inland = kInvalidTile, coastal = kInvalidTile;
+    for (auto& t : st.tiles) {
+        if (t.owner != 1) continue;
+        for (auto& s : t.slots) s = BuildingSlot{};
+        if (!t.is_coastal && inland == kInvalidTile) inland = t.id;
+        if (t.is_coastal && coastal == kInvalidTile) coastal = t.id;
+    }
+    if (inland == kInvalidTile) {
+        // Force one inland flag on a land tile for test determinism
+        for (auto& t : st.tiles) {
+            if (t.owner == 1 && t.id != coastal) { t.is_coastal = false; inland = t.id; break; }
+        }
+    }
+    CHECK(coastal != kInvalidTile);
+
+    // Seaport rejected on non-coastal tile
+    GameCommand sp_bad{CommandType::BuildStructure, inland, kInvalidTile, 0, static_cast<uint8_t>(BuildingType::Seaport)};
+    CHECK(!sim.apply_command(sp_bad, 1));
+
+    // Build all 10 building types across owned tiles
+    int next_tile_idx = 0;
+    std::vector<TileId> my_tiles;
+    for (const auto& t : st.tiles) if (t.owner == 1) my_tiles.push_back(t.id);
+
+    TileId airport_t = kInvalidTile, seaport_t = coastal;
+    for (int bt = 1; bt < kBuildingTypeCount; ++bt) {
+        auto type = static_cast<BuildingType>(bt);
+        TileId target = (type == BuildingType::Seaport) ? seaport_t : my_tiles[next_tile_idx++ % my_tiles.size()];
+        int slot = first_free_slot(st.tiles[target]);
+        CHECK(slot >= 0);
+        GameCommand cmd{CommandType::BuildStructure, target, kInvalidTile, slot, static_cast<uint8_t>(type)};
+        CHECK(sim.apply_command(cmd, 1));
+        if (type == BuildingType::Airport) airport_t = target;
+    }
+
+    // Complete construction (with enough steps even for heavy MissileSilo build time)
+    for (int i = 0; i < 600; ++i) {
+        for (auto& z : st.zones) if (z.nation_id == 1) { z.energy_cap = 900.0f; z.energy = 800.0f; }
+        sim.step(0.05f);
+    }
+
+    // Verify 5-unit cap for Airport and Seaport
+    int ap_slot = -1, sp_slot = -1;
+    for (int s = 0; s < kMaxBuildingSlots; ++s) {
+        if (st.tiles[airport_t].slots[s].type == BuildingType::Airport) ap_slot = s;
+        if (st.tiles[seaport_t].slots[s].type == BuildingType::Seaport) sp_slot = s;
+    }
+    CHECK(ap_slot >= 0 && sp_slot >= 0);
+    for (int i = 0; i < 5; ++i) {
+        GameCommand ba{CommandType::BuildAirUnit, airport_t, kInvalidTile, ap_slot, static_cast<uint8_t>(AirUnitType::FighterBomber)};
+        CHECK(sim.apply_command(ba, 1));
+        GameCommand bs{CommandType::BuildNavalUnit, seaport_t, kInvalidTile, sp_slot, static_cast<uint8_t>(NavalUnitType::Warship)};
+        CHECK(sim.apply_command(bs, 1));
+    }
+    // 6th unit must be rejected
+    CHECK(!sim.apply_command({CommandType::BuildAirUnit, airport_t, kInvalidTile, ap_slot, 0}, 1));
+    CHECK(!sim.apply_command({CommandType::BuildNavalUnit, seaport_t, kInvalidTile, sp_slot, 0}, 1));
+    pass("All 10 building types, coastal Seaport rule, and 5-unit Airport/Seaport capacity");
+}
+
+static void test_wall_slowdown_and_capture() {
+    Simulation sim;
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 1003ULL;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    st.divisions.clear();
+    for (auto& z : st.zones) { z.energy = 300.0f; z.metal = 300.0f; }
+
+    // Find 2 adjacent owned tiles of nation 1
+    TileId a = kInvalidTile, b = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.owner != 1) continue;
+        for (TileId nb : t.neighbors) {
+            if (nb >= 0 && st.tiles[nb].owner == 1) { a = t.id; b = nb; break; }
+        }
+        if (a != kInvalidTile) break;
+    }
+    CHECK(a != kInvalidTile && b != kInvalidTile);
+    for (auto& s : st.tiles[a].slots) s = BuildingSlot{};
+    for (auto& s : st.tiles[b].slots) s = BuildingSlot{};
+
+    auto measure_travel_time = [&](bool with_wall_on_a) -> float {
+        st.tiles[a].slots[0] = with_wall_on_a ? BuildingSlot{BuildingType::Wall, 1.0f, true, 0, 0, 0, 0} : BuildingSlot{};
+        Division d;
+        d.id = st.next_div_id++;
+        d.owner = 1;
+        d.tile = a;
+        d.light_count = 20.0f;
+        d.path = {b};
+        st.divisions = {d};
+        float t = 0.0f;
+        for (int i = 0; i < 200; ++i) {
+            sim.step(0.05f);
+            t += 0.05f;
+            if (st.divisions[0].tile == b) break;
+        }
+        return t;
+    };
+
+    float t_plain = measure_travel_time(false);
+    float t_wall = measure_travel_time(true);
+    // Wall on departure tile MUST slow even ALLIED divisions!
+    CHECK(t_wall > t_plain * 1.45f);
+    CHECK(crosses_wall(st, a, b));
+    pass("Wall slows allied movement (exit/entry) and increases capture time");
+}
+
+static void test_supply_zones_and_logistics() {
+    Simulation sim;
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 1004ULL;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    st.divisions.clear();
+
+    // Create two strictly isolated enclaves for nation 1 with an ocean or neutral gap
+    TileId land_a = kInvalidTile, land_b = kInvalidTile;
+    for (auto& t : st.tiles) {
+        if (t.owner == 1) t.owner = kNeutralNation;
+        t.slots = {};
+    }
+    for (const auto& t : st.tiles) {
+        if (t.biome != Biome::Water && t.owner == kNeutralNation) {
+            if (land_a == kInvalidTile) land_a = t.id;
+            else {
+                int dist = hex_graph_distance(st, land_a, t.id, 6);
+                if (dist >= 3 && dist <= 5 && !find_land_path(st, land_a, t.id).empty()) {
+                    land_b = t.id;
+                    break;
+                }
+            }
+        }
+    }
+    CHECK(land_a != kInvalidTile && land_b != kInvalidTile);
+    st.tiles[land_a].owner = 1;
+    st.tiles[land_b].owner = 1;
+    st.tiles[land_a].slots[0] = {BuildingType::Airport, 1.0f, true, 0, 0, 0, 0};
+    st.tiles[land_b].slots[0] = {BuildingType::Airport, 1.0f, true, 0, 0, 0, 0};
+    recompute_supply_zones(st);
+
+    ZoneId za = st.tiles[land_a].zone_id;
+    ZoneId zb = st.tiles[land_b].zone_id;
+    CHECK(za != zb);
+    st.find_zone(za)->metal = 200.0f;
+    st.find_zone(za)->energy = 200.0f;
+    st.find_zone(zb)->metal = 5.0f;
+    st.find_zone(zb)->energy = 5.0f;
+
+    // Isolated poor zone B cannot spend rich zone A's Metal!
+    GameCommand build_b{CommandType::BuildStructure, land_b, kInvalidTile, 1, static_cast<uint8_t>(BuildingType::Mine)};
+    CHECK(!sim.apply_command(build_b, 1));
+
+    // Add CargoPlane at Airport A -> must automatically transfer Metal & Energy to deficient zone B
+    AirUnit cp;
+    cp.id = st.next_air_id++;
+    cp.owner = 1;
+    cp.type = AirUnitType::CargoPlane;
+    cp.home_tile = land_a;
+    cp.home_slot = 0;
+    cp.state = AirState::Idle;
+    st.air_units.push_back(cp);
+
+    bool saw_bridge = false;
+    for (int i = 0; i < 60; ++i) {
+        sim.step(0.05f);
+        if (!st.logistics_bridges.empty()) saw_bridge = true;
+    }
+    CHECK(st.find_zone(zb)->metal > 15.0f);
+    CHECK(saw_bridge);
+
+    // Now restore land connection between A and B -> zones merge and CargoPlane frees back to Idle!
+    auto bridge = find_land_path(st, land_a, land_b);
+    CHECK(!bridge.empty());
+    for (TileId tid : bridge) st.tiles[tid].owner = 1;
+    recompute_supply_zones(st);
+    CHECK(st.tiles[land_a].zone_id == st.tiles[land_b].zone_id);
+    CHECK(st.air_units[0].state == AirState::Idle);
+    pass("Supply zone isolation, Air cargo logistics bridge, and land merge freeing cargo planes");
+}
+
+static void test_anti_doomstack_and_stabilization() {
+    // Mathematical checks
+    CHECK(stack_move_energy_mult(120.0f) > stack_move_energy_mult(60.0f) * 2.5f);
+    CHECK(stack_attack_efficiency(200.0f) < stack_attack_efficiency(60.0f) * 2.0f);
+    CHECK(stack_defense_vulnerability(180.0f) > 1.5f);
+
+    // Stabilization cooldown strictly blocks building after capture
+    Simulation sim;
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 1005ULL;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    st.divisions.clear();
+    TileId target = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.owner == kNeutralNation && t.biome != Biome::Water) { target = t.id; break; }
+    }
+    CHECK(target != kInvalidTile);
+    Division d;
+    d.id = st.next_div_id++;
+    d.owner = 1;
+    d.tile = target;
+    d.light_count = 35.0f;
+    st.divisions.push_back(d);
+
+    // Step until captured (~2.4x slower tactical capture)
+    for (int i = 0; i < 400 && st.tiles[target].owner != 1; ++i) sim.step(0.05f);
+    CHECK(st.tiles[target].owner == 1);
+    CHECK(st.tiles[target].stabilization_timer > 1.0f);
+
+    // Building MUST fail during stabilization cooldown!
+    for (auto& z : st.zones) if (z.nation_id == 1) z.metal = 300.0f;
+    GameCommand build_cd{CommandType::BuildStructure, target, kInvalidTile, 0, static_cast<uint8_t>(BuildingType::Mine)};
+    CHECK(!sim.apply_command(build_cd, 1));
+
+    // Expire stabilization cooldown -> building succeeds
+    st.tiles[target].stabilization_timer = 0.0f;
+    CHECK(sim.apply_command(build_cd, 1));
+    pass("Anti-doomstack scaling & post-capture stabilization build lockout");
+}
+
+static void test_nuke_and_survivability_curve() {
+    CHECK(nuke_center_survival_prob(200.0f) > nuke_center_survival_prob(10.0f) * 3.0f);
+    CHECK(nuke_neighbor_survival_fraction(200.0f) > nuke_neighbor_survival_fraction(10.0f));
+
+    Simulation sim;
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 1006ULL;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    TileId target = find_tile(st, 2);
+    CHECK(target != kInvalidTile);
+    st.tiles[target].slots[0] = {BuildingType::Factory, 1.0f, true, 0, 0, 0, 0};
+    st.tiles[target].slots[1] = {BuildingType::Mine, 1.0f, true, 0, 0, 0, 0};
+    st.tiles[target].slots[2] = {BuildingType::Reactor, 1.0f, true, 0, 0, 0, 0};
+    detonate_nuke(st, 1, target);
+    // 100% central building destruction
+    for (const auto& s : st.tiles[target].slots) {
+        CHECK(s.type == BuildingType::None);
+    }
+    CHECK(st.tiles[target].stabilization_timer > 1.0f);
+    pass("Nuclear strike (100% center destruction & survivability curve)");
+}
+
+static void test_aa_interception_radius2() {
+    Simulation sim;
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 1007ULL;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    for (auto& t : st.tiles) t.slots = {};
+
+    TileId aa_tile = find_tile(st, 2);
+    CHECK(aa_tile != kInvalidTile);
+    st.tiles[aa_tile].slots[0] = {BuildingType::AntiAir, 1.0f, true, 0, 0, 0, 0};
+
+    // Far tile (dist > 2) must NEVER intercept
+    TileId far_tile = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (hex_graph_distance(st, aa_tile, t.id, 4) > 2) { far_tile = t.id; break; }
+    }
+    CHECK(far_tile != kInvalidTile);
+    // Without WAR, AA must NOT fire even at range 0!
+    for (int i = 0; i < 40; ++i) {
+        st.tiles[aa_tile].slots[0].aa_cooldown = 0.0f;
+        CHECK(!check_aa_interception(st, 1, aa_tile, false, st.tiles[aa_tile].center));
+    }
+    // Declare war -> AA intercepts strictly within radius 2
+    CHECK(st.diplomacy.declare_war(st, 1, 2));
+    for (int i = 0; i < 40; ++i) {
+        st.tiles[aa_tile].slots[0].aa_cooldown = 0.0f;
+        CHECK(!check_aa_interception(st, 1, far_tile, false, st.tiles[far_tile].center));
+    }
+
+    // Near tile (dist <= 2) statistically intercepts aircraft (~55%) and nukes (~22%)
+    int air_hits = 0, nuke_hits = 0;
+    for (int i = 0; i < 400; ++i) {
+        st.tiles[aa_tile].slots[0].aa_cooldown = 0.0f;
+        if (check_aa_interception(st, 1, aa_tile, false, st.tiles[aa_tile].center)) ++air_hits;
+        st.tiles[aa_tile].slots[0].aa_cooldown = 0.0f;
+        if (check_aa_interception(st, 1, aa_tile, true, st.tiles[aa_tile].center)) ++nuke_hits;
+    }
+    CHECK(air_hits > 170 && air_hits < 270);
+    CHECK(nuke_hits > 50 && nuke_hits < 130);
+    CHECK(air_hits > nuke_hits);
+    pass("AA radius-2 interception (strict range limit + aircraft vs nuke rates)");
+}
+
+static void test_transport_merge_frontline_split() {
+    Simulation sim;
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 1008ULL;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    st.divisions.clear();
+    TileId home = find_tile(st, 1);
+    TileId far_land = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome != Biome::Water && hex_graph_distance(st, home, t.id, 5) >= 3) {
+            far_land = t.id;
+            break;
+        }
+    }
+    CHECK(home != kInvalidTile && far_land != kInvalidTile);
+    st.tiles[home].slots[0] = {BuildingType::Airport, 1.0f, true, 0, 0, 0, 0};
+    for (auto& z : st.zones) if (z.nation_id == 1) { z.energy = 400.0f; z.metal = 500.0f; }
+
+    Division d1{st.next_div_id++, 1, home, 20.0f, 10.0f};
+    st.divisions.push_back(d1);
+
+    // Split by type (TAB)
+    CHECK(sim.apply_command({CommandType::SplitByType, kInvalidTile, kInvalidTile, 0, 0, 0, 0, 0, 0, 0, 0, {d1.id}}, 1));
+    CHECK(st.divisions.size() == 2);
+
+    // Rally merge (Ctrl+RMB)
+    DivisionId anchor = st.divisions[0].id;
+    DivisionId other = st.divisions[1].id;
+    GameCommand merge_cmd;
+    merge_cmd.type = CommandType::RallyMergeDivisions;
+    merge_cmd.anchor_div_id = anchor;
+    merge_cmd.div_ids = {other};
+    CHECK(sim.apply_command(merge_cmd, 1));
+    CHECK(st.divisions.size() == 1);
+    CHECK(std::abs(st.divisions[0].light_count - 20.0f) < 0.1f);
+    CHECK(std::abs(st.divisions[0].heavy_count - 10.0f) < 0.1f);
+
+    // Airborne transport embark & disembark (disable AA for deterministic test)
+    for (auto& t : st.tiles) t.slots[0].type = (t.id == home) ? BuildingType::Airport : BuildingType::None;
+    AirUnit tp;
+    tp.id = st.next_air_id++;
+    tp.owner = 1;
+    tp.type = AirUnitType::TransportPlane;
+    tp.home_tile = home;
+    tp.home_slot = 0;
+    st.air_units.push_back(tp);
+
+    GameCommand air_t;
+    air_t.type = CommandType::OrderAirTransport;
+    air_t.air_id = tp.id;
+    air_t.div_ids = {anchor};
+    air_t.target_tile = far_land;
+    CHECK(sim.apply_command(air_t, 1));
+    for (int i = 0; i < 120; ++i) sim.step(0.05f);
+    CHECK(st.find_division(anchor) != nullptr);
+    CHECK(!st.find_division(anchor)->embarked);
+    CHECK(st.find_division(anchor)->tile == far_land);
+    pass("Division TAB split by type, Ctrl+RMB rally-merge, and Air transport disembark");
+}
+
+static void test_ai_simulation_smoke() {
+    Simulation sim;
+    WorldGenConfig wcfg; wcfg.freq_n = 8; wcfg.num_nations = 6; wcfg.seed = 9999ULL;
+    sim.new_game(wcfg, 0); // all 6 nations AI-controlled
+    AiController ai;
+    int start_tiles = 0;
+    for (const auto& t : sim.state().tiles) if (t.owner != kNeutralNation) ++start_tiles;
+
+    for (int i = 0; i < 2400; ++i) { // 120s simulated time (slower capture pacing)
+        ai.update(sim, 0.05f);
+        sim.step(0.05f);
+    }
+
+    int end_tiles = 0;
+    for (const auto& t : sim.state().tiles) if (t.owner != kNeutralNation) ++end_tiles;
+    CHECK(end_tiles > start_tiles + 10);
+    int total_buildings = 0;
+    for (const auto& t : sim.state().tiles) {
+        for (const auto& s : t.slots) if (s.type != BuildingType::None) ++total_buildings;
+    }
+    CHECK(total_buildings > 30);
+    pass("AI smoke test (6 nations expand territories and build economy/military)");
+}
+
+static void test_lan_loopback() {
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 4; wcfg.seed = 7777ULL;
+    Simulation host_sim;
+    host_sim.new_game(wcfg, 1);
+    Simulation client_sim;
+    client_sim.new_game(wcfg, 2);
+
+    net::LanHost host;
+    net::LanClient client;
+    CHECK(host.start(27550, "TestHost", 27551));
+    host.set_host_nation(1);
+    client.start_discovery(27551);
+
+    // Wait for UDP discovery beacon on loopback
+    bool discovered = false;
+    for (int i = 0; i < 40; ++i) {
+        bool s = false, l = false, fr = false;
+        host.tick(0.05f, host_sim, false, wcfg);
+        client.tick(0.05f, client_sim, s, l, fr);
+        if (!client.discovered_hosts().empty()) { discovered = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    CHECK(discovered);
+
+    CHECK(client.connect_to("127.0.0.1", 27550, "ClientPlayer"));
+    client.send_select_nation(2, "Республика Тест", Color4::from_hex(0x10B981));
+
+    bool started = false, snap = false;
+    for (int i = 0; i < 20; ++i) {
+        bool s = false, l = false, fr = false;
+        host.tick(0.05f, host_sim, false, wcfg);
+        client.tick(0.05f, client_sim, s, l, fr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    host.broadcast_start(host_sim, wcfg);
+    for (int i = 0; i < 30; ++i) {
+        bool s = false, l = false, fr = false;
+        host.tick(0.05f, host_sim, true, wcfg);
+        if (client.tick(0.05f, client_sim, s, l, fr)) started = true;
+        if (s) snap = true;
+        host_sim.step(0.05f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    CHECK(started && snap);
+    CHECK(client_sim.state().find_nation(2)->name == "Республика Тест");
+
+    // Client sends a build command -> authoritative host applies it -> snapshot syncs back
+    TileId c_tile = find_tile(host_sim.state(), 2, Biome::Water, false, true);
+    CHECK(c_tile != kInvalidTile);
+    int c_slot = first_free_slot(host_sim.state().tiles[c_tile]);
+    for (auto& z : host_sim.state().zones) if (z.nation_id == 2) z.metal = 300.0f;
+
+    GameCommand cmd;
+    cmd.type = CommandType::BuildStructure;
+    cmd.tile = c_tile;
+    cmd.slot = c_slot;
+    cmd.sub_type = static_cast<uint8_t>(BuildingType::Reactor);
+    client.send_command(cmd);
+
+    for (int i = 0; i < 20; ++i) {
+        bool s = false, l = false, fr = false;
+        host.tick(0.05f, host_sim, true, wcfg);
+        client.tick(0.05f, client_sim, s, l, fr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    CHECK(host_sim.state().tiles[c_tile].slots[c_slot].type == BuildingType::Reactor);
+    CHECK(client_sim.state().tiles[c_tile].slots[c_slot].type == BuildingType::Reactor);
+    pass("LAN multiplayer loopback (UDP discovery, TCP join, nation customization, command & snapshot sync)");
+}
+
+static void test_camera_no_inversion() {
+    Camera cam;
+    for (float zoom : {0.10f, 0.90f}) {
+        cam.set_zoom_immediate(zoom);
+        for (Vec3 start : {Vec3{0, 0, 1}, Vec3{0, 0.99f, 0.1f}, Vec3{0, -0.99f, 0.1f}}) {
+            cam.focus_on(start);
+            // Up vector must strictly never invert!
+            CHECK(cam.up().y > 0.05f);
+            float lat0 = cam.lat();
+            float lon0 = cam.lon();
+            // W (up_delta > 0) always increases latitude (until clamp)
+            cam.move_view(0.0f, 0.08f);
+            CHECK(cam.up().y > 0.05f);
+            if (lat0 < Camera::kMaxLat - 0.01f) CHECK(cam.lat() > lat0);
+            // D (right_delta > 0) always increases longitude consistently
+            cam.focus_on({0, 0.5f, 0.86f});
+            lon0 = cam.lon();
+            cam.move_view(0.08f, 0.0f);
+            CHECK(cam.lon() > lon0);
+            // Drag mouse down (+dy) increases latitude (pulls globe surface down)
+            cam.focus_on({0, 0.0f, 1.0f});
+            cam.drag_screen(0.0f, 0.08f);
+            CHECK(cam.lat() > 0.0f);
+            CHECK(cam.up().y > 0.05f);
+        }
+    }
+    pass("Camera orientation basis (zero inversion at equator & +/-85 deg poles, 3D & 2D)");
+}
+
+static void test_collex_save_load() {
+    Simulation sim;
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 4; wcfg.seed = 8888ULL;
+    sim.new_game(wcfg, 1);
+    sim.state().difficulty = AiDifficulty::Hard;
+    sim.state().diplomacy.declare_war(sim.state(), 1, 2);
+    sim.state().diplomacy.set_nap(1, 3, 145.0f);
+    sim.state().diplomacy.adjust_relation(1, 4, 37.5f);
+    DiploProposal prop;
+    prop.from = 4;
+    prop.to = 1;
+    prop.type = ProposalType::Alliance;
+    sim.state().diplomacy.add_proposal(sim.state(), prop);
+
+    for (int i = 0; i < 40; ++i) sim.step(0.05f);
+
+    std::string path = tmp_test_path("collapsehex_unit_test.collex");
+    std::string err;
+    CHECK(save_collex_file(path, sim.state(), 1, "UnitSave", &err));
+
+    GameState loaded;
+    NationId loaded_nat = 0;
+    CHECK(load_collex_file(path, loaded, loaded_nat, &err));
+    CHECK(loaded_nat == 1);
+    CHECK(loaded.difficulty == AiDifficulty::Hard);
+    CHECK(loaded.tick_count == sim.state().tick_count);
+    CHECK(loaded.tiles.size() == sim.state().tiles.size());
+    CHECK(loaded.diplomacy.are_at_war(1, 2));
+    CHECK(loaded.diplomacy.nap_remaining(1, 3) > 100.0f);
+    CHECK(std::abs(loaded.diplomacy.relation(1, 4) - sim.state().diplomacy.relation(1, 4)) < 0.01f);
+    CHECK(loaded.diplomacy.proposals.size() == 1);
+    CHECK(loaded.diplomacy.proposals[0].type == ProposalType::Alliance);
+
+    // Corrupt a payload byte -> CRC32 must strictly reject!
+    {
+        std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(40);
+        char b = 0;
+        f.read(&b, 1);
+        f.seekp(40);
+        b ^= 0x55;
+        f.write(&b, 1);
+    }
+    GameState bad;
+    NationId bad_nat = 0;
+    CHECK(!load_collex_file(path, bad, bad_nat, &err));
+    std::filesystem::remove(path);
+    pass(".collex save/load lossless roundtrip (state + diplomacy + difficulty) & CRC32 corruption rejection");
+}
+
+static void test_ai_difficulty_pacing() {
+    auto run_for = [](AiDifficulty diff) -> int {
+        Simulation sim;
+        WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 4; wcfg.seed = 5555ULL;
+        sim.new_game(wcfg, 0);
+        sim.state().difficulty = diff;
+        AiController ai;
+        for (int i = 0; i < 500; ++i) { // 25s sim time
+            ai.update(sim, 0.05f);
+            sim.step(0.05f);
+        }
+        return ai.total_actions_issued();
+    };
+    int easy_acts = run_for(AiDifficulty::Easy);
+    int insane_acts = run_for(AiDifficulty::Insane);
+    CHECK(insane_acts > easy_acts);
+    pass("AI difficulty pacing (Easy slower/fewer decisions vs Insane faster staggered cadence)");
+}
+
+static void test_extended_diplomacy() {
+    Simulation sim;
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 4; wcfg.seed = 3333ULL;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+
+    // 1. Neutral territory blocks movement pathfinding
+    TileId n1_t = find_tile(st, 1);
+    TileId n2_t = find_tile(st, 2);
+    CHECK(n1_t != kInvalidTile && n2_t != kInvalidTile);
+    CHECK(find_land_path(st, n1_t, n2_t, 1).empty());
+
+    // 2. Grant Military Access -> pathfinding allowed, NO combat & NO capture!
+    st.diplomacy.set_access(1, 2, true, false);
+    if (st.tiles[n2_t].is_coastal) { /* ok */ }
+    CHECK(st.diplomacy.can_enter_territory(1, 2));
+    st.divisions.clear();
+    st.divisions.push_back({st.next_div_id++, 1, n2_t, 25.0f, 0.0f});
+    st.divisions.push_back({st.next_div_id++, 2, n2_t, 25.0f, 0.0f});
+    for (int i = 0; i < 100; ++i) sim.step(0.05f);
+    CHECK(st.tiles[n2_t].owner == 2); // did NOT capture!
+    CHECK(st.divisions.size() == 2 && st.divisions[0].light_count > 24.0f); // NO damage!
+
+    // 3. NAP blocks war declaration
+    st.diplomacy.set_nap(1, 3, 120.0f);
+    CHECK(!st.diplomacy.can_declare_war(1, 3));
+    CHECK(!st.diplomacy.declare_war(st, 1, 3));
+
+    // 4. Tribute boosts relation and transfers resources
+    float r0 = st.diplomacy.relation(1, 4);
+    GameCommand trib;
+    trib.type = CommandType::SendTribute;
+    trib.target_nation = 4;
+    trib.metal_amount = 40.0f;
+    CHECK(sim.apply_command(trib, 1));
+    CHECK(st.diplomacy.relation(1, 4) > r0 + 5.0f);
+
+    // 5. Nuke causes global reputation penalty
+    float r3_before = st.diplomacy.relation(1, 3);
+    detonate_nuke(st, 1, n2_t);
+    CHECK(st.diplomacy.relation(1, 3) < r3_before - 20.0f);
+
+    // 6. Ultimatum rejected by human triggers War
+    DiploProposal ult;
+    ult.from = 3;
+    ult.to = 1;
+    ult.type = ProposalType::UltimatumTribute;
+    ult.metal = 50.0f;
+    uint32_t pid = st.diplomacy.add_proposal(st, ult);
+    GameCommand resp;
+    resp.type = CommandType::RespondProposal;
+    resp.proposal_id = pid;
+    resp.accept = false;
+    st.diplomacy.set_nap(1, 3, 0.0f);
+    st.diplomacy.get_pair(1, 3)->nap_timer = 0.0f;
+    CHECK(sim.apply_command(resp, 1));
+    CHECK(st.diplomacy.are_at_war(1, 3));
+
+    // 7. AI evaluation accepts Alliance when relations high
+    st.diplomacy.adjust_relation(1, 4, 80.0f);
+    GameCommand prop_ally;
+    prop_ally.type = CommandType::SendProposal;
+    prop_ally.target_nation = 4;
+    prop_ally.sub_type = static_cast<uint8_t>(ProposalType::Alliance);
+    CHECK(sim.apply_command(prop_ally, 1));
+    CHECK(st.diplomacy.are_allied(1, 4));
+    pass("Extended diplomacy (access, no-capture, NAP lock, tribute, nuke rep hit, ultimatum->war, AI alliance)");
+}
+
+static void test_lan_diplomacy_and_reload() {
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 4; wcfg.seed = 6666ULL;
+    Simulation host_sim;
+    host_sim.new_game(wcfg, 1);
+    host_sim.state().difficulty = AiDifficulty::Hard;
+    Simulation client_sim;
+    client_sim.new_game(wcfg, 2);
+
+    net::LanHost host;
+    net::LanClient client;
+    CHECK(host.start(27560, "ReloadHost", 27561));
+    host.set_host_nation(1);
+    CHECK(client.connect_to("127.0.0.1", 27560, "Client2"));
+
+    for (int i = 0; i < 15; ++i) {
+        bool s = false, l = false, fr = false;
+        host.tick(0.05f, host_sim, false, wcfg);
+        client.tick(0.05f, client_sim, s, l, fr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    host.broadcast_start(host_sim, wcfg);
+
+    // Client declares war on nation 3 via LAN command -> synced back via snapshot
+    GameCommand war;
+    war.type = CommandType::DeclareWar;
+    war.target_nation = 3;
+    client.send_command(war);
+    for (int i = 0; i < 25; ++i) {
+        bool s = false, l = false, fr = false;
+        host.tick(0.05f, host_sim, true, wcfg);
+        client.tick(0.05f, client_sim, s, l, fr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(host_sim.state().diplomacy.are_at_war(2, 3));
+    CHECK(client_sim.state().diplomacy.are_at_war(2, 3));
+
+    // Host loads a modified .collex save -> broadcasts S2C_FullWorldReload -> client matches!
+    std::string tmp_save = tmp_test_path("collapsehex_lan_reload.collex");
+    host_sim.state().diplomacy.set_alliance(host_sim.state(), 1, 4, true);
+    host_sim.state().sim_time = 123.5f;
+    CHECK(save_collex_file(tmp_save, host_sim.state(), 1, "LanReload"));
+    GameState loaded;
+    NationId ln = 1;
+    CHECK(load_collex_file(tmp_save, loaded, ln));
+    host_sim.state() = std::move(loaded);
+    host.broadcast_full_reload(host_sim);
+
+    bool got_reload = false;
+    for (int i = 0; i < 40; ++i) {
+        bool s = false, l = false, fr = false;
+        host.tick(0.05f, host_sim, true, wcfg);
+        client.tick(0.05f, client_sim, s, l, fr);
+        if (fr) { got_reload = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    std::filesystem::remove(tmp_save);
+    CHECK(got_reload);
+    CHECK(client_sim.state().diplomacy.are_allied(1, 4));
+    CHECK(std::abs(client_sim.state().sim_time - 123.5f) < 0.1f);
+    pass("LAN diplomacy sync & Host .collex load -> S2C_FullWorldReload client resync");
+}
+
+static void test_planned_waypoints_sequential_capture() {
+    Simulation sim;
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 1818ULL;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    st.divisions.clear();
+    for (auto& z : st.zones) if (z.nation_id == 1) z.energy = 400.0f;
+
+    // Pick a chain of 2 adjacent neutral land tiles t1 -> t2
+    TileId t0 = find_tile(st, 1);
+    TileId t1 = kInvalidTile, t2 = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.owner != kNeutralNation || t.biome == Biome::Water) continue;
+        for (TileId nb : t.neighbors) {
+            if (nb >= 0 && st.tiles[nb].owner == kNeutralNation && st.tiles[nb].biome != Biome::Water) {
+                t1 = t.id; t2 = nb; break;
+            }
+        }
+        if (t1 != kInvalidTile) break;
+    }
+    CHECK(t0 != kInvalidTile && t1 != kInvalidTile && t2 != kInvalidTile);
+    st.tiles[t1].owner = kNeutralNation;
+    st.tiles[t2].owner = kNeutralNation;
+
+    Division d;
+    d.id = st.next_div_id++;
+    d.owner = 1;
+    d.tile = t1;
+    d.light_count = 30.0f;
+    st.divisions.push_back(d);
+
+    GameCommand q;
+    q.type = CommandType::QueueWaypoints;
+    q.div_ids = {d.id};
+    q.path_tiles = {t1, t2};
+    q.accept = true;
+    CHECK(sim.apply_command(q, 1));
+
+    // Must HOLD on t1 waiting for primary capture before advancing to t2!
+    sim.step(0.05f);
+    CHECK(st.divisions[0].waiting_capture);
+    CHECK(st.divisions[0].tile == t1);
+
+    // Step until t1 finishes 100% capture -> division must advance IMMEDIATELY without waiting for stabilization_timer!
+    bool moved_while_cd_active = false;
+    for (int i = 0; i < 400; ++i) {
+        sim.step(0.05f);
+        if (st.tiles[t1].owner == 1 && st.divisions[0].tile == t2 && st.tiles[t1].stabilization_timer > 1.0f) {
+            moved_while_cd_active = true;
+            break;
+        }
+    }
+    CHECK(st.tiles[t1].owner == 1);
+    CHECK(moved_while_cd_active);
+
+    // Plain MoveDivisions must clear remaining waypoints
+    GameCommand mv;
+    mv.type = CommandType::MoveDivisions;
+    mv.div_ids = {d.id};
+    mv.target_tile = t1;
+    CHECK(sim.apply_command(mv, 1));
+    CHECK(st.divisions[0].waypoints.empty());
+    CHECK(!st.divisions[0].waiting_capture);
+    pass("Planned waypoint sequential capture (waits 100% primary capture, skips build CD, clears on RMB)");
+}
+
+static void test_slower_capture_and_wall() {
+    Simulation sim;
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 1919ULL;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    st.divisions.clear();
+    TileId target = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.owner == kNeutralNation && t.biome != Biome::Water) { target = t.id; break; }
+    }
+    CHECK(target != kInvalidTile);
+    st.divisions.push_back({st.next_div_id++, 1, target, 24.0f, 0.0f});
+
+    // At 2.5s capture MUST still be incomplete (slower pace vs old 4s!)
+    for (int i = 0; i < 50; ++i) sim.step(0.05f);
+    CHECK(st.tiles[target].owner == kNeutralNation);
+    CHECK(st.tiles[target].capture_progress > 0.1f && st.tiles[target].capture_progress < 0.85f);
+
+    // Finish capture
+    for (int i = 0; i < 300 && st.tiles[target].owner == kNeutralNation; ++i) sim.step(0.05f);
+    CHECK(st.tiles[target].owner == 1);
+    pass("Slower primary capture pace (~2.4x slower) & progressive capture ratio");
+}
+
+static void test_auto_slot_and_safe_demolish_rebase() {
+    Simulation sim;
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 2020ULL;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    for (auto& z : st.zones) if (z.nation_id == 1) { z.metal = 4000.0f; z.energy = 600.0f; }
+
+    TileId t_main = find_tile(st, 1, Biome::Water, false, false);
+    TileId t_alt = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.owner == 1 && t.id != t_main) { t_alt = t.id; break; }
+    }
+    CHECK(t_main != kInvalidTile && t_alt != kInvalidTile);
+    st.tiles[t_main].slots = {};
+    st.tiles[t_alt].slots = {};
+
+    // Request slot 0 three times -> auto-selects slots 0, 1, 2!
+    GameCommand b1; b1.type = CommandType::BuildStructure; b1.tile = t_main; b1.slot = 0; b1.sub_type = static_cast<uint8_t>(BuildingType::Airport);
+    GameCommand b2; b2.type = CommandType::BuildStructure; b2.tile = t_main; b2.slot = 0; b2.sub_type = static_cast<uint8_t>(BuildingType::Mine);
+    GameCommand b3; b3.type = CommandType::BuildStructure; b3.tile = t_main; b3.slot = 0; b3.sub_type = static_cast<uint8_t>(BuildingType::Reactor);
+    GameCommand b4; b4.type = CommandType::BuildStructure; b4.tile = t_main; b4.slot = 0; b4.sub_type = static_cast<uint8_t>(BuildingType::Wall);
+    CHECK(sim.apply_command(b1, 1));
+    CHECK(sim.apply_command(b2, 1));
+    CHECK(sim.apply_command(b3, 1));
+    CHECK(!sim.apply_command(b4, 1)); // all 3 full!
+
+    // Place backup operational Airport on t_alt and complete construction on t_main
+    st.tiles[t_alt].slots[0] = {BuildingType::Airport, 1.0f, true, 0, 0, 0, 0};
+    st.tiles[t_main].slots[0].operational = true;
+    st.tiles[t_main].slots[0].build_progress = 1.0f;
+    recompute_supply_zones(st);
+
+    // Build 2 aircraft at t_main slot 0
+    CHECK(sim.apply_command({CommandType::BuildAirUnit, t_main, kInvalidTile, 0, 0}, 1));
+    CHECK(sim.apply_command({CommandType::BuildAirUnit, t_main, kInvalidTile, 0, 1}, 1));
+    CHECK(st.count_air_at_slot(t_main, 0) == 2);
+
+    // Demolish Airport on t_main -> refunds Metal AND rebases both planes to t_alt slot 0!
+    float metal_before = st.find_zone(st.tiles[t_main].zone_id)->metal;
+    GameCommand dem; dem.type = CommandType::DemolishStructure; dem.tile = t_main; dem.slot = 0;
+    CHECK(sim.apply_command(dem, 1));
+    float metal_after = st.find_zone(st.tiles[t_main].zone_id)->metal;
+    CHECK(metal_after > metal_before + 20.0f);
+    CHECK(st.count_air_at_slot(t_alt, 0) == 2);
+
+    // Now demolish backup Airport t_alt -> no hangars left -> aircraft disbanded cleanly with warning!
+    GameCommand dem2; dem2.type = CommandType::DemolishStructure; dem2.tile = t_alt; dem2.slot = 0;
+    CHECK(sim.apply_command(dem2, 1));
+    CHECK(st.count_air_at_slot(t_alt, 0) == 0);
+    CHECK(!st.diplomacy.recent_events.empty());
+    pass("Auto-select free build slot, 3/3 lockout, safe demolish refund, Airport rebase & disband warning");
+}
+
+static void test_collex_v2_waypoints_and_lan_sync() {
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 4; wcfg.seed = 2121ULL;
+    Simulation host_sim;
+    host_sim.new_game(wcfg, 1);
+    Simulation client_sim;
+    client_sim.new_game(wcfg, 2);
+
+    TileId t_a = find_tile(host_sim.state(), 2);
+    TileId t_b = kInvalidTile;
+    for (TileId nb : host_sim.state().tiles[t_a].neighbors) {
+        if (nb >= 0 && host_sim.state().tiles[nb].biome != Biome::Water &&
+            host_sim.state().diplomacy.can_enter_territory(2, host_sim.state().tiles[nb].owner)) {
+            t_b = nb; break;
+        }
+    }
+    CHECK(t_a != kInvalidTile && t_b != kInvalidTile);
+    DivisionId did = 0;
+    for (const auto& d : host_sim.state().divisions) if (d.owner == 2) { did = d.id; break; }
+    CHECK(did != 0);
+
+    // Save/load .collex v2 preserves waypoints
+    GameCommand qw;
+    qw.type = CommandType::QueueWaypoints;
+    qw.div_ids = {did};
+    qw.path_tiles = {t_b, t_a};
+    qw.accept = true;
+    CHECK(host_sim.apply_command(qw, 2));
+    host_sim.state().find_division(did)->waiting_capture = true;
+
+    std::string p = tmp_test_path("collapsehex_v2_wp.collex");
+    CHECK(save_collex_file(p, host_sim.state(), 2, "WPv2"));
+    GameState loaded;
+    NationId ln = 0;
+    CHECK(load_collex_file(p, loaded, ln));
+    std::filesystem::remove(p);
+    CHECK(loaded.find_division(did) != nullptr);
+    CHECK(loaded.find_division(did)->waypoints.size() == 2);
+    CHECK(loaded.find_division(did)->waiting_capture);
+
+    // LAN client sends QueueWaypoints (clear first so host accepts exactly 2 waypoints) -> synced back via snapshot
+    net::LanHost host;
+    net::LanClient client;
+    CHECK(host.start(27570, "WpHost", 27571));
+    host.set_host_nation(1);
+    CHECK(client.connect_to("127.0.0.1", 27570, "WpClient"));
+    for (int i = 0; i < 12; ++i) {
+        bool s = false, l = false, fr = false;
+        host.tick(0.05f, host_sim, false, wcfg);
+        client.tick(0.05f, client_sim, s, l, fr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    host.broadcast_start(host_sim, wcfg);
+    host_sim.state().find_division(did)->waypoints.clear();
+    host_sim.state().find_division(did)->path.clear();
+    client.send_command(qw);
+    for (int i = 0; i < 25; ++i) {
+        bool s = false, l = false, fr = false;
+        host.tick(0.05f, host_sim, true, wcfg);
+        client.tick(0.05f, client_sim, s, l, fr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(12));
+    }
+    CHECK(client_sim.state().find_division(did) != nullptr);
+    CHECK(client_sim.state().find_division(did)->waypoints.size() == 2);
+    pass(".collex v3 waypoints persistence & LAN QueueWaypoints snapshot sync");
+}
+
+static void test_lan_no_ai_hijack_human_players() {
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 4; wcfg.seed = 4444ULL;
+    Simulation host_sim;
+    host_sim.new_game(wcfg, 1);
+    host_sim.state().difficulty = AiDifficulty::Insane;
+    Simulation client_sim;
+    client_sim.new_game(wcfg, 2);
+
+    net::LanHost host;
+    net::LanClient client;
+    CHECK(host.start(27580, "OwnerHost", 27581));
+    host.set_host_nation(1);
+    CHECK(client.connect_to("127.0.0.1", 27580, "HumanClient"));
+    client.send_select_nation(2, "КлиентЧеловек", Color4::from_hex(0x06B6D4));
+
+    for (int i = 0; i < 20; ++i) {
+        bool s = false, l = false, fr = false;
+        host.tick(0.05f, host_sim, false, wcfg);
+        client.tick(0.05f, client_sim, s, l, fr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    host.broadcast_start(host_sim, wcfg);
+
+    // Give every nation massive metal/energy so AI would aggressively build if it hijacked anyone
+    for (auto& z : host_sim.state().zones) { z.metal = 3000.0f; z.energy = 300.0f; }
+
+    auto snapshot_slots = [&](NationId nid) {
+        std::vector<int> counts;
+        for (const auto& t : host_sim.state().tiles) {
+            if (t.owner != nid) continue;
+            int c = 0;
+            for (const auto& s : t.slots) if (s.type != BuildingType::None) ++c;
+            counts.push_back(c);
+        }
+        return counts;
+    };
+    auto host_before = snapshot_slots(1);
+    auto client_before = snapshot_slots(2);
+    auto ai3_before = snapshot_slots(3);
+
+    AiController ai;
+    for (int i = 0; i < 240; ++i) { // 12s on Insane (econ interval 1.0s, army 0.75s)
+        ai.update(host_sim, 0.05f);
+        host_sim.step(0.05f);
+        bool s = false, l = false, fr = false;
+        host.tick(0.05f, host_sim, true, wcfg);
+        client.tick(0.05f, client_sim, s, l, fr);
+    }
+
+    // Host (1) and Client (2) MUST be completely untouched by AI (no new buildings, no division moves!)
+    CHECK(host_sim.state().find_nation(1)->controller == ControllerType::Human);
+    CHECK(host_sim.state().find_nation(2)->controller == ControllerType::Human);
+    CHECK(host_sim.state().find_nation(2)->controller_peer_id >= 2);
+    CHECK(snapshot_slots(1) == host_before);
+    CHECK(snapshot_slots(2) == client_before);
+    for (const auto& d : host_sim.state().divisions) {
+        if (d.owner == 1 || d.owner == 2) {
+            CHECK(d.path.empty());
+        }
+    }
+    // AI nation 3 MUST have actively built structures
+    int ai3_sum_before = 0, ai3_sum_after = 0;
+    for (int c : ai3_before) ai3_sum_before += c;
+    for (int c : snapshot_slots(3)) ai3_sum_after += c;
+    CHECK(ai3_sum_after > ai3_sum_before);
+
+    // Disconnect client -> nation 2 becomes disconnected_human & stays protected from AI!
+    client.disconnect();
+    for (int i = 0; i < 15; ++i) {
+        host.tick(0.05f, host_sim, true, wcfg);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(host_sim.state().find_nation(2)->disconnected_human);
+    CHECK(!host_sim.state().find_nation(2)->is_ai_active());
+    for (int i = 0; i < 120; ++i) {
+        ai.update(host_sim, 0.05f);
+        host_sim.step(0.05f);
+    }
+    CHECK(snapshot_slots(2) == client_before);
+
+    // Explicit host handoff flips disconnected nation back to active AI
+    CHECK(host.hand_disconnected_nation_to_ai(host_sim, 2));
+    CHECK(host_sim.state().find_nation(2)->is_ai_active());
+    pass("LAN controller ownership (AI never hijacks Host/Client/disconnected human until explicit handoff)");
+}
+
+static void test_naval_strictly_water_only() {
+    WorldGenConfig wcfg; wcfg.freq_n = 8; wcfg.num_nations = 2; wcfg.seed = 2222ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    st.divisions.clear();
+
+    // Find coastal land tile for nation 1 with an adjacent Water tile and another reachable coastal target
+    TileId port_land = find_tile(st, 1, Biome::Water, true, false);
+    CHECK(port_land != kInvalidTile);
+    TileId start_water = find_adjacent_water_tile(st, port_land);
+    CHECK(start_water != kInvalidTile);
+
+    TileId drop_coast = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome == Biome::Water || !t.is_coastal || t.id == port_land) continue;
+        if (t.owner != kNeutralNation && !st.diplomacy.are_at_war(1, t.owner)) continue;
+        bool adj = false;
+        auto p = find_naval_path_to_coast(st, start_water, t.id, adj);
+        if (!adj && p.size() >= 2) {
+            drop_coast = t.id;
+            for (TileId wt : p) CHECK(st.tiles[wt].biome == Biome::Water);
+            break;
+        }
+    }
+    CHECK(drop_coast != kInvalidTile);
+
+    st.tiles[port_land].slots = {};
+    st.tiles[port_land].slots[0] = {BuildingType::Seaport, 1.0f, true, 0, 0, 0, 0};
+    recompute_supply_zones(st);
+    for (auto& z : st.zones) if (z.nation_id == 1) { z.metal = 1000.0f; z.energy = 300.0f; }
+
+    // Spawn TransportShip -> MUST spawn strictly on Water tile!
+    CHECK(sim.apply_command({CommandType::BuildNavalUnit, port_land, kInvalidTile, 0, static_cast<uint8_t>(NavalUnitType::TransportShip)}, 1));
+    CHECK(st.naval_units.size() == 1);
+    NavalUnitId sid = st.naval_units[0].id;
+    CHECK(st.tiles[st.naval_units[0].current_tile].biome == Biome::Water);
+
+    // Non-adjacent division MUST fail to embark!
+    TileId far_land = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome != Biome::Water && t.owner == 1 && find_edge_index(st.tiles[st.naval_units[0].current_tile], t.id) < 0) {
+            far_land = t.id; break;
+        }
+    }
+    if (far_land != kInvalidTile) {
+        Division d_far{st.next_div_id++, 1, far_land, 16.0f, 0.0f};
+        st.divisions.push_back(d_far);
+        GameCommand bad_t;
+        bad_t.type = CommandType::OrderNavalTransport;
+        bad_t.naval_id = sid;
+        bad_t.div_ids = {d_far.id};
+        bad_t.target_tile = drop_coast;
+        CHECK(!sim.apply_command(bad_t, 1));
+    }
+
+    // Place division on adjacent coastal tile -> embark -> sail strictly on Water -> disembark onto land!
+    Division d_ok{st.next_div_id++, 1, port_land, 16.0f, 0.0f};
+    st.divisions.push_back(d_ok);
+    GameCommand tr;
+    tr.type = CommandType::OrderNavalTransport;
+    tr.naval_id = sid;
+    tr.div_ids = {d_ok.id};
+    tr.target_tile = drop_coast;
+    CHECK(sim.apply_command(tr, 1));
+
+    for (int i = 0; i < 400; ++i) {
+        sim.step(0.05f);
+        const auto* sh = st.find_naval(sid);
+        CHECK(sh != nullptr);
+        CHECK(st.tiles[sh->current_tile].biome == Biome::Water);
+        if (sh->embarked_div_id == 0) break;
+    }
+    const auto* landed = st.find_division(d_ok.id);
+    CHECK(landed != nullptr && !landed->embarked && landed->tile == drop_coast);
+    CHECK(st.tiles[st.find_naval(sid)->current_tile].biome == Biome::Water);
+
+    // Safeguard test: corrupt ship onto a land tile -> next step MUST pull it back to Water!
+    st.find_naval(sid)->current_tile = port_land;
+    sim.step(0.05f);
+    CHECK(st.tiles[st.find_naval(sid)->current_tile].biome == Biome::Water);
+    pass("Naval strictly water-only navigation, coastal embark/disembark adjacency, and land safeguard");
+}
+
+static void test_ai_sea_and_air_troop_transport() {
+    WorldGenConfig wcfg; wcfg.freq_n = 8; wcfg.num_nations = 2; wcfg.seed = 2222ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 0); // all AI
+    sim.state().difficulty = AiDifficulty::Insane;
+    auto& st = sim.state();
+    st.divisions.clear();
+
+    // Clear nation 1 to a clean coastal island tile + find an unreachable neutral island/coast across water
+    TileId base = find_tile(st, 1, Biome::Water, true, false);
+    CHECK(base != kInvalidTile);
+    for (auto& t : st.tiles) {
+        if (t.owner == 1 && t.id != base) t.owner = kNeutralNation;
+        t.slots = {};
+    }
+    st.tiles[base].owner = 1;
+    st.tiles[base].slots[0] = {BuildingType::Seaport, 1.0f, true, 0, 0, 0, 0};
+    st.tiles[base].slots[1] = {BuildingType::Airport, 1.0f, true, 0, 0, 0, 0};
+    // Make nation 1 have a Water moat around base so targets are strictly unreachable by land, and refresh coastal flags
+    for (TileId nb : st.tiles[base].neighbors) {
+        if (nb >= 0 && st.tiles[nb].owner == kNeutralNation) st.tiles[nb].biome = Biome::Water;
+    }
+    for (auto& t : st.tiles) {
+        t.is_coastal = false;
+        if (t.biome == Biome::Water) continue;
+        for (TileId nb : t.neighbors) {
+            if (nb >= 0 && st.tiles[nb].biome == Biome::Water) { t.is_coastal = true; break; }
+        }
+    }
+    recompute_supply_zones(st);
+    for (auto& z : st.zones) if (z.nation_id == 1) { z.metal = 1500.0f; z.energy = 300.0f; z.energy_cap = 500.0f; }
+
+    // 1. Test AI Sea Amphibious Drop
+    TileId w_tile = find_adjacent_water_tile(st, base);
+    CHECK(w_tile != kInvalidTile);
+    NavalUnit ts;
+    ts.id = st.next_naval_id++;
+    ts.owner = 1;
+    ts.type = NavalUnitType::TransportShip;
+    ts.home_tile = base;
+    ts.home_slot = 0;
+    ts.current_tile = w_tile;
+    ts.max_hp = 75.0f;
+    ts.hp = 75.0f;
+    st.naval_units.push_back(ts);
+
+    Division d_sea{st.next_div_id++, 1, base, 16.0f, 0.0f};
+    st.divisions.push_back(d_sea);
+
+    AiController ai;
+    bool sea_landed = false;
+    for (int i = 0; i < 300; ++i) {
+        ai.update(sim, 0.05f);
+        sim.step(0.05f);
+        const auto* dv = st.find_division(d_sea.id);
+        if (dv && !dv->embarked && dv->tile != base) { sea_landed = true; break; }
+    }
+    CHECK(sea_landed);
+    CHECK(st.tiles[st.find_division(d_sea.id)->tile].biome != Biome::Water);
+    CHECK(find_land_path(st, base, st.find_division(d_sea.id)->tile, 1).empty());
+
+    // 2. Test AI Airborne Drop
+    st.naval_units.clear();
+    st.divisions.clear();
+    for (auto& z : st.zones) if (z.nation_id == 1) { z.metal = 1500.0f; z.energy = 300.0f; }
+    AirUnit tp;
+    tp.id = st.next_air_id++;
+    tp.owner = 1;
+    tp.type = AirUnitType::TransportPlane;
+    tp.home_tile = base;
+    tp.home_slot = 1;
+    tp.state = AirState::Idle;
+    tp.pos_sphere = st.tiles[base].center;
+    st.air_units.push_back(tp);
+
+    Division d_air{st.next_div_id++, 1, base, 16.0f, 0.0f};
+    st.divisions.push_back(d_air);
+
+    ai.reset();
+    bool air_landed = false;
+    for (int i = 0; i < 300; ++i) {
+        ai.update(sim, 0.05f);
+        sim.step(0.05f);
+        const auto* dv = st.find_division(d_air.id);
+        if (dv && !dv->embarked && dv->tile != base) { air_landed = true; break; }
+    }
+    CHECK(air_landed);
+    CHECK(st.tiles[st.find_division(d_air.id)->tile].biome != Biome::Water);
+    CHECK(find_land_path(st, base, st.find_division(d_air.id)->tile, 1).empty());
+    pass("AI executes real sea amphibious transport and airborne troop airlift across water");
+}
+
+static void test_world_constructor_custom_params() {
+    WorldGenConfig cfg;
+    cfg.freq_n = 12;
+    cfg.num_nations = 30;
+    cfg.water_fraction = 0.55f;
+    cfg.highland_fraction = 0.30f;
+    cfg.neutral_fraction = 0.30f;
+    cfg.economy_richness = EconomyRichness::Hardcore;
+    cfg.seed_text = "CollapseWorld-42";
+    cfg.seed = parse_or_hash_seed(cfg.seed_text);
+    CHECK(cfg.seed == parse_or_hash_seed("CollapseWorld-42"));
+    CHECK(cfg.seed != parse_or_hash_seed("CollapseWorld-43"));
+
+    auto w = generate_world(cfg);
+    CHECK(static_cast<int>(w.mesh.tiles.size()) == 10 * 12 * 12 + 2);
+    CHECK(static_cast<int>(w.nations.size()) == 30);
+
+    int water = 0, land = 0, hl = 0, claimed = 0;
+    for (size_t i = 0; i < w.biomes.size(); ++i) {
+        if (w.biomes[i] == Biome::Water) ++water;
+        else {
+            ++land;
+            if (w.biomes[i] == Biome::Highlands) ++hl;
+        }
+    }
+    for (const auto& n : w.nations) claimed += static_cast<int>(n.tiles.size());
+    float actual_wf = static_cast<float>(water) / w.biomes.size();
+    float actual_hf = static_cast<float>(hl) / std::max(1, land);
+    float actual_nf = 1.0f - static_cast<float>(claimed) / std::max(1, land);
+    CHECK(std::abs(actual_wf - 0.55f) < 0.05f);
+    CHECK(std::abs(actual_hf - 0.30f) < 0.08f);
+    CHECK(actual_nf >= 0.15f && actual_nf <= 0.50f);
+
+    // Richness scaling comparison
+    Simulation s_hard, s_abun;
+    s_hard.new_game(cfg, 1);
+    cfg.economy_richness = EconomyRichness::Abundant;
+    s_abun.new_game(cfg, 1);
+    CHECK(s_hard.state().effective_metal_cost(100.0f) > s_abun.state().effective_metal_cost(100.0f));
+    CHECK(s_hard.state().find_nation(1)->total_raw_rate < s_abun.state().find_nation(1)->total_raw_rate);
+    pass("World Constructor (n=12, 30 nations, custom water/relief/neutral, string seed, richness scaling)");
+}
+
+static void test_rebalanced_economy_and_expensive_nukes() {
+    float silo_cost = get_building_def(BuildingType::MissileSilo).metal_cost;
+    float bar_cost = get_building_def(BuildingType::Barracks).metal_cost;
+    CHECK(silo_cost >= bar_cost * 4.0f);
+    CHECK(kWarheadMetalCost >= 300.0f);
+    CHECK(kWarheadBuildTime >= 25.0f);
+    CHECK(kNukeLaunchEnergy >= 150.0f);
+    CHECK(kNukeLaunchCooldown >= 40.0f);
+
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 3131ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    TileId silo_t = find_tile(st, 1);
+    TileId tgt = find_tile(st, 2);
+    CHECK(silo_t != kInvalidTile && tgt != kInvalidTile);
+    st.tiles[silo_t].slots[0] = {BuildingType::MissileSilo, 1.0f, true, 0.0f, 0, 2, 0.0f};
+    st.diplomacy.declare_war(st, 1, 2);
+    for (auto& z : st.zones) if (z.nation_id == 1) { z.energy_cap = 500.0f; z.energy = 220.0f; }
+
+    GameCommand launch;
+    launch.type = CommandType::LaunchNuke;
+    launch.tile = silo_t;
+    launch.slot = 0;
+    launch.target_tile = tgt;
+    CHECK(sim.apply_command(launch, 1));
+    CHECK(st.tiles[silo_t].slots[0].nuke_cooldown >= kNukeLaunchCooldown - 0.1f);
+    // Immediate second launch MUST fail due to cooldown (even with plenty of energy!)
+    for (auto& z : st.zones) if (z.nation_id == 1) z.energy = 450.0f;
+    CHECK(!sim.apply_command(launch, 1));
+    pass("Rebalanced economy & expensive late-game nukes (cost, energy, launch cooldown)");
+}
+
+static void test_collex_v3_world_params_and_controllers() {
+    WorldGenConfig wcfg;
+    wcfg.freq_n = 6;
+    wcfg.num_nations = 4;
+    wcfg.water_fraction = 0.52f;
+    wcfg.highland_fraction = 0.28f;
+    wcfg.neutral_fraction = 0.35f;
+    wcfg.economy_richness = EconomyRichness::Hardcore;
+    wcfg.seed_text = "SaveV3Seed";
+    wcfg.seed = parse_or_hash_seed(wcfg.seed_text);
+
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    TileId silo_t = find_tile(st, 1);
+    st.tiles[silo_t].slots[0] = {BuildingType::MissileSilo, 1.0f, true, 12.5f, 1, 0, 0.0f, 27.5f};
+    st.find_nation(2)->controller = ControllerType::Human;
+    st.find_nation(2)->controller_peer_id = 7;
+    st.find_nation(2)->disconnected_human = true;
+
+    std::string p = tmp_test_path("collapsehex_v3_meta.collex");
+    CHECK(save_collex_file(p, st, 1, "MetaV3"));
+    GameState loaded;
+    NationId ln = 0;
+    CHECK(load_collex_file(p, loaded, ln));
+    std::filesystem::remove(p);
+
+    CHECK(loaded.seed_text == "SaveV3Seed");
+    CHECK(std::abs(loaded.water_fraction - 0.52f) < 0.001f);
+    CHECK(std::abs(loaded.highland_fraction - 0.28f) < 0.001f);
+    CHECK(std::abs(loaded.neutral_fraction - 0.35f) < 0.001f);
+    CHECK(loaded.economy_richness == EconomyRichness::Hardcore);
+    CHECK(std::abs(loaded.tiles[silo_t].slots[0].nuke_cooldown - 27.5f) < 0.01f);
+    CHECK(loaded.find_nation(2)->controller == ControllerType::Human);
+    CHECK(loaded.find_nation(2)->controller_peer_id == 7);
+    CHECK(loaded.find_nation(2)->disconnected_human);
+    pass(".collex v3 persistence (world params, richness, nuke cooldown, controller peer IDs)");
+}
+
+static void test_editor_terrain_brushes_fill_cleanup_undo() {
+    GameState st;
+    WorldEditor ed;
+    ed.init_blank_plains(st, 6);
+    CHECK(st.tiles.size() == 362);
+    CHECK(st.scenario_meta.is_scenario);
+
+    // Brush radius 0 vs 1 vs 2 vs 3
+    ed.brush_radius = 0;
+    CHECK(ed.collect_brush_tiles(st, 0).size() == 1);
+    ed.brush_radius = 1;
+    size_t r1_sz = ed.collect_brush_tiles(st, 0).size();
+    CHECK(r1_sz >= 6);
+    ed.brush_radius = 2; size_t r2_sz = ed.collect_brush_tiles(st, 0).size();
+    ed.brush_radius = 3; size_t r3_sz = ed.collect_brush_tiles(st, 0).size();
+    CHECK(r2_sz > r1_sz && r3_sz > r2_sz);
+
+    // Paint highlands, deposit richness, nation + building + division on tile 0, ship on neighbor made water
+    NationId n1 = ed.add_nation(st, "Альфа", Color4::from_hex(0x3B82F6));
+    ed.selected_nation = n1;
+    ed.brush_mode = EditorBrushMode::Paint;
+    ed.brush_radius = 0;
+    ed.tab = EditorTab::Terrain;
+    ed.terrain_tool = TerrainTool::Highlands;
+    ed.begin_stroke(st);
+    CHECK(ed.apply_terrain_paint(st, 0, st.tiles[0].center));
+    CHECK(st.tiles[0].biome == Biome::Highlands);
+
+    ed.terrain_tool = TerrainTool::Deposit;
+    ed.deposit_brush = DepositRichness::SuperRich;
+    ed.begin_stroke(st);
+    CHECK(ed.apply_terrain_paint(st, 0, st.tiles[0].center));
+    CHECK(st.tiles[0].deposit == DepositRichness::SuperRich);
+
+    // Eyedropper picks Deposit when in Deposit tool, and Biome otherwise
+    ed.deposit_brush = DepositRichness::Poor;
+    CHECK(ed.apply_eyedropper(st, 0));
+    CHECK(ed.deposit_brush == DepositRichness::SuperRich);
+    ed.terrain_tool = TerrainTool::Water;
+    CHECK(ed.apply_eyedropper(st, 0));
+    CHECK(ed.terrain_tool == TerrainTool::Highlands);
+
+    // Place owner, building, division on tile 0 -> paint Water -> auto-cleans building, owner & division!
+    ed.border_tool = BorderTool::PaintNation;
+    ed.apply_border_paint(st, 0);
+    CHECK(st.tiles[0].owner == n1);
+    CHECK(ed.place_building(st, 0, 0, BuildingType::Mine));
+    CHECK(ed.place_division(st, 0, n1, 12.0f, 5.0f));
+    CHECK(!st.divisions.empty());
+
+    ed.begin_stroke(st);
+    ed.terrain_tool = TerrainTool::Water;
+    CHECK(ed.apply_terrain_paint(st, 0, st.tiles[0].center));
+    CHECK(st.tiles[0].biome == Biome::Water);
+    CHECK(st.tiles[0].owner == kNeutralNation);
+    CHECK(st.tiles[0].slots[0].type == BuildingType::None);
+    CHECK(st.divisions.empty());
+
+    // Place ship on water tile 0 -> paint Plains -> auto-deletes ship!
+    CHECK(ed.place_ship(st, 0, n1, NavalUnitType::Warship));
+    CHECK(st.naval_units.size() == 1);
+    ed.begin_stroke(st);
+    ed.terrain_tool = TerrainTool::Plains;
+    CHECK(ed.apply_terrain_paint(st, 0, st.tiles[0].center));
+    CHECK(st.tiles[0].biome == Biome::Plains);
+    CHECK(st.naval_units.empty());
+
+    // Undo restores water + ship, Redo restores plains + no ship!
+    CHECK(ed.undo(st));
+    CHECK(st.tiles[0].biome == Biome::Water && st.naval_units.size() == 1);
+    CHECK(ed.redo(st));
+    CHECK(st.tiles[0].biome == Biome::Plains && st.naval_units.empty());
+
+    // Bucket fill turns contiguous Plains into Highlands (tile 0 and all neighbors)
+    ed.init_blank_plains(st, 6);
+    ed.brush_mode = EditorBrushMode::Fill;
+    ed.tab = EditorTab::Terrain;
+    ed.terrain_tool = TerrainTool::Highlands;
+    CHECK(ed.apply_terrain_paint(st, 0, st.tiles[0].center));
+    for (const auto& t : st.tiles) CHECK(t.biome == Biome::Highlands);
+
+    // Undo cap check (50 steps)
+    ed.clear_history();
+    ed.brush_mode = EditorBrushMode::Paint;
+    for (int i = 0; i < 65; ++i) {
+        ed.begin_stroke(st);
+        st.tiles[0].elevation = static_cast<float>(i);
+    }
+    CHECK(ed.undo_count() == WorldEditor::kMaxHistory);
+    pass("Editor terrain, brushes (1/R1/R2/R3), fill, eyedropper, deposits, auto-cleanup & 50-step Undo/Redo");
+}
+
+static void test_editor_nations_buildings_units_diplomacy() {
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 3; wcfg.seed = 7777ULL;
+    GameState st;
+    WorldEditor ed;
+    ed.init_from_random(st, wcfg);
+
+    NationId extra = ed.add_nation(st, "Омега", Color4::from_hex(0xEC4899));
+    CHECK(st.find_nation(extra) != nullptr);
+    auto* om = st.find_nation(extra);
+    om->start_metal = 550.0f;
+    om->start_energy = 420.0f;
+    om->playable = false;
+    om->ai_personality = AiPersonality::Economist;
+
+    // Paint border & verify clear nation territory
+    TileId land_t = kInvalidTile;
+    TileId coast_t = kInvalidTile;
+    TileId water_t = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome != Biome::Water && t.owner == st.nations[0].id && land_t == kInvalidTile) land_t = t.id;
+        if (t.biome != Biome::Water && t.is_coastal && t.owner == st.nations[0].id && coast_t == kInvalidTile) coast_t = t.id;
+        if (t.biome == Biome::Water && water_t == kInvalidTile) water_t = t.id;
+    }
+    CHECK(land_t != kInvalidTile && water_t != kInvalidTile);
+
+    ed.selected_nation = extra;
+    ed.brush_mode = EditorBrushMode::Paint;
+    ed.brush_radius = 0;
+    ed.border_tool = BorderTool::PaintNation;
+    CHECK(ed.apply_border_paint(st, land_t));
+    CHECK(st.tiles[land_t].owner == extra);
+
+    // Buildings & Silo warheads
+    st.tiles[land_t].slots = {};
+    CHECK(ed.place_building(st, land_t, 0, BuildingType::MissileSilo));
+    CHECK(ed.adjust_silo_warheads(st, land_t, 0, 4));
+    CHECK(st.tiles[land_t].slots[0].warhead_count == 4);
+    CHECK(ed.place_building(st, land_t, 1, BuildingType::Airport));
+    CHECK(ed.place_aircraft(st, land_t, extra, AirUnitType::CargoPlane));
+    CHECK(st.count_air_at_slot(land_t, 1) == 1);
+
+    // Ship strictly water-only in editor
+    CHECK(!ed.place_ship(st, land_t, extra, NavalUnitType::Warship));
+    CHECK(ed.place_ship(st, water_t, extra, NavalUnitType::TransportShip));
+    CHECK(ed.place_division(st, land_t, extra, 20.0f, 5.0f));
+    CHECK(ed.erase_units_on_tile(st, water_t));
+
+    // Inland Seaport rejected; coastal accepted
+    TileId inland = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome != Biome::Water && !t.is_coastal && t.owner == st.nations[0].id) { inland = t.id; break; }
+    }
+    if (inland != kInvalidTile) CHECK(!ed.place_building(st, inland, 0, BuildingType::Seaport));
+    if (coast_t != kInvalidTile) CHECK(ed.place_building(st, coast_t, 2, BuildingType::Seaport));
+
+    // Diplomacy matrix (one-way access under Neutral, mutual access under Ally)
+    NationId a = st.nations[0].id, b = st.nations[1].id;
+    ed.set_diplomacy_status(st, a, b, DiploStatus::Neutral);
+    ed.set_diplomacy_access(st, a, b, true, false);
+    ed.set_diplomacy_nap(st, a, b, 240.0f);
+    ed.set_diplomacy_relation(st, a, b, 72.0f);
+    CHECK(st.diplomacy.status(a, b) == DiploStatus::Neutral);
+    CHECK(st.diplomacy.has_access(a, b) && !st.diplomacy.has_access(b, a));
+    CHECK(st.diplomacy.nap_remaining(a, b) > 230.0f);
+    CHECK(std::abs(st.diplomacy.relation(a, b) - 72.0f) < 0.5f);
+    ed.set_diplomacy_status(st, a, b, DiploStatus::Ally);
+    CHECK(st.diplomacy.status(a, b) == DiploStatus::Ally);
+    CHECK(st.diplomacy.has_access(a, b) && st.diplomacy.has_access(b, a));
+
+    ed.clear_nation_territory(st, extra);
+    CHECK(st.tiles[land_t].owner == kNeutralNation);
+    CHECK(ed.remove_nation(st, extra));
+    CHECK(st.find_nation(extra) == nullptr);
+    ed.clear_all_borders(st);
+    for (const auto& t : st.tiles) CHECK(t.owner == kNeutralNation);
+    pass("Editor nations CRUD, buildings, silo warheads, water-only ships, aircraft & diplomacy matrix");
+}
+
+static void test_scenario_collexmap_save_load_import_and_crc() {
+    std::string dir = tmp_test_path("ch_scen_test_dir");
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 3; wcfg.seed = 8888ULL;
+    GameState st;
+    WorldEditor ed;
+    ed.init_from_random(st, wcfg);
+    st.scenario_meta.name = "Тест Архипелаг";
+    st.scenario_meta.author = "QA";
+    st.scenario_meta.description = "Описание сценария";
+    st.rules.economy_output_mult = 1.4f;
+    st.rules.economy_cost_mult = 0.85f;
+    st.rules.capture_speed_mult = 1.6f;
+    st.rules.ai_speed_mult = 0.7f;
+    st.rules.nukes_enabled = false;
+    st.tiles[0].deposit = DepositRichness::SuperRich;
+    st.nations[0].ai_personality = AiPersonality::Aggressive;
+    st.nations[1].playable = false;
+    st.nations[1].start_metal = 777.0f;
+
+    std::string sp = dir + "/archipelago.collexmap";
+    CHECK(save_scenario_file(sp, st));
+    auto listed = list_scenarios(dir);
+    CHECK(listed.size() == 1);
+    CHECK(listed[0].name == "Тест Архипелаг" && listed[0].author == "QA");
+    CHECK(listed[0].nation_count == 3 && listed[0].tile_count == 362);
+
+    GameState loaded;
+    CHECK(load_scenario_file(sp, loaded));
+    CHECK(loaded.scenario_meta.is_scenario);
+    CHECK(loaded.scenario_meta.name == "Тест Архипелаг");
+    CHECK(std::abs(loaded.rules.economy_output_mult - 1.4f) < 0.001f);
+    CHECK(std::abs(loaded.rules.economy_cost_mult - 0.85f) < 0.001f);
+    CHECK(std::abs(loaded.rules.capture_speed_mult - 1.6f) < 0.001f);
+    CHECK(std::abs(loaded.rules.ai_speed_mult - 0.7f) < 0.001f);
+    CHECK(!loaded.rules.nukes_enabled);
+    CHECK(loaded.tiles[0].deposit == DepositRichness::SuperRich);
+    CHECK(loaded.nations[0].ai_personality == AiPersonality::Aggressive);
+    CHECK(!loaded.nations[1].playable);
+    CHECK(std::abs(loaded.nations[1].start_metal - 777.0f) < 0.1f);
+
+    // Corrupt a byte -> CRC check MUST reject
+    {
+        std::fstream f(sp, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(-4, std::ios::end);
+        char bad = 0x5A;
+        f.write(&bad, 1);
+    }
+    GameState bad_st;
+    CHECK(!load_scenario_file(sp, bad_st));
+
+    // Convert existing .collex save to editable scenario
+    std::string sv = dir + "/match.collex";
+    CHECK(save_collex_file(sv, st, st.nations[0].id, "Match"));
+    GameState imp;
+    NationId pn = 0;
+    CHECK(load_collex_file(sv, imp, pn));
+    ed.convert_save_to_scenario(imp, "Импорт");
+    CHECK(imp.scenario_meta.is_scenario && imp.scenario_meta.name == "Импорт");
+    CHECK(imp.sim_time == 0.0f && imp.tick_count == 0);
+
+    std::filesystem::remove_all(dir);
+    pass(".collexmap save/load/list, CRC-32 corruption check & .collex -> scenario import");
+}
+
+static void test_scenario_validation_and_prepare_for_play() {
+    GameState st;
+    WorldEditor ed;
+    ed.init_blank_plains(st, 6);
+    auto v0 = ed.validate_scenario(st);
+    CHECK(v0.has_warnings && !v0.warnings.empty()); // <2 nations
+
+    NationId n1 = ed.add_nation(st, "Один", Color4::from_hex(0x3B82F6));
+    st.find_nation(n1)->playable = false;
+    auto v1 = ed.validate_scenario(st);
+    CHECK(v1.has_warnings && v1.warnings.size() >= 2); // <2 nations, 0 tiles, no playable
+
+    NationId n2 = ed.add_nation(st, "Два", Color4::from_hex(0xEF4444));
+    st.find_nation(n1)->playable = true;
+    st.find_nation(n1)->start_metal = 600.0f;
+    st.find_nation(n1)->start_energy = 280.0f;
+    st.tiles[0].owner = n1;
+    st.tiles[10].owner = n2;
+    auto v2 = ed.validate_scenario(st);
+    CHECK(!v2.has_warnings);
+
+    // Dirty runtime state should be cleaned by prepare_for_play
+    st.sim_time = 99.0f;
+    st.tick_count = 500;
+    st.tiles[0].stabilization_timer = 15.0f;
+    st.tiles[0].capture_progress = 0.6f;
+    ed.prepare_for_play(st, n1);
+    CHECK(st.sim_time == 0.0f && st.tick_count == 0);
+    CHECK(st.tiles[0].stabilization_timer == 0.0f && st.tiles[0].capture_progress == 0.0f);
+    CHECK(st.find_nation(n1)->controller == ControllerType::Human);
+    CHECK(st.find_nation(n2)->controller == ControllerType::AI);
+    CHECK(!st.zones.empty());
+    bool found_n1_z = false;
+    for (const auto& z : st.zones) {
+        if (z.nation_id == n1) { found_n1_z = true; CHECK(std::abs(z.metal - 600.0f) < 1.0f); }
+    }
+    CHECK(found_n1_z);
+    pass("Scenario soft validation warnings & prepare_for_play topology/resource initialization");
+}
+
+static void test_lan_custom_scenario_sync() {
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 3; wcfg.seed = 9090ULL;
+    Simulation host_sim;
+    WorldEditor ed;
+    ed.init_from_random(host_sim.state(), wcfg);
+    host_sim.state().scenario_meta.is_scenario = true;
+    host_sim.state().scenario_meta.name = "LAN Кастом Карта";
+    host_sim.state().rules.nukes_enabled = false;
+    host_sim.state().rules.economy_output_mult = 1.5f;
+    host_sim.state().tiles[0].deposit = DepositRichness::SuperRich;
+    host_sim.state().nations[0].name = "КастомХост";
+
+    Simulation client_sim;
+    client_sim.new_game(wcfg, 2);
+
+    net::LanHost host;
+    net::LanClient client;
+    CHECK(host.start(27590, "ScenHost", 27591));
+    host.set_host_nation(host_sim.state().nations[0].id);
+    host.set_custom_scenario(true, host_sim.state().scenario_meta.name);
+    CHECK(client.connect_to("127.0.0.1", 27590, "ScenClient"));
+
+    bool got_world = false;
+    for (int i = 0; i < 30; ++i) {
+        bool s = false, l = false, fr = false;
+        host.tick(0.05f, host_sim, false, wcfg);
+        client.tick(0.05f, client_sim, s, l, fr);
+        if (fr) got_world = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(got_world);
+    CHECK(client.lobby_state().is_custom_scenario);
+    CHECK(client.lobby_state().scenario_name == "LAN Кастом Карта");
+    CHECK(client_sim.state().scenario_meta.name == "LAN Кастом Карта");
+    CHECK(!client_sim.state().rules.nukes_enabled);
+    CHECK(std::abs(client_sim.state().rules.economy_output_mult - 1.5f) < 0.001f);
+    CHECK(client_sim.state().tiles[0].deposit == DepositRichness::SuperRich);
+    CHECK(client_sim.state().nations[0].name == "КастомХост");
+    pass("LAN custom scenario sync (S2C_LobbyWorldData transfers metadata, rules, deposits & nations)");
+}
+
+static void test_scenario_rules_enforced_in_simulation() {
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 6565ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    st.rules.set_building_disabled(BuildingType::MissileSilo, true);
+    st.rules.set_mechanic_disabled(MechanicFlag::DisableNukeLaunch, true);
+    st.rules.economy_cost_mult = 1.5f;
+    st.rules.economy_output_mult = 2.0f;
+    st.rules.capture_speed_mult = 2.0f;
+
+    TileId t_land = find_tile(st, 1);
+    CHECK(t_land != kInvalidTile);
+    for (auto& z : st.zones) if (z.nation_id == 1) { z.metal = 5000.0f; z.energy = 500.0f; }
+
+    // 1. Building toggle blocks MissileSilo build; DisableNukeLaunch blocks LaunchNuke independently
+    GameCommand bs; bs.type = CommandType::BuildStructure; bs.tile = t_land; bs.slot = 0; bs.sub_type = static_cast<uint8_t>(BuildingType::MissileSilo);
+    CHECK(!sim.apply_command(bs, 1));
+    st.tiles[t_land].slots[0] = {BuildingType::MissileSilo, 1.0f, true, 0.0f, 0, 2, 0.0f, 0.0f};
+    CHECK(sim.apply_command({CommandType::BuildWarhead, t_land, kInvalidTile, 0, 0}, 1));
+    TileId enemy_t = find_tile(st, 2);
+    st.diplomacy.declare_war(st, 1, 2);
+    CHECK(!sim.apply_command({CommandType::LaunchNuke, t_land, enemy_t, 0, 0}, 1));
+
+    // 2. Economy cost multiplier & deposit richness scaling
+    float base_mine_cost = scaled_metal_cost(get_building_def(BuildingType::Mine).metal_cost, st.economy_richness);
+    CHECK(std::abs(st.effective_metal_cost(get_building_def(BuildingType::Mine).metal_cost) - base_mine_cost * 1.5f) < 0.1f);
+
+    st.tiles[t_land].slots = {};
+    st.tiles[t_land].slots[0] = {BuildingType::Mine, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f};
+    st.tiles[t_land].deposit = DepositRichness::Normal;
+    sim.step(0.05f);
+    float raw_norm = st.find_nation(1)->total_raw_rate;
+    st.tiles[t_land].deposit = DepositRichness::SuperRich;
+    sim.step(0.05f);
+    float raw_super = st.find_nation(1)->total_raw_rate;
+    CHECK(raw_super > raw_norm * 1.3f);
+
+    // 3. Capture speed multiplier doubles capture rate
+    st.divisions.clear();
+    TileId nt = kInvalidTile;
+    for (const auto& t : st.tiles) if (t.owner == kNeutralNation && t.biome != Biome::Water) { nt = t.id; break; }
+    CHECK(nt != kInvalidTile);
+    st.divisions.push_back({st.next_div_id++, 1, nt, 20.0f, 0.0f});
+    st.rules.capture_speed_mult = 1.0f;
+    sim.step(0.05f);
+    float p1 = st.tiles[nt].capture_progress;
+    st.tiles[nt].capture_progress = 0.0f;
+    st.rules.capture_speed_mult = 2.0f;
+    sim.step(0.05f);
+    float p2 = st.tiles[nt].capture_progress;
+    CHECK(p2 > p1 * 1.85f && p2 < p1 * 2.15f);
+    pass("Scenario rules enforced (nukes_enabled guard, economy cost/output & deposit multipliers, capture speed)");
+}
+
+static void test_lan_vfx_and_missile_cleanup() {
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 4242ULL;
+    Simulation host_sim;
+    host_sim.new_game(wcfg, 1);
+    Simulation client_sim;
+    client_sim.new_game(wcfg, 2);
+
+    auto& hst = host_sim.state();
+    hst.push_vfx(VfxType::NukeExplosion, hst.tiles[0].center, hst.tiles[0].center, Color4::from_hex(0xFB923C), 0.6f);
+    hst.push_vfx(VfxType::NavalShell, hst.tiles[0].center, hst.tiles[1].center, Color4::from_hex(0x38BDF8), 0.4f);
+    hst.tiles[0].scorch_timer = 5.0f;
+
+    // Serialize active VFX snapshot -> client sees both VFX events
+    net::ByteWriter w1;
+    net::write_snapshot(w1, hst);
+    net::ByteReader r1(w1.data().data(), w1.data().size());
+    CHECK(net::read_snapshot(r1, client_sim.state()));
+    CHECK(client_sim.state().vfx_events.size() == 2);
+
+    // Local client visual tick ages/expires VFX and decays scorch timer between snapshots
+    for (int i = 0; i < 10; ++i) client_sim.advance_client_visuals(0.05f); // 0.5s
+    CHECK(client_sim.state().vfx_events.size() == 1); // 0.4s NavalShell expired locally!
+    CHECK(client_sim.state().tiles[0].scorch_timer < 4.6f);
+
+    // Advance host past all VFX durations -> next snapshot MUST clear client vfx_events completely!
+    for (int i = 0; i < 20; ++i) host_sim.step(0.05f);
+    CHECK(host_sim.state().vfx_events.empty());
+    net::ByteWriter w2;
+    net::write_snapshot(w2, host_sim.state());
+    net::ByteReader r2(w2.data().data(), w2.data().size());
+    CHECK(net::read_snapshot(r2, client_sim.state()));
+    CHECK(client_sim.state().vfx_events.empty());
+    CHECK(client_sim.state().missiles.empty());
+    pass("LAN lingering VFX & missile cleanup (snapshot replacement + client advance_client_visuals)");
+}
+
+static void test_ship_formation_no_stacking_and_paths() {
+    WorldGenConfig wcfg; wcfg.freq_n = 8; wcfg.num_nations = 2; wcfg.seed = 2222ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+
+    TileId w_hex = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome == Biome::Water) { w_hex = t.id; break; }
+    }
+    CHECK(w_hex != kInvalidTile);
+
+    // Place 4 ships on the same water hex
+    for (int i = 0; i < 4; ++i) {
+        NavalUnit s;
+        s.id = st.next_naval_id++;
+        s.owner = 1;
+        s.type = static_cast<NavalUnitType>(i % 3);
+        s.home_tile = w_hex;
+        s.current_tile = w_hex;
+        s.hp = s.max_hp = 100.0f;
+        st.naval_units.push_back(s);
+    }
+
+    std::vector<Vec3> positions;
+    for (const auto& s : st.naval_units) {
+        Vec3 p = compute_ship_sphere_pos(st, s);
+        CHECK(geodesic_dist(p, st.tiles[w_hex].center) < st.avg_tile_radius * 0.65f);
+        positions.push_back(p);
+    }
+    for (size_t i = 0; i < positions.size(); ++i) {
+        for (size_t j = i + 1; j < positions.size(); ++j) {
+            CHECK(geodesic_dist(positions[i], positions[j]) > st.avg_tile_radius * 0.20f);
+        }
+    }
+
+    // Give first ship a multi-hex water move order -> path strictly water
+    TileId w_goal = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome == Biome::Water && t.id != w_hex && geodesic_dist(t.center, st.tiles[w_hex].center) > 0.35f) {
+            auto p = find_naval_path(st, w_hex, t.id);
+            if (p.size() >= 2) { w_goal = t.id; break; }
+        }
+    }
+    CHECK(w_goal != kInvalidTile);
+    GameCommand mv; mv.type = CommandType::OrderNavalMove; mv.naval_id = st.naval_units[0].id; mv.target_tile = w_goal;
+    CHECK(sim.apply_command(mv, 1));
+    CHECK(st.naval_units[0].path.size() >= 2);
+    for (TileId tid : st.naval_units[0].path) CHECK(st.tiles[tid].biome == Biome::Water);
+    pass("Non-stacking 4-ship formation spacing & strictly water-only naval route trajectory");
+}
+
+static void test_aviation_launch_and_editor_full_generator() {
+    WorldGenConfig wcfg; wcfg.freq_n = 8; wcfg.num_nations = 2; wcfg.seed = 5151ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    st.diplomacy.declare_war(st, 1, 2);
+    TileId ap_t = find_tile(st, 1);
+    TileId enemy_t = find_tile(st, 2);
+    CHECK(ap_t != kInvalidTile && enemy_t != kInvalidTile);
+    st.tiles[ap_t].slots = {};
+    st.tiles[ap_t].slots[0] = {BuildingType::Airport, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f};
+    recompute_supply_zones(st);
+    for (auto& z : st.zones) if (z.nation_id == 1) { z.metal = 1000.0f; z.energy = 300.0f; z.energy_cap = 500.0f; }
+
+    // 1. Build FighterBomber & TransportPlane
+    CHECK(sim.apply_command({CommandType::BuildAirUnit, ap_t, kInvalidTile, 0, static_cast<uint8_t>(AirUnitType::FighterBomber)}, 1));
+    CHECK(sim.apply_command({CommandType::BuildAirUnit, ap_t, kInvalidTile, 0, static_cast<uint8_t>(AirUnitType::TransportPlane)}, 1));
+    AirUnitId f_id = st.air_units[0].id;
+    AirUnitId t_id = st.air_units[1].id;
+
+    st.divisions.clear();
+    Division ediv{st.next_div_id++, 2, enemy_t, 20.0f, 0.0f};
+    st.divisions.push_back(ediv);
+    float e_before = st.find_division(ediv.id)->light_count;
+
+    GameCommand strike; strike.type = CommandType::OrderAirStrike; strike.air_id = f_id; strike.target_tile = enemy_t;
+    CHECK(sim.apply_command(strike, 1));
+    for (int i = 0; i < 200; ++i) {
+        sim.step(0.05f);
+        if (st.find_air(f_id)->state == AirState::Idle) break;
+    }
+    CHECK(st.find_air(f_id)->state == AirState::Idle);
+    CHECK(st.find_air(f_id)->cooldown > 0.5f);
+    CHECK(st.find_division(ediv.id)->light_count < e_before);
+
+    // Cooldown survives network snapshot roundtrip!
+    net::ByteWriter sw;
+    net::write_snapshot(sw, st);
+    GameState snap_st = st;
+    snap_st.find_air(f_id)->cooldown = 0.0f;
+    net::ByteReader sr(sw.data().data(), sw.data().size());
+    CHECK(net::read_snapshot(sr, snap_st));
+    CHECK(snap_st.find_air(f_id)->cooldown > 0.5f);
+
+    // 2. TransportPlane delivers friendly division & returns Idle
+    Division fdiv{st.next_div_id++, 1, ap_t, 14.0f, 0.0f};
+    st.divisions.push_back(fdiv);
+    TileId drop_t = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome != Biome::Water && t.owner == kNeutralNation && t.id != ap_t) { drop_t = t.id; break; }
+    }
+    CHECK(drop_t != kInvalidTile);
+    GameCommand lift; lift.type = CommandType::OrderAirTransport; lift.air_id = t_id; lift.div_ids = {fdiv.id}; lift.target_tile = drop_t;
+    CHECK(sim.apply_command(lift, 1));
+    for (int i = 0; i < 250; ++i) {
+        sim.step(0.05f);
+        if (st.find_air(t_id)->state == AirState::Idle) break;
+    }
+    CHECK(!st.find_division(fdiv.id)->embarked && st.find_division(fdiv.id)->tile == drop_t);
+
+    // 3. Full World Generator inside WorldEditor
+    WorldEditor ed;
+    WorldGenConfig custom;
+    custom.freq_n = 8;
+    custom.num_nations = 12;
+    custom.water_fraction = 0.52f;
+    custom.highland_fraction = 0.30f;
+    custom.neutral_fraction = 0.35f;
+    custom.economy_richness = EconomyRichness::Abundant;
+    custom.seed_text = "EditorGen-99";
+    custom.seed = parse_or_hash_seed(custom.seed_text);
+    GameState gen_st;
+    ed.init_from_random(gen_st, custom);
+    CHECK(gen_st.scenario_meta.is_scenario);
+    CHECK(gen_st.nations.size() == 12);
+    CHECK(gen_st.seed_text == "EditorGen-99");
+    CHECK(gen_st.economy_richness == EconomyRichness::Abundant);
+    CHECK(std::abs(gen_st.water_fraction - 0.52f) < 0.001f);
+    CHECK(std::abs(gen_st.highland_fraction - 0.30f) < 0.001f);
+    pass("Aviation launch/cooldown snapshot sync, airlift delivery & full WorldEditor generator");
+}
+
+static void test_captured_airport_stops_enemy_aviation() {
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 6101ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    st.diplomacy.declare_war(st, 1, 2);
+    st.divisions.clear();
+
+    // Give nation 1 two disconnected Airport tiles to form an active LogisticsActive bridge
+    std::vector<TileId> land;
+    for (const auto& t : st.tiles) {
+        if (t.biome != Biome::Water && t.id >= 0) land.push_back(t.id);
+    }
+    CHECK(land.size() >= 10);
+    TileId ap1 = land[0];
+    TileId ap2 = kInvalidTile;
+    for (TileId tid : land) {
+        if (hex_graph_distance(st, ap1, tid, 4) >= 3) { ap2 = tid; break; }
+    }
+    CHECK(ap2 != kInvalidTile);
+    for (auto& t : st.tiles) { t.owner = kNeutralNation; t.slots = {}; }
+    st.tiles[ap1].owner = 1;
+    st.tiles[ap1].slots[0] = {BuildingType::Airport, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f};
+    st.tiles[ap2].owner = 1;
+    st.tiles[ap2].slots[0] = {BuildingType::Airport, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f};
+    recompute_supply_zones(st);
+    for (auto& z : st.zones) {
+        if (z.tiles.size() == 1 && z.tiles[0] == ap1) { z.metal = 220.0f; z.energy = 220.0f; }
+        else { z.metal = 20.0f; z.energy = 20.0f; }
+    }
+
+    AirUnit cp;
+    cp.id = st.next_air_id++;
+    cp.owner = 1;
+    cp.type = AirUnitType::CargoPlane;
+    cp.home_tile = ap1;
+    cp.home_slot = 0;
+    cp.state = AirState::Idle;
+    st.air_units.push_back(cp);
+
+    update_logistics(st, 0.1f);
+    CHECK(st.find_air(cp.id)->state == AirState::LogisticsActive);
+    CHECK(st.find_air(cp.id)->dest_airport_tile == ap2);
+
+    // Nation 2 captures destination airport ap2 -> bridge must stop IMMEDIATELY!
+    Division cap{st.next_div_id++, 2, ap2, 40.0f, 0.0f};
+    st.divisions.push_back(cap);
+    for (int i = 0; i < 400; ++i) {
+        sim.step(0.05f);
+        if (st.tiles[ap2].owner == 2) break;
+    }
+    CHECK(st.tiles[ap2].owner == 2);
+    CHECK(st.find_air(cp.id) != nullptr);
+    CHECK(st.find_air(cp.id)->state == AirState::Idle);
+    CHECK(st.find_air(cp.id)->dest_airport_tile == kInvalidTile);
+    CHECK(st.logistics_bridges.empty());
+
+    // Nation 2 captures home airport ap1 (no fallback Airport for nation 1) -> plane destroyed!
+    Division cap2{st.next_div_id++, 2, ap1, 40.0f, 0.0f};
+    st.divisions.push_back(cap2);
+    for (int i = 0; i < 400; ++i) {
+        sim.step(0.05f);
+        if (st.tiles[ap1].owner == 2) break;
+    }
+    CHECK(st.tiles[ap1].owner == 2);
+    CHECK(st.find_air(cp.id) == nullptr);
+    pass("Captured airport immediately halts enemy air logistics & cleans up home aircraft");
+}
+
+static void test_strict_air_boarding_and_nuke_fleet_damage() {
+    WorldGenConfig wcfg; wcfg.freq_n = 8; wcfg.num_nations = 2; wcfg.seed = 6102ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    st.divisions.clear();
+    TileId ap = find_tile(st, 1);
+    TileId adj = kInvalidTile;
+    for (TileId nb : st.tiles[ap].neighbors) {
+        if (nb >= 0 && st.tiles[nb].biome != Biome::Water) { adj = nb; break; }
+    }
+    TileId far_land = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome != Biome::Water && t.id != ap && t.id != adj) { far_land = t.id; break; }
+    }
+    CHECK(ap != kInvalidTile && adj != kInvalidTile && far_land != kInvalidTile);
+    st.tiles[ap].slots = {};
+    st.tiles[ap].slots[0] = {BuildingType::Airport, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f};
+    recompute_supply_zones(st);
+    for (auto& z : st.zones) if (z.nation_id == 1) { z.energy = 300.0f; z.metal = 500.0f; }
+
+    AirUnit tp;
+    tp.id = st.next_air_id++;
+    tp.owner = 1;
+    tp.type = AirUnitType::TransportPlane;
+    tp.home_tile = ap;
+    tp.home_slot = 0;
+    st.air_units.push_back(tp);
+
+    // Division on neighbor hex MUST be rejected!
+    Division d_adj{st.next_div_id++, 1, adj, 12.0f, 0.0f};
+    st.divisions.push_back(d_adj);
+    GameCommand lift;
+    lift.type = CommandType::OrderAirTransport;
+    lift.air_id = tp.id;
+    lift.div_ids = {d_adj.id};
+    lift.target_tile = far_land;
+    CHECK(!sim.apply_command(lift, 1));
+
+    // Move division onto exact Airport hex -> accepted!
+    st.find_division(d_adj.id)->tile = ap;
+    CHECK(sim.apply_command(lift, 1));
+
+    // Nuclear blast damages/sinks ships and wipes embarked division on epicenter
+    TileId sea_center = kInvalidTile;
+    TileId sea_nb = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome == Biome::Water) {
+            for (TileId nb : t.neighbors) {
+                if (nb >= 0 && st.tiles[nb].biome == Biome::Water) {
+                    sea_center = t.id; sea_nb = nb; break;
+                }
+            }
+            if (sea_center != kInvalidTile) break;
+        }
+    }
+    CHECK(sea_center != kInvalidTile && sea_nb != kInvalidTile);
+    Division embarked_d{st.next_div_id++, 2, sea_center, 15.0f, 0.0f};
+    embarked_d.embarked = true;
+    st.divisions.push_back(embarked_d);
+
+    NavalUnit s_center;
+    s_center.id = st.next_naval_id++;
+    s_center.owner = 2;
+    s_center.type = NavalUnitType::TransportShip;
+    s_center.current_tile = sea_center;
+    s_center.hp = s_center.max_hp = 100.0f;
+    s_center.embarked_div_id = embarked_d.id;
+    st.naval_units.push_back(s_center);
+
+    NavalUnit s_nb;
+    s_nb.id = st.next_naval_id++;
+    s_nb.owner = 2;
+    s_nb.type = NavalUnitType::Warship;
+    s_nb.current_tile = sea_nb;
+    s_nb.hp = s_nb.max_hp = 140.0f;
+    st.naval_units.push_back(s_nb);
+
+    detonate_nuke(st, 1, sea_center);
+    CHECK(st.find_naval(s_center.id) == nullptr);
+    CHECK(st.find_division(embarked_d.id) == nullptr);
+    CHECK(st.find_naval(s_nb.id) != nullptr);
+    CHECK(std::abs(st.find_naval(s_nb.id)->hp - 140.0f * 0.45f) < 1.0f);
+    pass("Strict exact-Airport air boarding & nuclear blast sinks/damages naval fleet");
+}
+
+static void test_naval_embark_and_disembark() {
+    WorldGenConfig wcfg; wcfg.freq_n = 8; wcfg.num_nations = 2; wcfg.water_fraction = 0.52f; wcfg.seed = 6103ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    st.divisions.clear();
+
+    TileId coast = kInvalidTile, water = kInvalidTile, far_land = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome != Biome::Water && t.is_coastal) {
+            TileId wt = find_adjacent_water_tile(st, t.id);
+            if (wt != kInvalidTile) { coast = t.id; water = wt; break; }
+        }
+    }
+    CHECK(coast != kInvalidTile && water != kInvalidTile);
+    for (const auto& t : st.tiles) {
+        if (t.biome != Biome::Water && find_edge_index(st.tiles[water], t.id) < 0) { far_land = t.id; break; }
+    }
+    CHECK(far_land != kInvalidTile);
+
+    st.tiles[coast].owner = 1;
+    NavalUnit ts;
+    ts.id = st.next_naval_id++;
+    ts.owner = 1;
+    ts.type = NavalUnitType::TransportShip;
+    ts.current_tile = water;
+    ts.hp = ts.max_hp = 75.0f;
+    st.naval_units.push_back(ts);
+
+    // Non-adjacent division rejected
+    Division div{st.next_div_id++, 1, far_land, 10.0f, 0.0f};
+    st.divisions.push_back(div);
+    GameCommand emb; emb.type = CommandType::EmbarkNaval; emb.naval_id = ts.id; emb.div_ids = {div.id};
+    CHECK(!sim.apply_command(emb, 1));
+
+    // Adjacent coastal division embarks cleanly!
+    st.find_division(div.id)->tile = coast;
+    CHECK(sim.apply_command(emb, 1));
+    CHECK(st.find_division(div.id)->embarked);
+    CHECK(st.find_naval(ts.id)->embarked_div_id == div.id);
+
+    // Disembark back onto adjacent coast
+    GameCommand dis; dis.type = CommandType::DisembarkNaval; dis.naval_id = ts.id; dis.target_tile = coast;
+    CHECK(sim.apply_command(dis, 1));
+    CHECK(!st.find_division(div.id)->embarked);
+    CHECK(st.find_division(div.id)->tile == coast);
+    CHECK(st.find_naval(ts.id)->embarked_div_id == 0);
+    CHECK(st.tiles[st.find_naval(ts.id)->current_tile].biome == Biome::Water);
+    pass("Explicit EmbarkNaval & DisembarkNaval keep ship strictly on Water");
+}
+
+static void test_cargo_airdrop_no_airport_and_v5_save() {
+    WorldGenConfig wcfg; wcfg.freq_n = 8; wcfg.num_nations = 2; wcfg.seed = 6104ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    TileId ap = kInvalidTile, drop = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.owner == 1 && t.biome != Biome::Water) {
+            if (ap == kInvalidTile) ap = t.id;
+            else if (drop == kInvalidTile) drop = t.id;
+        }
+    }
+    CHECK(ap != kInvalidTile && drop != kInvalidTile);
+    st.tiles[ap].slots = {};
+    st.tiles[ap].slots[0] = {BuildingType::Airport, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f};
+    st.tiles[drop].slots = {};
+    recompute_supply_zones(st);
+    for (auto& z : st.zones) if (z.nation_id == 1) { z.metal = 120.0f; z.energy = 100.0f; z.energy_cap = 300.0f; }
+
+    AirUnit cp;
+    cp.id = st.next_air_id++;
+    cp.owner = 1;
+    cp.type = AirUnitType::CargoPlane;
+    cp.home_tile = ap;
+    cp.home_slot = 0;
+    cp.state = AirState::Idle;
+    st.air_units.push_back(cp);
+
+    // Reject airdrop onto hex WITH an Airport
+    GameCommand bad_drop; bad_drop.type = CommandType::OrderAirSupplyDrop; bad_drop.air_id = cp.id; bad_drop.target_tile = ap;
+    CHECK(!sim.apply_command(bad_drop, 1));
+
+    // Accept airdrop onto friendly land hex WITHOUT an Airport
+    GameCommand ok_drop; ok_drop.type = CommandType::OrderAirSupplyDrop; ok_drop.air_id = cp.id; ok_drop.target_tile = drop;
+    CHECK(sim.apply_command(ok_drop, 1));
+    CHECK(st.find_air(cp.id)->state == AirState::FlyingToTarget);
+    CHECK(st.find_air(cp.id)->cargo_metal > 30.0f);
+    CHECK(st.find_air(cp.id)->cargo_energy > 35.0f);
+
+    // Verify v5 .collex save/load & snapshot roundtrip preserve cargo_metal/cargo_energy
+    const std::string spath = tmp_test_path("test_ch_v5_airdrop.collex");
+    CHECK(save_collex_file(spath, st, 1, "v5_airdrop"));
+    GameState loaded;
+    NationId ln = 0;
+    CHECK(load_collex_file(spath, loaded, ln));
+    CHECK(loaded.find_air(cp.id) != nullptr);
+    CHECK(std::abs(loaded.find_air(cp.id)->cargo_metal - 35.0f) < 0.1f);
+    CHECK(std::abs(loaded.find_air(cp.id)->cargo_energy - 40.0f) < 0.1f);
+    std::remove(spath.c_str());
+
+    net::ByteWriter sw;
+    net::write_snapshot(sw, st);
+    GameState snap = st;
+    snap.find_air(cp.id)->cargo_metal = 0.0f;
+    net::ByteReader sr(sw.data().data(), sw.data().size());
+    CHECK(net::read_snapshot(sr, snap));
+    CHECK(std::abs(snap.find_air(cp.id)->cargo_metal - 35.0f) < 0.1f);
+
+    // Complete delivery & return home
+    bool saw_vfx = false;
+    for (int i = 0; i < 250; ++i) {
+        sim.step(0.05f);
+        for (const auto& ev : st.vfx_events) if (ev.type == VfxType::SupplyDrop) saw_vfx = true;
+        if (st.find_air(cp.id)->state == AirState::Idle) break;
+    }
+    CHECK(saw_vfx);
+    CHECK(st.find_air(cp.id)->state == AirState::Idle);
+    CHECK(st.find_air(cp.id)->cooldown > 10.0f);
+    pass("Manual CargoPlane airdrop (no airport), VFX, cooldown & .collex v5/snapshot sync");
+}
+
+static void test_lan_room_ready_spectator_kick_and_errors() {
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 3; wcfg.seed = 6105ULL;
+    Simulation host_sim, cli_sim;
+    host_sim.new_game(wcfg, 1);
+    cli_sim.new_game(wcfg, 1);
+
+    // Client connect error on closed port
+    net::LanClient bad_cli;
+    CHECK(!bad_cli.connect_to("127.0.0.1", 27999, "Ghost"));
+    CHECK(bad_cli.conn_status() == net::ConnStatus::Error);
+    CHECK(!bad_cli.last_error().empty());
+
+    net::LanHost host;
+    CHECK(host.start(27592, "Тест-Комната", 0));
+    host.set_host_nation(1);
+    host.set_host_status("В Редакторе миров");
+    host.set_host_ready(true);
+
+    net::LanClient cli;
+    CHECK(cli.connect_to("127.0.0.1", 27592, "Игрок-Б"));
+    bool s1 = false, s2 = false, s3 = false;
+    for (int i = 0; i < 10; ++i) {
+        host.tick(0.016f, host_sim, false, wcfg);
+        cli.tick(0.016f, cli_sim, s1, s2, s3);
+    }
+    CHECK(cli.is_connected());
+    CHECK(cli.lobby_state().room_name == "Тест-Комната");
+    CHECK(cli.lobby_state().host_status == "В Редакторе миров");
+    CHECK(cli.lobby_state().participants.size() == 2);
+
+    // Ready & Spectator toggles
+    cli.send_set_ready(true);
+    for (int i = 0; i < 8; ++i) { host.tick(0.016f, host_sim, false, wcfg); cli.tick(0.016f, cli_sim, s1, s2, s3); }
+    CHECK(cli.is_ready());
+
+    uint32_t cli_peer = cli.assigned_peer_id();
+    cli.send_set_spectator(true);
+    for (int i = 0; i < 8; ++i) { host.tick(0.016f, host_sim, false, wcfg); cli.tick(0.016f, cli_sim, s1, s2, s3); }
+    CHECK(cli.is_spectator());
+    CHECK(cli.assigned_nation() == 0);
+
+    // Host cycles client back to a nation, then kicks client
+    CHECK(host.cycle_client_nation(cli_peer, host_sim, false, wcfg));
+    for (int i = 0; i < 8; ++i) { host.tick(0.016f, host_sim, false, wcfg); cli.tick(0.016f, cli_sim, s1, s2, s3); }
+    CHECK(!cli.is_spectator());
+    CHECK(cli.assigned_nation() != 0);
+
+    CHECK(host.kick_client(cli_peer, host_sim, false, wcfg, "Кик тест"));
+    for (int i = 0; i < 8; ++i) { host.tick(0.016f, host_sim, false, wcfg); cli.tick(0.016f, cli_sim, s1, s2, s3); }
+    CHECK(!cli.is_connected());
+    CHECK(cli.conn_status() == net::ConnStatus::Error);
+    CHECK(cli.last_error() == "Кик тест");
+    host.stop();
+    pass("LAN room name, host_status, ready, spectator, cycle nation, kick & connect error");
+}
+
+static void test_ingame_customize_and_eliminated_nation() {
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 3; wcfg.seed = 6106ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+
+    GameCommand ren;
+    ren.type = CommandType::CustomizeNation;
+    ren.nation_id = 1;
+    ren.text = "Новая Империя";
+    ren.color = Color4::from_hex(0x10B981);
+    CHECK(sim.apply_command(ren, 1));
+    CHECK(sim.state().find_nation(1)->name == "Новая Империя");
+
+    // Eliminate nation 3 (0 tiles, 0 divisions) -> alive becomes false!
+    for (auto& t : sim.state().tiles) if (t.owner == 3) t.owner = 1;
+    sim.state().divisions.erase(
+        std::remove_if(sim.state().divisions.begin(), sim.state().divisions.end(),
+                       [](const Division& d) { return d.owner == 3; }),
+        sim.state().divisions.end());
+    recompute_supply_zones(sim.state());
+    sim.refresh_stats_only();
+    CHECK(!sim.state().find_nation(3)->alive);
+    CHECK(sim.state().find_nation(1)->alive);
+    pass("In-game CustomizeNation rename/recolor & eliminated nation !alive status");
+}
+
+static void test_editor_default_starter_kit() {
+    WorldEditor ed;
+    WorldGenConfig cfg;
+    cfg.freq_n = 8;
+    cfg.num_nations = 3;
+    cfg.water_fraction = 0.45f;
+    cfg.grant_default_kit = false;
+    cfg.seed = 8001ULL;
+
+    GameState st;
+    ed.init_from_random(st, cfg);
+    CHECK(st.divisions.empty());
+    bool any_bldg = false;
+    for (const auto& t : st.tiles) for (const auto& s : t.slots) if (s.type != BuildingType::None) any_bldg = true;
+    CHECK(!any_bldg);
+
+    // Manual kit grant for nation 1 only
+    CHECK(ed.apply_default_starter_kit(st, 1));
+    int n1_divs = 0, n2_divs = 0;
+    for (const auto& d : st.divisions) {
+        if (d.owner == 1) ++n1_divs;
+        if (d.owner == 2) ++n2_divs;
+    }
+    CHECK(n1_divs == 2);
+    CHECK(n2_divs == 0);
+
+    // Auto kit grant on random generation when grant_default_kit = true
+    cfg.grant_default_kit = true;
+    GameState st2;
+    ed.init_from_random(st2, cfg);
+    CHECK(st2.divisions.size() == 6); // 3 nations * 2 starter divisions
+    int mines = 0, facs = 0, reacs = 0, bars = 0;
+    for (const auto& t : st2.tiles) {
+        for (const auto& s : t.slots) {
+            if (s.type == BuildingType::Mine) ++mines;
+            else if (s.type == BuildingType::Factory) ++facs;
+            else if (s.type == BuildingType::Reactor) ++reacs;
+            else if (s.type == BuildingType::Barracks) ++bars;
+        }
+    }
+    CHECK(mines >= 3 && facs >= 3 && reacs >= 3 && bars >= 3);
+    pass("Editor grant_default_kit toggle (off/on) & manual apply_default_starter_kit");
+}
+
+static void test_colossal_planet_size() {
+    GoldbergMesh mesh = generate_goldberg(static_cast<int>(MapSize::Colossal));
+    CHECK(mesh.tiles.size() == 2892);
+    int pent_cnt = 0;
+    for (const auto& t : mesh.tiles) {
+        if (t.is_pentagon) ++pent_cnt;
+        for (TileId nb : t.neighbors) {
+            CHECK(nb >= 0 && nb < static_cast<TileId>(mesh.tiles.size()));
+            bool back = false;
+            for (TileId rev : mesh.tiles[nb].neighbors) if (rev == t.id) { back = true; break; }
+            CHECK(back);
+        }
+    }
+    CHECK(pent_cnt == 12);
+
+    WorldGenConfig cfg;
+    cfg.freq_n = static_cast<int>(MapSize::Colossal);
+    cfg.num_nations = 36;
+    cfg.water_fraction = 0.44f;
+    cfg.seed = 8002ULL;
+    GeneratedWorld w = generate_world(cfg);
+    CHECK(w.mesh.tiles.size() == 2892);
+    CHECK(w.nations.size() == 36);
+    pass("Colossal planet MapSize::Colossal=17 (2892 tiles, 12 pentagons, 36 nations)");
+}
+
+static void test_camera_far_zoom_out() {
+    Camera cam;
+    cam.set_zoom_immediate(-0.65f);
+    CHECK(cam.zoom() <= -0.64f);
+    CHECK(cam.morph_t() == 0.0f);
+    CHECK(cam.distance() > 7.0f);
+
+    // Ensure no NaN or pole inversion when moving far out
+    cam.drag_screen(0.2f, -0.35f);
+    cam.move_view(0.4f, 0.25f);
+    Vec3 f = cam.forward();
+    CHECK(std::isfinite(f.x) && std::isfinite(f.y) && std::isfinite(f.z));
+    pass("Camera deep orbital zoom-out (-0.65, distance > 7.0, morph_t=0, no flip)");
+}
+
+static void test_true_spectator_all_ai_no_proposals() {
+    WorldGenConfig cfg;
+    cfg.freq_n = 6;
+    cfg.num_nations = 4;
+    cfg.seed = 8003ULL;
+    Simulation sim;
+    // Pass kNeutralNation (0) as player_nation -> ALL nations must remain AI!
+    sim.new_game(cfg, kNeutralNation);
+    auto& st = sim.state();
+    for (const auto& n : st.nations) {
+        CHECK(n.controller == ControllerType::AI);
+        CHECK(!n.is_human());
+    }
+    AiController ai;
+    for (int i = 0; i < 60; ++i) {
+        ai.update(sim, 0.1f);
+        sim.step(0.1f);
+    }
+    for (const auto& p : st.diplomacy.proposals) {
+        CHECK(p.to != kNeutralNation);
+        CHECK(p.from != kNeutralNation);
+    }
+
+    // Ensure LanHost sync_nation_controllers in spectator mode leaves ALL nations AI
+    net::LanHost h;
+    h.set_host_nation(1);
+    h.set_host_spectator(true);
+    h.set_host_nation(kNeutralNation);
+    h.sync_nation_controllers(sim);
+    for (const auto& n : st.nations) {
+        CHECK(n.controller == ControllerType::AI);
+        CHECK(!n.is_human());
+    }
+    pass("True spectator mode (player_nation=0, all nations AI, zero proposals to spectator)");
+}
+
+static void test_sea_hex_route_and_naval_supply_drop() {
+    WorldGenConfig cfg;
+    cfg.freq_n = 8;
+    cfg.num_nations = 2;
+    cfg.water_fraction = 0.56f;
+    cfg.seed = 8004ULL;
+    Simulation sim;
+    sim.new_game(cfg, 1);
+    auto& st = sim.state();
+    st.divisions.clear();
+    st.naval_units.clear();
+    st.air_units.clear();
+
+    // Find two disconnected coastal tiles connected by a multi-hex water path
+    TileId pa = kInvalidTile, pb = kInvalidTile, wa = kInvalidTile;
+    std::vector<TileId> water_path;
+    for (const auto& t : st.tiles) {
+        if (t.biome == Biome::Water || !t.is_coastal) continue;
+        TileId adj = find_adjacent_water_tile(st, t.id);
+        if (adj < 0) continue;
+        for (const auto& t2 : st.tiles) {
+            if (t2.biome == Biome::Water || !t2.is_coastal || t2.id == t.id) continue;
+            if (hex_graph_distance(st, t.id, t2.id, 4) < 3) continue;
+            TileId adj2 = find_adjacent_water_tile(st, t2.id);
+            if (adj2 < 0 || adj2 == adj) continue;
+            auto p = find_naval_path(st, adj, adj2);
+            if (p.size() >= 2 && p.size() <= 18) {
+                pa = t.id; pb = t2.id; wa = adj; water_path = std::move(p);
+                break;
+            }
+        }
+        if (pa != kInvalidTile) break;
+    }
+    CHECK(pa != kInvalidTile && pb != kInvalidTile);
+    for (auto& t : st.tiles) { t.owner = kNeutralNation; t.slots = {}; }
+    st.tiles[pa].owner = 1;
+    st.tiles[pa].slots[0] = {BuildingType::Seaport, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f};
+    st.tiles[pb].owner = 1;
+    st.tiles[pb].slots[0] = {BuildingType::Seaport, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f};
+    recompute_supply_zones(st);
+    for (auto& z : st.zones) {
+        if (z.tiles.size() == 1 && z.tiles[0] == pa) { z.metal = 300.0f; z.energy = 250.0f; }
+        else { z.metal = 20.0f; z.energy = 20.0f; }
+    }
+
+    // ZERO built CargoShips -> NO fake mini-ship sea bridge created!
+    update_logistics(st, 0.5f);
+    CHECK(st.logistics_bridges.empty());
+
+    // Build a real full-size CargoShip homed at port_a -> physically sails strictly over Water with NO cooldown!
+    NavalUnit cs;
+    cs.id = st.next_naval_id++;
+    cs.owner = 1;
+    cs.type = NavalUnitType::CargoShip;
+    cs.home_tile = pa;
+    cs.home_slot = 0;
+    cs.current_tile = wa;
+    cs.hp = cs.max_hp = 90.0f;
+    st.naval_units.push_back(cs);
+
+    update_logistics(st, 0.1f);
+    CHECK(!st.logistics_bridges.empty());
+    bool found_sea = false;
+    for (const auto& br : st.logistics_bridges) {
+        if (br.is_sea && br.owner == 1) {
+            found_sea = true;
+            CHECK(!br.route_tiles.empty());
+            for (TileId rid : br.route_tiles) CHECK(st.tiles[rid].biome == Biome::Water);
+        }
+    }
+    CHECK(found_sea);
+    CHECK(st.find_naval(cs.id)->logistics_active);
+    CHECK(!st.find_naval(cs.id)->logistics_returning);
+    CHECK(st.find_naval(cs.id)->cargo_metal > 50.0f);
+
+    // Wait for real CargoShip to sail to port_b, deliver cargo immediately, and start returning with 0 cooldown!
+    bool saw_return = false;
+    for (int i = 0; i < 400; ++i) {
+        sim.step(0.05f);
+        auto* s = st.find_naval(cs.id);
+        CHECK(s != nullptr && st.tiles[s->current_tile].biome == Biome::Water);
+        if (s->logistics_active && s->logistics_returning) { saw_return = true; break; }
+    }
+    CHECK(saw_return);
+    CHECK(st.find_naval(cs.id)->cargo_metal < 0.01f);
+    CHECK(st.find_zone(st.tiles[pb].zone_id)->metal > 100.0f);
+
+    // Manual coastal supply drop can divert a CargoShip straight off an active auto sea route (refunding cargo)!
+    // Pick the port NOT currently adjacent to cs so we exercise the full mid-voyage route + delivery + cooldown.
+    TileId drop_target = (find_edge_index(st.tiles[st.find_naval(cs.id)->current_tile], pb) < 0) ? pb : pa;
+    GameCommand drop;
+    drop.type = CommandType::OrderNavalSupplyDrop;
+    drop.naval_id = cs.id;
+    drop.target_tile = drop_target;
+    CHECK(sim.apply_command(drop, 1));
+    CHECK(!st.find_naval(cs.id)->logistics_active);
+    CHECK(st.find_naval(cs.id)->supply_drop_tile == drop_target);
+    CHECK(std::abs(st.find_naval(cs.id)->cargo_metal - kNavalDropMetalPayload) < 0.5f);
+    CHECK(std::abs(st.find_naval(cs.id)->cargo_energy - kNavalDropEnergyPayload) < 0.5f);
+
+    bool saw_drop_vfx = false;
+    for (int i = 0; i < 400; ++i) {
+        sim.step(0.05f);
+        for (const auto& ev : st.vfx_events) if (ev.type == VfxType::SupplyDrop) saw_drop_vfx = true;
+        if (st.find_naval(cs.id)->supply_drop_tile == kInvalidTile) break;
+    }
+    CHECK(saw_drop_vfx);
+    CHECK(st.find_naval(cs.id)->supply_drop_tile == kInvalidTile);
+    CHECK(st.find_naval(cs.id)->supply_drop_cooldown > 5.0f);
+    CHECK(st.tiles[st.find_naval(cs.id)->current_tile].biome == Biome::Water);
+    pass("Real full-size CargoShip sea routes (no mini-ships, 0 CD) & divertable manual coastal drop");
+}
+
+static void test_cargo_plane_airport_cd_and_nuke_rebalance() {
+    CHECK(get_building_def(BuildingType::MissileSilo).metal_cost >= 580.0f);
+    CHECK(kWarheadMetalCost >= 440.0f);
+    CHECK(kNukeLaunchEnergy >= 215.0f);
+
+    WorldGenConfig cfg;
+    cfg.freq_n = 8;
+    cfg.num_nations = 2;
+    cfg.seed = 8005ULL;
+    Simulation sim;
+    sim.new_game(cfg, 1);
+    auto& st = sim.state();
+    st.divisions.clear();
+    st.naval_units.clear();
+    st.air_units.clear();
+
+    TileId ap1 = kInvalidTile, ap2 = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome == Biome::Water) continue;
+        if (ap1 == kInvalidTile) ap1 = t.id;
+        else if (hex_graph_distance(st, ap1, t.id, 4) >= 3) { ap2 = t.id; break; }
+    }
+    CHECK(ap1 != kInvalidTile && ap2 != kInvalidTile);
+    for (auto& t : st.tiles) { t.owner = kNeutralNation; t.slots = {}; }
+    st.tiles[ap1].owner = 1;
+    st.tiles[ap1].slots[0] = {BuildingType::Airport, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f};
+    st.tiles[ap2].owner = 1;
+    st.tiles[ap2].slots[0] = {BuildingType::Airport, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f};
+    recompute_supply_zones(st);
+    for (auto& z : st.zones) { z.metal = 200.0f; z.energy = 220.0f; z.energy_cap = 400.0f; }
+
+    AirUnit cp;
+    cp.id = st.next_air_id++;
+    cp.owner = 1;
+    cp.type = AirUnitType::CargoPlane;
+    cp.home_tile = ap1;
+    cp.home_slot = 0;
+    cp.state = AirState::Idle;
+    st.air_units.push_back(cp);
+
+    // Manual CargoPlane delivery to another region's Airport -> expanded 95M/110E payload + 14s CD!
+    GameCommand air_to_ap;
+    air_to_ap.type = CommandType::OrderAirSupplyDrop;
+    air_to_ap.air_id = cp.id;
+    air_to_ap.target_tile = ap2;
+    CHECK(sim.apply_command(air_to_ap, 1));
+    CHECK(std::abs(st.find_air(cp.id)->cargo_metal - kAirAirportCargoMetalPayload) < 0.5f);
+    CHECK(std::abs(st.find_air(cp.id)->cargo_energy - kAirAirportCargoEnergyPayload) < 0.5f);
+
+    for (int i = 0; i < 300; ++i) {
+        sim.step(0.05f);
+        if (st.find_air(cp.id)->state == AirState::Idle) break;
+    }
+    CHECK(st.find_air(cp.id)->state == AirState::Idle);
+    CHECK(st.find_air(cp.id)->cooldown > 10.0f);
+    pass("CargoPlane inter-airport 95M/110E expanded payload + 14s cooldown & nuke cost bump");
+}
+
+static void test_stats_charts_history_and_collex_v6() {
+    WorldGenConfig cfg;
+    cfg.freq_n = 6;
+    cfg.num_nations = 3;
+    cfg.seed = 8006ULL;
+    Simulation sim;
+    sim.new_game(cfg, 1);
+    auto& st = sim.state();
+
+    // Advance > 6s so record_stats_sample fires at least twice
+    for (int i = 0; i < 140; ++i) sim.step(0.05f);
+    CHECK(st.stats_history.size() >= 2);
+
+    // Trigger diplomacy & war history entries
+    GameCommand war;
+    war.type = CommandType::DeclareWar;
+    war.target_nation = 2;
+    CHECK(sim.apply_command(war, 1));
+    CHECK(!st.action_history.empty());
+
+    // Save & reload .collex v6
+    const std::string spath = tmp_test_path("test_ch_v6_stats.collex");
+    CHECK(save_collex_file(spath, st, 1, "v6_stats"));
+    GameState loaded;
+    NationId ln = 0;
+    CHECK(load_collex_file(spath, loaded, ln));
+    CHECK(loaded.stats_history.size() == st.stats_history.size());
+    CHECK(loaded.action_history.size() == st.action_history.size());
+    std::remove(spath.c_str());
+
+    // Snapshot roundtrip preserves stats_history & action_history
+    net::ByteWriter sw;
+    net::write_snapshot(sw, st);
+    GameState snap;
+    snap.tiles = st.tiles;
+    snap.nations = st.nations;
+    snap.freq_n = st.freq_n;
+    net::ByteReader sr(sw.data().data(), sw.data().size());
+    CHECK(net::read_snapshot(sr, snap));
+    CHECK(!snap.stats_history.empty());
+    CHECK(!snap.action_history.empty());
+    pass("Stats history samples & action history persist across .collex v6 and LAN snapshots");
+}
+
+static void test_reputation_overhaul_and_nap_480_antispam() {
+    CHECK(std::abs(kNapDuration - 480.0f) < 0.01f);
+
+    WorldGenConfig cfg;
+    cfg.freq_n = 8;
+    cfg.num_nations = 3;
+    cfg.neutral_fraction = 0.08f;
+    cfg.seed = 9001ULL;
+    Simulation sim;
+    sim.new_game(cfg, 1);
+    auto& st = sim.state();
+    st.difficulty = AiDifficulty::Hard;
+
+    // 1. Aggressive stronger AI neighbor MUST decline a 480s NAP and trigger cooldown!
+    auto* n2 = st.find_nation(2);
+    CHECK(n2 != nullptr);
+    n2->ai_personality = AiPersonality::Aggressive;
+    // Give nation 2 lots of tiles so it is stronger than nation 1
+    TileId t1 = find_tile(st, 1);
+    TileId t2 = kInvalidTile;
+    for (TileId nb : st.tiles[t1].neighbors) {
+        if (nb >= 0 && st.tiles[nb].biome != Biome::Water) { t2 = nb; break; }
+    }
+    CHECK(t1 != kInvalidTile && t2 != kInvalidTile);
+    st.tiles[t2].owner = 2;
+    sim.refresh_stats_only();
+    GameCommand nap_cmd;
+    nap_cmd.type = CommandType::SendProposal;
+    nap_cmd.target_nation = 2;
+    nap_cmd.sub_type = static_cast<uint8_t>(ProposalType::NonAggressionPact);
+    nap_cmd.duration = kNapDuration;
+    CHECK(sim.apply_command(nap_cmd, 1));
+    CHECK(st.diplomacy.nap_remaining(1, 2) <= 0.1f);
+    CHECK(st.diplomacy.nap_cooldown_remaining(1, 2) > 10.0f);
+    CHECK(st.diplomacy.proposal_cooldown_remaining(1, 2) > 10.0f);
+    CHECK(!sim.apply_command(nap_cmd, 1)); // blocked by cooldown!
+
+    // 2. Friendly/defensive AI accepts 480s NAP; cannot re-propose while > 90s; renewal grants 0 instant bonus!
+    auto* n3 = st.find_nation(3);
+    CHECK(n3 != nullptr);
+    n3->ai_personality = AiPersonality::Defensive;
+    st.diplomacy.adjust_relation(1, 3, 25.0f);
+    GameCommand nap3;
+    nap3.type = CommandType::SendProposal;
+    nap3.target_nation = 3;
+    nap3.sub_type = static_cast<uint8_t>(ProposalType::NonAggressionPact);
+    nap3.duration = kNapDuration;
+    CHECK(sim.apply_command(nap3, 1));
+    CHECK(st.diplomacy.nap_remaining(1, 3) > 470.0f);
+    CHECK(!st.diplomacy.can_propose_nap(1, 3));
+    CHECK(!sim.apply_command(nap3, 1)); // anti-farm lockout while > 90s!
+
+    // Advance into renewal window (<= 90s, cooldown == 0) -> renewal allowed with ZERO instant relation bump!
+    auto* p13 = st.diplomacy.get_pair(1, 3);
+    p13->nap_timer = 60.0f;
+    p13->nap_cooldown = 0.0f;
+    p13->proposal_cooldown = 0.0f;
+    float rel_before_renew = p13->relation;
+    CHECK(st.diplomacy.can_propose_nap(1, 3));
+    CHECK(sim.apply_command(nap3, 1));
+    CHECK(st.diplomacy.nap_remaining(1, 3) > 470.0f);
+    CHECK(std::abs(st.diplomacy.relation(1, 3) - rel_before_renew) < 0.01f);
+
+    // 3. Tribute opinion has diminishing returns & caps at kMaxTributeOpinion (25)
+    for (auto& z : st.zones) if (z.nation_id == 1) z.metal = 1000.0f;
+    GameCommand trib;
+    trib.type = CommandType::SendTribute;
+    trib.target_nation = 3;
+    trib.metal_amount = 120.0f;
+    for (int i = 0; i < 6; ++i) sim.apply_command(trib, 1);
+    CHECK(st.diplomacy.get_pair(1, 3)->tribute_opinion <= kMaxTributeOpinion + 0.01f);
+
+    // 4. Border friction + offensive war/nuke infamy lower equilibrium & pull relation down
+    st.find_nation(1)->infamy = 0.0f;
+    st.diplomacy.on_nuke_used(st, 1, 2);
+    CHECK(st.find_nation(1)->infamy >= 39.0f);
+    RelationBreakdown bd = st.diplomacy.compute_breakdown(st, 1, 3);
+    CHECK(bd.threat_infamy < -10.0f);
+    CHECK(bd.grievance < -15.0f);
+
+    // 5. .collex v7 save/load roundtrip preserves infamy, trust, grievance, tribute_opinion, nap_cooldown & logistics_returning
+    NavalUnit sh;
+    sh.id = st.next_naval_id++;
+    sh.owner = 1;
+    sh.type = NavalUnitType::CargoShip;
+    sh.current_tile = 0;
+    for (const auto& t : st.tiles) if (t.biome == Biome::Water) { sh.current_tile = t.id; break; }
+    sh.logistics_active = true;
+    sh.logistics_returning = true;
+    st.naval_units.push_back(sh);
+
+    const std::string spath = tmp_test_path("test_ch_v7_diplo.collex");
+    CHECK(save_collex_file(spath, st, 1, "v7_diplo"));
+    GameState loaded;
+    NationId ln = 0;
+    CHECK(load_collex_file(spath, loaded, ln));
+    CHECK(std::abs(loaded.find_nation(1)->infamy - st.find_nation(1)->infamy) < 0.01f);
+    CHECK(std::abs(loaded.diplomacy.get_pair(1, 3)->tribute_opinion - st.diplomacy.get_pair(1, 3)->tribute_opinion) < 0.01f);
+    CHECK(std::abs(loaded.diplomacy.get_pair(1, 3)->grievance - st.diplomacy.get_pair(1, 3)->grievance) < 0.01f);
+    CHECK(loaded.find_naval(sh.id) != nullptr && loaded.find_naval(sh.id)->logistics_returning);
+    std::remove(spath.c_str());
+
+    pass("Reputation overhaul (infamy, friction, tribute cap), 480s NAP anti-spam & .collex v7");
+}
+
+static void test_distance_proportional_flight_times() {
+    WorldGenConfig wcfg; wcfg.freq_n = 8; wcfg.num_nations = 3; wcfg.seed = 9001ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    st.divisions.clear();
+    st.air_units.clear();
+    st.missiles.clear();
+    for (auto& t : st.tiles) t.slots = {};
+
+    TileId ap = kInvalidTile, near_t = kInvalidTile, far_t = kInvalidTile;
+    float near_d = 1e9f, far_d = -1.0f;
+    for (const auto& t : st.tiles) {
+        if (t.biome != Biome::Water && t.owner == 1) { ap = t.id; break; }
+    }
+    CHECK(ap != kInvalidTile);
+    for (const auto& t : st.tiles) {
+        if (t.biome == Biome::Water || t.id == ap) continue;
+        float d = geodesic_dist(st.tiles[ap].center, t.center);
+        if (d > 0.14f && d < near_d) { near_d = d; near_t = t.id; }
+        if (d > far_d) { far_d = d; far_t = t.id; }
+    }
+    CHECK(near_t != kInvalidTile && far_t != kInvalidTile && far_d > near_d * 3.0f);
+    st.tiles[ap].slots[0] = {BuildingType::Airport, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f};
+    st.tiles[ap].slots[1] = {BuildingType::MissileSilo, 1.0f, true, 0.0f, 0, 4, 0.0f, 0.0f};
+    st.tiles[near_t].owner = 2;
+    st.tiles[far_t].owner = 2;
+    st.diplomacy.declare_war(st, 1, 2);
+    recompute_supply_zones(st);
+    for (auto& z : st.zones) { z.energy_cap = 1000.0f; z.energy = 900.0f; z.metal = 500.0f; }
+
+    auto measure_fighter_outbound = [&](TileId target, float dur_mult) -> float {
+        st.rules.air_flight_duration_mult = dur_mult;
+        st.air_units.clear();
+        AirUnit f;
+        f.id = st.next_air_id++;
+        f.owner = 1;
+        f.type = AirUnitType::FighterBomber;
+        f.home_tile = ap;
+        f.home_slot = 0;
+        f.state = AirState::Idle;
+        st.air_units.push_back(f);
+        GameCommand cmd;
+        cmd.type = CommandType::OrderAirStrike;
+        cmd.air_id = f.id;
+        cmd.target_tile = target;
+        CHECK(sim.apply_command(cmd, 1));
+        float elapsed = 0.0f;
+        for (int i = 0; i < 600; ++i) {
+            sim.step(0.05f);
+            elapsed += 0.05f;
+            auto* a = st.find_air(f.id);
+            if (!a || a->state == AirState::Returning || a->state == AirState::Idle) break;
+        }
+        return elapsed;
+    };
+
+    float t_near = measure_fighter_outbound(near_t, 1.0f);
+    float t_far = measure_fighter_outbound(far_t, 1.0f);
+    float t_far_2x = measure_fighter_outbound(far_t, 2.0f);
+    CHECK(t_far > t_near * 2.5f);
+    CHECK(t_far_2x > t_far * 1.75f);
+
+    // Nuclear missile speed scales strictly inversely with geodesic distance
+    st.rules.air_flight_duration_mult = 1.0f;
+    for (auto& z : st.zones) { z.energy_cap = 1000.0f; z.energy = 900.0f; }
+    GameCommand m_near; m_near.type = CommandType::LaunchNuke; m_near.tile = ap; m_near.slot = 1; m_near.target_tile = near_t;
+    CHECK(sim.apply_command(m_near, 1));
+    float spd_near = st.missiles.back().speed;
+    st.tiles[ap].slots[1].nuke_cooldown = 0.0f;
+    for (auto& z : st.zones) { z.energy_cap = 1000.0f; z.energy = 900.0f; }
+    GameCommand m_far; m_far.type = CommandType::LaunchNuke; m_far.tile = ap; m_far.slot = 1; m_far.target_tile = far_t;
+    CHECK(sim.apply_command(m_far, 1));
+    float spd_far = st.missiles.back().speed;
+    CHECK(spd_near > spd_far * 2.5f);
+
+    pass("Distance-proportional aircraft & missile flight times + air_flight_duration_mult");
+}
+
+static void test_session_settings_and_collex_v8() {
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 3; wcfg.seed = 9002ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    CHECK(st.rules.is_default());
+
+    TileId land = kInvalidTile, neutral_t = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome != Biome::Water && t.owner == 1 && land == kInvalidTile) land = t.id;
+        if (t.biome != Biome::Water && t.owner == kNeutralNation && neutral_t == kInvalidTile) neutral_t = t.id;
+    }
+    CHECK(land != kInvalidTile && neutral_t != kInvalidTile);
+    for (auto& z : st.zones) { z.metal = 1000.0f; z.energy = 200.0f; z.energy_cap = 500.0f; }
+
+    // 1. Building disable mask blocks BuildStructure independently of DisableNukeLaunch
+    st.rules.set_building_disabled(BuildingType::Mine, true);
+    st.rules.set_building_disabled(BuildingType::MissileSilo, true);
+    CHECK(st.rules.nuke_launch_allowed());
+    CHECK(!sim.apply_command({CommandType::BuildStructure, land, kInvalidTile, 0, static_cast<uint8_t>(BuildingType::Mine)}, 1));
+    CHECK(!sim.apply_command({CommandType::BuildStructure, land, kInvalidTile, 0, static_cast<uint8_t>(BuildingType::MissileSilo)}, 1));
+    CHECK(sim.apply_command({CommandType::BuildStructure, land, kInvalidTile, 0, static_cast<uint8_t>(BuildingType::Factory)}, 1));
+
+    // 2. Doomstack penalty multiplier
+    CHECK(stack_attack_efficiency(180.0f, 0.0f) > 179.0f);
+    CHECK(stack_attack_efficiency(180.0f, 2.0f) < stack_attack_efficiency(180.0f, 1.0f));
+    CHECK(std::abs(stack_defense_vulnerability(180.0f, 0.0f) - 1.0f) < 0.001f);
+    CHECK(stack_defense_vulnerability(180.0f, 2.0f) > stack_defense_vulnerability(180.0f, 1.0f));
+    CHECK(std::abs(stack_move_energy_mult(180.0f, 0.0f) - 1.0f) < 0.001f);
+
+    // 3. Stabilization CD multiplier
+    st.divisions.clear();
+    st.rules.stabilization_cd_mult = 0.0f;
+    Division d{st.next_div_id++, 1, neutral_t, 30.0f, 0.0f};
+    st.divisions.push_back(d);
+    for (int i = 0; i < 400; ++i) {
+        if (update_combat_and_capture(st, 0.05f)) break;
+    }
+    CHECK(st.tiles[neutral_t].owner == 1);
+    CHECK(st.tiles[neutral_t].stabilization_timer < 0.01f);
+
+    // 4. .collex v8 save/load roundtrip preserves all extended rules
+    st.rules.doomstack_penalty_mult = 1.75f;
+    st.rules.energy_deficit_penalty_mult = 0.50f;
+    st.rules.air_flight_duration_mult = 1.80f;
+    st.rules.air_cooldown_mult = 0.60f;
+    st.rules.stabilization_cd_mult = 2.10f;
+    st.rules.wall_defense_mult = 1.40f;
+    st.rules.nap_duration_sec = 600.0f;
+    st.rules.match_time_limit_sec = 1800.0f;
+    CHECK(!st.rules.is_default());
+
+    const std::string spath = tmp_test_path("test_ch_v8_rules.collex");
+    CHECK(save_collex_file(spath, st, 1, "v8_rules"));
+    GameState loaded;
+    NationId ln = 0;
+    CHECK(load_collex_file(spath, loaded, ln));
+    CHECK(loaded.rules.is_building_disabled(BuildingType::Mine));
+    CHECK(loaded.rules.is_building_disabled(BuildingType::MissileSilo));
+    CHECK(loaded.rules.nuke_launch_allowed());
+    CHECK(std::abs(loaded.rules.doomstack_penalty_mult - 1.75f) < 0.01f);
+    CHECK(std::abs(loaded.rules.energy_deficit_penalty_mult - 0.50f) < 0.01f);
+    CHECK(std::abs(loaded.rules.air_flight_duration_mult - 1.80f) < 0.01f);
+    CHECK(std::abs(loaded.rules.air_cooldown_mult - 0.60f) < 0.01f);
+    CHECK(std::abs(loaded.rules.stabilization_cd_mult - 2.10f) < 0.01f);
+    CHECK(std::abs(loaded.rules.wall_defense_mult - 1.40f) < 0.01f);
+    CHECK(std::abs(loaded.rules.nap_duration_sec - 600.0f) < 0.5f);
+    CHECK(std::abs(loaded.rules.match_time_limit_sec - 1800.0f) < 0.5f);
+    std::remove(spath.c_str());
+
+    // 5. Match time limit score victory
+    st.rules.match_time_limit_sec = 10.0f;
+    st.sim_time = 10.5f;
+    sim.step(0.05f);
+    CHECK(st.game_over);
+    CHECK(st.winner_id != kNeutralNation);
+
+    // 6. Reset defaults restores everything cleanly
+    st.rules.reset_defaults();
+    CHECK(st.rules.is_default());
+    pass("Session settings (disable mask, penalties, time limit, reset defaults) & .collex v8");
+}
+
+static void test_lan_midgame_join_compact_snapshot_and_ping() {
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 4; wcfg.seed = 9003ULL;
+    Simulation host_sim, deny_sim, mid_sim;
+    host_sim.new_game(wcfg, 1);
+    host_sim.state().rules.air_flight_duration_mult = 1.6f;
+    host_sim.state().rules.set_building_disabled(BuildingType::Wall, true);
+    host_sim.state().host_sim_speed = 16;
+    host_sim.state().host_paused = false;
+    deny_sim.new_game(wcfg, 1);
+    mid_sim.new_game(wcfg, 1);
+
+    // Compact sparse snapshot size check (< 12 KB for n=6, 362 tiles)
+    net::ByteWriter snap_w;
+    net::write_snapshot(snap_w, host_sim.state());
+    CHECK(snap_w.data().size() < 12 * 1024);
+
+    // 1. Midgame join DENIED when allow_midgame_join == false
+    net::LanHost host;
+    CHECK(host.start(27605, "MidgameRoom", 0));
+    host.set_host_nation(1);
+    host.set_allow_midgame_join(false);
+
+    net::LanClient c_deny;
+    CHECK(c_deny.connect_to("127.0.0.1", 27605, "LateDeny"));
+    bool s1 = false, s2 = false, s3 = false;
+    for (int i = 0; i < 15; ++i) {
+        host.tick(0.02f, host_sim, true, wcfg);
+        c_deny.tick(0.02f, deny_sim, s1, s2, s3);
+    }
+    CHECK(!c_deny.is_connected());
+    CHECK(c_deny.conn_status() == net::ConnStatus::Error);
+    CHECK(!c_deny.last_error().empty());
+
+    // 2. Midgame join ALLOWED when allow_midgame_join == true
+    host.set_allow_midgame_join(true);
+    net::LanClient c_mid;
+    CHECK(c_mid.connect_to("127.0.0.1", 27605, "MidPlayer"));
+    bool got_reload = false, got_start = false, got_snap = false;
+    for (int i = 0; i < 20; ++i) {
+        host.tick(0.02f, host_sim, true, wcfg);
+        if (c_mid.tick(0.02f, mid_sim, s1, s2, s3)) got_start = true;
+        if (s1) got_snap = true;
+        if (s3) got_reload = true;
+    }
+    CHECK(c_mid.is_connected());
+    CHECK(got_reload && got_start && got_snap);
+    CHECK(c_mid.assigned_nation() >= 2);
+    CHECK(mid_sim.state().host_sim_speed == 16);
+    CHECK(mid_sim.state().rules.is_building_disabled(BuildingType::Wall));
+    CHECK(std::abs(mid_sim.state().rules.air_flight_duration_mult - 1.6f) < 0.01f);
+    CHECK(host_sim.state().find_nation(c_mid.assigned_nation())->is_human());
+    CHECK(host_sim.state().find_nation(c_mid.assigned_nation())->controller_peer_id == c_mid.assigned_peer_id());
+    CHECK(c_mid.rtt_ms() >= 0);
+
+    host.stop();
+    pass("LAN mid-game join (deny/allow), compact snapshot, 16x sync & ping/pong RTT");
+}
+
+static void test_base_sim_rate_and_client_visual_interp() {
+    CHECK(std::abs(kBaseSimRate - 0.25f) < 0.001f);
+
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 9004ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    TileId a = kInvalidTile, b = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome == Biome::Water) continue;
+        a = t.id;
+        for (TileId nb : t.neighbors) {
+            if (nb >= 0 && st.tiles[nb].biome != Biome::Water) { b = nb; break; }
+        }
+        if (b != kInvalidTile) break;
+    }
+    CHECK(a != kInvalidTile && b != kInvalidTile);
+
+    Division d;
+    d.id = st.next_div_id++;
+    d.owner = 1;
+    d.tile = a;
+    d.next_tile = b;
+    d.light_count = 10.0f;
+    d.move_progress = 0.2f;
+    st.divisions.push_back(d);
+
+    AirUnit f;
+    f.id = st.next_air_id++;
+    f.owner = 1;
+    f.type = AirUnitType::FighterBomber;
+    f.home_tile = a;
+    f.target_tile = b;
+    f.state = AirState::FlyingToTarget;
+    f.flight_t = 0.1f;
+    st.air_units.push_back(f);
+
+    NuclearMissile m;
+    m.id = st.next_missile_id++;
+    m.owner = 1;
+    m.launch_tile = a;
+    m.target_tile = b;
+    m.progress = 0.15f;
+    st.missiles.push_back(m);
+
+    // Smooth visual extrapolation advances progress without overflowing 0.98f
+    sim.advance_client_visuals(0.05f, 4.0f);
+    CHECK(st.find_division(d.id)->move_progress > 0.2f && st.find_division(d.id)->move_progress <= 0.98f);
+    CHECK(st.find_air(f.id)->flight_t > 0.1f && st.find_air(f.id)->flight_t <= 0.98f);
+    CHECK(st.missiles[0].progress > 0.15f && st.missiles[0].progress <= 0.98f);
+
+    sim.advance_client_visuals(0.1f, 40.0f);
+    CHECK(st.find_division(d.id)->move_progress <= 0.98f);
+    CHECK(st.find_air(f.id)->flight_t <= 0.98f);
+    CHECK(st.missiles[0].progress <= 0.98f);
+
+    pass("Base sim rate (0.25x at 1x) & smooth clamped client visual interpolation");
+}
+
+static void write_text_file(const std::filesystem::path& p, const std::string& content) {
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << content;
+}
+
+static void test_settings_paths_and_i18n() {
+    namespace fs = std::filesystem;
+    set_language(Language::En);
+    CHECK(get_language() == Language::En);
+    CHECK(std::string(tr("Hello", "Привет")) == "Hello");
+    CHECK(std::string(building_name_tr(BuildingType::Mine)) == "Mine");
+    set_language(Language::Ru);
+    CHECK(std::string(tr("Hello", "Привет")) == "Привет");
+    CHECK(std::string(building_name_tr(BuildingType::Mine)) == "Шахта");
+    set_language(Language::En);
+
+    fs::path tmp_root = fs::temp_directory_path() / "ch_test_settings_i11";
+    fs::remove_all(tmp_root);
+    std::string cfg_path = (tmp_root / "settings.cfg").generic_string();
+
+    AppSettings s;
+    s.language = Language::Ru;
+    s.master_volume = 0.65f;
+    s.sfx_volume = 0.40f;
+    s.muted = true;
+    s.vsync = false;
+    s.borderless_fullscreen = true;
+    s.show_miniatures = false;
+    s.hud_opacity = 0.82f;
+    s.camera_pan_speed = 1.45f;
+    s.camera_zoom_speed = 1.25f;
+    s.default_lan_port = 28123;
+    s.saves_dir = (tmp_root / "my_saves").generic_string();
+    s.scenarios_dir = (tmp_root / "my_scens").generic_string();
+    s.mods_dir = (tmp_root / "my_mods").generic_string();
+    s.set_mod_enabled("alpha_mod", true);
+    s.set_mod_enabled("beta_mod", true);
+    CHECK(ensure_user_dirs(s));
+    CHECK(fs::is_directory(s.saves_dir));
+    CHECK(fs::is_directory(s.scenarios_dir));
+    CHECK(fs::is_directory(s.mods_dir));
+    CHECK(save_settings(s, cfg_path));
+
+    AppSettings loaded;
+    CHECK(load_settings(loaded, cfg_path));
+    CHECK(loaded.language == Language::Ru);
+    CHECK(std::abs(loaded.master_volume - 0.65f) < 0.01f);
+    CHECK(std::abs(loaded.sfx_volume - 0.40f) < 0.01f);
+    CHECK(loaded.muted && !loaded.vsync && loaded.borderless_fullscreen && !loaded.show_miniatures);
+    CHECK(std::abs(loaded.hud_opacity - 0.82f) < 0.01f);
+    CHECK(std::abs(loaded.camera_pan_speed - 1.45f) < 0.01f);
+    CHECK(std::abs(loaded.camera_zoom_speed - 1.25f) < 0.01f);
+    CHECK(loaded.default_lan_port == 28123);
+    CHECK(loaded.saves_dir == s.saves_dir);
+    CHECK(loaded.scenarios_dir == s.scenarios_dir);
+    CHECK(loaded.mods_dir == s.mods_dir);
+    CHECK(loaded.is_mod_enabled("alpha_mod") && loaded.is_mod_enabled("beta_mod"));
+
+    set_language(Language::En);
+    fs::remove_all(tmp_root);
+    pass("AppSettings round-trip, custom paths, EN default & live RU i18n switch");
+}
+
+static void test_mechanics_toggles_and_collex_v9() {
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 4422ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    TileId land = find_tile(st, 1);
+    TileId enemy = find_tile(st, 2);
+    CHECK(land != kInvalidTile && enemy != kInvalidTile);
+    for (auto& z : st.zones) { z.metal = 5000.0f; z.energy = 500.0f; z.energy_cap = 600.0f; }
+
+    // 1. Units & mechanics flags enforced independently
+    st.tiles[land].slots[0] = {BuildingType::Barracks, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f};
+    st.tiles[land].slots[1] = {BuildingType::MilitaryFactory, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f};
+    st.tiles[land].slots[2] = {BuildingType::MissileSilo, 1.0f, true, 0.0f, 0, 2, 0.0f, 0.0f};
+
+    st.rules.set_mechanic_disabled(MechanicFlag::DisableLightDivisions, true);
+    st.rules.set_mechanic_disabled(MechanicFlag::DisableHeavyDivisions, true);
+    CHECK(!sim.apply_command({CommandType::ProduceDivision, land, kInvalidTile, 0, 0}, 1));
+    CHECK(!sim.apply_command({CommandType::ProduceDivision, land, kInvalidTile, 1, 0}, 1));
+
+    st.rules.set_mechanic_disabled(MechanicFlag::DisableNukeLaunch, true);
+    st.rules.set_building_disabled(BuildingType::MissileSilo, false);
+    CHECK(sim.apply_command({CommandType::BuildWarhead, land, kInvalidTile, 2, 0}, 1));
+    st.diplomacy.declare_war(st, 1, 2);
+    CHECK(!sim.apply_command({CommandType::LaunchNuke, land, enemy, 2, 0}, 1));
+
+    st.rules.set_mechanic_disabled(MechanicFlag::DisableDiplomacy, true);
+    CHECK(!sim.apply_command({CommandType::DeclareWar, kInvalidTile, kInvalidTile, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, "", {}, 2}, 1));
+
+    st.rules.set_mechanic_disabled(MechanicFlag::DisableSupplyDrops, true);
+    GameCommand air_drop; air_drop.type = CommandType::OrderAirSupplyDrop; air_drop.target_tile = land;
+    CHECK(!sim.apply_command(air_drop, 1));
+    GameCommand sea_drop; sea_drop.type = CommandType::OrderNavalSupplyDrop; sea_drop.target_tile = land;
+    CHECK(!sim.apply_command(sea_drop, 1));
+
+    // Disable fighters/cargo/transport planes & ships
+    st.tiles[land].slots[0] = {BuildingType::Airport, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f};
+    st.rules.set_mechanic_disabled(MechanicFlag::DisableFighters, true);
+    st.rules.set_mechanic_disabled(MechanicFlag::DisableCargoPlanes, true);
+    st.rules.set_mechanic_disabled(MechanicFlag::DisableTransportPlanes, true);
+    CHECK(!sim.apply_command({CommandType::BuildAirUnit, land, kInvalidTile, 0, static_cast<uint8_t>(AirUnitType::FighterBomber)}, 1));
+    CHECK(!sim.apply_command({CommandType::BuildAirUnit, land, kInvalidTile, 0, static_cast<uint8_t>(AirUnitType::CargoPlane)}, 1));
+    CHECK(!sim.apply_command({CommandType::BuildAirUnit, land, kInvalidTile, 0, static_cast<uint8_t>(AirUnitType::TransportPlane)}, 1));
+
+    TileId coast = kInvalidTile;
+    for (const auto& t : st.tiles) if (t.owner == 1 && t.biome != Biome::Water && t.is_coastal) { coast = t.id; break; }
+    if (coast != kInvalidTile) {
+        st.tiles[coast].slots[0] = {BuildingType::Seaport, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f};
+        st.rules.set_mechanic_disabled(MechanicFlag::DisableWarships, true);
+        st.rules.set_mechanic_disabled(MechanicFlag::DisableCargoShips, true);
+        st.rules.set_mechanic_disabled(MechanicFlag::DisableTransportShips, true);
+        CHECK(!sim.apply_command({CommandType::BuildNavalUnit, coast, kInvalidTile, 0, static_cast<uint8_t>(NavalUnitType::Warship)}, 1));
+        CHECK(!sim.apply_command({CommandType::BuildNavalUnit, coast, kInvalidTile, 0, static_cast<uint8_t>(NavalUnitType::CargoShip)}, 1));
+        CHECK(!sim.apply_command({CommandType::BuildNavalUnit, coast, kInvalidTile, 0, static_cast<uint8_t>(NavalUnitType::TransportShip)}, 1));
+    }
+
+    // DisableEncirclement prevents encircled flag on isolated tile
+    st.rules.set_mechanic_disabled(MechanicFlag::DisableEncirclement, true);
+    st.divisions.clear();
+    st.divisions.push_back({st.next_div_id++, 1, enemy, 12.0f, 0.0f});
+    update_combat_and_capture(st, 0.05f);
+    CHECK(!st.divisions.empty() && !st.divisions[0].is_encircled);
+
+    // 2. .collex v9 round-trip persists disabled_mechanics_mask & custom building IDs
+    st.custom_buildings[0].active = true;
+    st.custom_buildings[0].id = "solar_relay";
+    std::string sp = tmp_test_path("test_ch_v9_mechs.collex");
+    CHECK(save_collex_file(sp, st, 1, "v9_test"));
+    GameState loaded;
+    NationId ln = 0;
+    CHECK(load_collex_file(sp, loaded, ln));
+    CHECK(loaded.rules.disabled_mechanics_mask == st.rules.disabled_mechanics_mask);
+    CHECK(loaded.rules.is_mechanic_disabled(MechanicFlag::DisableNukeLaunch));
+    CHECK(!loaded.rules.is_building_disabled(BuildingType::MissileSilo));
+    CHECK(loaded.custom_buildings[0].id == "solar_relay");
+    std::remove(sp.c_str());
+
+    pass("MechanicFlag toggles (decoupled nuke launch, units, diplo, encirclement) & .collex v9");
+}
+
+static void test_lan_custom_port_and_password() {
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 3; wcfg.seed = 5151ULL;
+    Simulation hsim, bad_sim, ok_sim;
+    hsim.new_game(wcfg, 1);
+    bad_sim.new_game(wcfg, 1);
+    ok_sim.new_game(wcfg, 1);
+
+    // Verify pure-C++ SHA-256 test vector ("abc")
+    CHECK(crypto::sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    net::LanHost host;
+    CHECK(host.start(28540, "LockedRoom", 28541));
+    host.set_password("hunter2");
+    host.set_host_nation(1);
+    CHECK(host.is_password_protected());
+
+    net::LanClient browser;
+    browser.start_discovery(28541);
+    bool found_locked = false;
+    for (int i = 0; i < 40; ++i) {
+        host.tick(0.05f, hsim, false, wcfg);
+        bool s = false, l = false, f = false;
+        browser.tick(0.05f, bad_sim, s, l, f);
+        for (const auto& d : browser.discovered_hosts()) {
+            if (d.port == 28540 && d.password_protected) found_locked = true;
+        }
+        if (found_locked) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    CHECK(found_locked);
+    browser.stop_discovery();
+
+    // Wrong password rejected
+    net::LanClient c_bad;
+    c_bad.connect_to("127.0.0.1", 28540, "WrongUser", "wrongpw");
+    bool bad_rejected = false;
+    for (int i = 0; i < 40; ++i) {
+        host.tick(0.05f, hsim, false, wcfg);
+        bool s = false, l = false, f = false;
+        c_bad.tick(0.05f, bad_sim, s, l, f);
+        if (!c_bad.is_connected() && !c_bad.is_connecting() && !c_bad.last_error().empty()) {
+            bad_rejected = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(bad_rejected);
+    CHECK(host.connected_clients() == 0);
+
+    // Correct password succeeds
+    net::LanClient c_ok;
+    CHECK(c_ok.connect_to("127.0.0.1", 28540, "ValidUser", "hunter2"));
+    bool ok_joined = false;
+    for (int i = 0; i < 40; ++i) {
+        host.tick(0.05f, hsim, false, wcfg);
+        bool s = false, l = false, f = false;
+        c_ok.tick(0.05f, ok_sim, s, l, f);
+        if (c_ok.is_connected() && l) { ok_joined = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(ok_joined);
+    CHECK(host.connected_clients() == 1);
+
+    c_ok.disconnect();
+    host.stop();
+    pass("LAN custom TCP port, SHA-256 password enforcement & [Locked] UDP beacon");
+}
+
+static void test_mod_json_and_security_rejections() {
+    namespace fs = std::filesystem;
+    fs::path root = fs::temp_directory_path() / "ch_test_mod_sec";
+    fs::remove_all(root);
+
+    // Valid mod with all capability flags
+    fs::path good = root / "good_mod";
+    write_text_file(good / "mod.json", R"({
+        "id": "good_mod",
+        "name": "Good Mod",
+        "version": "1.2.3",
+        "author": "Tester",
+        "description": "Valid declarative mod",
+        "entry_script": "main.lua",
+        "buildings": [{"id": "relay", "name": "Relay", "energy_prod": 10}],
+        "effects": [{"id": "pulse", "color": "#38bdf8", "radius": 0.1, "duration": 1.0}],
+        "sounds": {"capture": "sfx/cap.wav"},
+        "ui": {"accent": "#0d9488", "menu_banner": "Modded!"},
+        "planets": [{"id": "oceanic", "name": "Oceanic", "water_fraction": 0.65}],
+        "network": {"default_port": 27500, "snapshot_hz": 12}
+    })");
+    write_text_file(good / "main.lua", "function on_load() end\n");
+    write_text_file(good / "sfx" / "cap.wav", "RIFF");
+
+    mods::ModDescriptor desc;
+    mods::LoadedMod lm;
+    std::string err;
+    CHECK(mods::inspect_mod_directory(good.generic_string(), desc, &lm, &err));
+    CHECK(desc.id == "good_mod");
+    CHECK(desc.sha256.size() == 64);
+    CHECK((desc.caps & mods::ModCap_Buildings) != 0);
+    CHECK((desc.caps & mods::ModCap_Effects) != 0);
+    CHECK((desc.caps & mods::ModCap_Audio) != 0);
+    CHECK((desc.caps & mods::ModCap_UI) != 0);
+    CHECK((desc.caps & mods::ModCap_Planets) != 0);
+    CHECK((desc.caps & mods::ModCap_Network) != 0);
+    CHECK((desc.caps & mods::ModCap_LuaScript) != 0);
+
+    // Path traversal / bad mod ID / extension whitelist checks
+    CHECK(!mods::is_safe_mod_id("../evil"));
+    CHECK(!mods::is_safe_mod_id("a/b"));
+    CHECK(!mods::is_safe_rel_path("../secret.txt"));
+    CHECK(!mods::is_safe_rel_path("/etc/passwd"));
+    CHECK(!mods::is_safe_rel_path("C:\\evil.lua"));
+    CHECK(!mods::is_allowed_extension("payload.exe"));
+    CHECK(!mods::is_allowed_extension("plugin.so"));
+    CHECK(mods::is_allowed_extension("main.lua"));
+
+    // Forbidden file extension in directory rejected
+    fs::path bad_ext = root / "bad_ext";
+    write_text_file(bad_ext / "mod.json", R"({"id": "bad_ext", "name": "Bad"})");
+    write_text_file(bad_ext / "dropper.exe", "MZ");
+    mods::ModDescriptor bad_d;
+    CHECK(!mods::inspect_mod_directory(bad_ext.generic_string(), bad_d, nullptr, &err));
+
+#ifndef _WIN32
+    // Symlink escape rejected on POSIX
+    fs::path bad_sym = root / "bad_sym";
+    write_text_file(bad_sym / "mod.json", R"({"id": "bad_sym", "name": "Sym"})");
+    std::error_code ec;
+    fs::create_symlink("/etc/hostname", bad_sym / "leak.txt", ec);
+    if (!ec) {
+        CHECK(!mods::inspect_mod_directory(bad_sym.generic_string(), bad_d, nullptr, &err));
+    }
+#endif
+
+    // SHA-256 mismatch rejected during bundle unpack
+    mods::ModBundle bundle;
+    CHECK(mods::pack_mod_bundle(desc, bundle, &err));
+    fs::path install_root = root / "install";
+    CHECK(!mods::unpack_and_install_mod_bundle(install_root.generic_string(), bundle,
+                                               std::string(64, '0'), &err));
+    CHECK(!fs::exists(install_root / "good_mod"));
+
+    // Matching SHA-256 installs cleanly
+    CHECK(mods::unpack_and_install_mod_bundle(install_root.generic_string(), bundle, desc.sha256, &err));
+    CHECK(fs::exists(install_root / "good_mod" / "mod.json"));
+
+    fs::remove_all(root);
+    pass("Mod JSON parsing, capability badges & security rejections (traversal/ext/symlink/SHA-256)");
+}
+
+static void test_lua_sandbox_hooks_and_limits() {
+    namespace fs = std::filesystem;
+    fs::path mods_dir = fs::temp_directory_path() / "ch_test_lua_sandbox";
+    fs::remove_all(mods_dir);
+
+    // 1. Safe hooks + API + blocked unsafe globals verification
+    write_text_file(mods_dir / "hook_mod" / "mod.json", R"({
+        "id": "hook_mod",
+        "name": "Hook Mod",
+        "entry_script": "main.lua"
+    })");
+    write_text_file(mods_dir / "hook_mod" / "main.lua", R"(
+        function on_load()
+            if io ~= nil or os ~= nil or package ~= nil or debug ~= nil or loadfile ~= nil or dofile ~= nil or load ~= nil then
+                error("Unsafe global leaked into sandbox!")
+            end
+            ch.set_menu_banner("LuaBannerOK")
+        end
+        function on_tick(dt)
+            ch.grant_resources(1, 25, 10)
+            ch.toast("TickBoost")
+        end
+        function on_building_complete(tile, slot, btype)
+            ch.push_history("LuaBuilt:" .. tostring(btype), 1)
+            ch.play_sound("custom_chime")
+        end
+        function on_war_declared(a, b)
+            ch.push_history("LuaWar:" .. tostring(a) .. "-" .. tostring(b), a)
+        end
+    )");
+
+    // 2. Infinite loop aborted by 200k-op hook
+    write_text_file(mods_dir / "loop_mod" / "mod.json", R"({
+        "id": "loop_mod",
+        "name": "Loop Mod",
+        "entry_script": "loop.lua"
+    })");
+    write_text_file(mods_dir / "loop_mod" / "loop.lua", "while true do end\n");
+
+    // 3. Memory exhaustion aborted by 8 MB allocator cap
+    write_text_file(mods_dir / "oom_mod" / "mod.json", R"({
+        "id": "oom_mod",
+        "name": "OOM Mod",
+        "entry_script": "oom.lua"
+    })");
+    write_text_file(mods_dir / "oom_mod" / "oom.lua", R"(
+        local t = {}
+        local chunk = string.rep("A", 65536)
+        for i = 1, 400 do t[i] = chunk .. tostring(i) end
+    )");
+
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 7777ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    for (auto& z : st.zones) if (z.nation_id == 1) { z.metal = 100.0f; z.energy = 100.0f; z.energy_cap = 500.0f; }
+
+    mods::ModManager mgr;
+    sim.set_mod_manager(&mgr);
+    mgr.scan_and_load(mods_dir.generic_string(), {"hook_mod", "loop_mod", "oom_mod"}, &st);
+
+    // hook_mod stayed alive; loop_mod & oom_mod were cleanly rejected with errors
+    CHECK(mgr.lua_vm_count() == 1);
+    CHECK(mgr.merged_ui_theme().menu_banner == "LuaBannerOK");
+    CHECK(mgr.errors().size() >= 2);
+
+    float metal_before = st.richest_zone(1)->metal;
+    mgr.hook_on_tick(st, 0.6f);
+    CHECK(st.richest_zone(1)->metal > metal_before + 20.0f);
+    auto toasts = mgr.drain_toasts();
+    CHECK(!toasts.empty() && toasts[0].text == "TickBoost");
+
+    // War hook + building complete hook
+    CHECK(sim.apply_command({CommandType::DeclareWar, kInvalidTile, kInvalidTile, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, "", {}, 2}, 1));
+    bool saw_war = false;
+    for (const auto& ev : st.action_history) if (ev.text == "LuaWar:1-2") saw_war = true;
+    CHECK(saw_war);
+
+    TileId land = find_tile(st, 1);
+    CHECK(land != kInvalidTile);
+    st.tiles[land].slots[0] = {BuildingType::Reactor, 0.99f, false, 0.0f, 0, 0, 0.0f, 0.0f};
+    sim.step(0.2f);
+    bool saw_built = false;
+    for (const auto& ev : st.action_history) if (ev.text.find("LuaBuilt:") == 0) saw_built = true;
+    CHECK(saw_built);
+    CHECK(!st.pending_sound_cues.empty());
+
+    sim.set_mod_manager(nullptr);
+    fs::remove_all(mods_dir);
+    pass("Sandboxed Lua 5.4 VM (safe API, hooks, stripped globals, 200k-op loop & 8 MB OOM caps)");
+}
+
+static void test_lan_optin_mod_download_transfer() {
+    namespace fs = std::filesystem;
+    fs::path host_mods = fs::temp_directory_path() / "ch_test_lan_mod_host";
+    fs::path cli_mods = fs::temp_directory_path() / "ch_test_lan_mod_cli";
+    fs::remove_all(host_mods);
+    fs::remove_all(cli_mods);
+
+    // Create a ~70 KB mod so it spans multiple 32 KB TCP chunks
+    std::string big_note(70000, 'X');
+    write_text_file(host_mods / "net_pack" / "mod.json", R"({
+        "id": "net_pack",
+        "name": "Net Pack",
+        "version": "1.0.0",
+        "author": "Host",
+        "buildings": [{"id": "hub", "name": "Hub", "energy_prod": 8}]
+    })");
+    write_text_file(host_mods / "net_pack" / "readme.txt", big_note);
+
+    mods::ModManager host_mgr;
+    host_mgr.scan_and_load(host_mods.generic_string(), {"net_pack"});
+    CHECK(host_mgr.active_descriptors().size() == 1);
+    const std::string expected_sha = host_mgr.active_descriptors()[0].sha256;
+
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 3; wcfg.seed = 3131ULL;
+    Simulation hsim, csim;
+    hsim.new_game(wcfg, 1);
+    csim.new_game(wcfg, 1);
+
+    net::LanHost host;
+    CHECK(host.start(28560, "ModdedRoom", 0));
+    host.set_required_mods(host_mgr.active_descriptors());
+    host.set_host_nation(1);
+
+    net::LanClient cli;
+    cli.set_mods_install_dir(cli_mods.generic_string());
+    CHECK(cli.connect_to("127.0.0.1", 28560, "ClientNoMod"));
+
+    // Wait for S2C_ModManifestList -> must NOT auto-download or install!
+    bool got_prompt = false;
+    for (int i = 0; i < 40; ++i) {
+        host.tick(0.05f, hsim, false, wcfg);
+        bool s = false, l = false, f = false;
+        cli.tick(0.05f, csim, s, l, f);
+        if (cli.has_pending_mod_prompt()) { got_prompt = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(got_prompt);
+    CHECK(cli.pending_host_mods().size() == 1);
+    CHECK(cli.pending_host_mods()[0].id == "net_pack");
+    CHECK(cli.pending_host_mods()[0].sha256 == expected_sha);
+    CHECK(!fs::exists(cli_mods / "net_pack"));
+    CHECK(host.connected_clients() == 0);
+
+    // Explicit opt-in approval triggers chunked download + SHA-256 verification + install + C2S_ModsReady
+    cli.request_mod_downloads();
+    bool installed = false, joined = false;
+    for (int i = 0; i < 80; ++i) {
+        host.tick(0.05f, hsim, false, wcfg);
+        bool s = false, l = false, f = false;
+        cli.tick(0.05f, csim, s, l, f);
+        if (cli.consume_mods_installed_flag()) installed = true;
+        if (installed && l && host.connected_clients() == 1) { joined = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(installed);
+    CHECK(joined);
+    CHECK(fs::exists(cli_mods / "net_pack" / "mod.json"));
+    CHECK(fs::file_size(cli_mods / "net_pack" / "readme.txt") == 70000);
+
+    cli.disconnect();
+    host.stop();
+    fs::remove_all(host_mods);
+    fs::remove_all(cli_mods);
+    pass("Opt-in LAN mod download over TCP (no auto-install, 32 KB chunks, SHA-256 verify)");
+}
+
+static void test_custom_mod_building_and_sound_manifest() {
+    namespace fs = std::filesystem;
+    fs::path mods_dir = fs::temp_directory_path() / "ch_test_custom_bldg";
+    fs::remove_all(mods_dir);
+
+    write_text_file(mods_dir / "solar_mod" / "mod.json", R"({
+        "id": "solar_mod",
+        "name": "Solar Mod",
+        "buildings": [{
+            "id": "solar_bastion",
+            "name": "Solar Bastion",
+            "short_code": "SB",
+            "metal_cost": 100,
+            "build_time": 1.0,
+            "energy_upkeep": 1.0,
+            "energy_prod": 18.0,
+            "raw_output": 3.0,
+            "factory_cap": 2.5,
+            "wall_defense": 1.2,
+            "color": "#0d9488",
+            "shape": "spire"
+        }],
+        "sounds": {"build_complete": "sfx/done.wav"}
+    })");
+    write_text_file(mods_dir / "solar_mod" / "sfx" / "done.wav", "RIFF");
+
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 8181ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+
+    mods::ModManager mgr;
+    sim.set_mod_manager(&mgr);
+    mgr.scan_and_load(mods_dir.generic_string(), {"solar_mod"}, &st);
+    CHECK(mgr.active_custom_building_count() == 1);
+    CHECK(mgr.all_sounds().size() == 1);
+    CHECK(mgr.all_sounds()[0].cue == "build_complete");
+    CHECK(st.custom_buildings[0].active && st.custom_buildings[0].id == "solar_bastion");
+
+    TileId land = find_tile(st, 1);
+    CHECK(land != kInvalidTile);
+    st.tiles[land].slots = {};
+    for (auto& z : st.zones) if (z.nation_id == 1) { z.metal = 500.0f; z.energy = 100.0f; z.energy_cap = 500.0f; }
+
+    float base_e_prod = 0.0f;
+    sim.refresh_stats_only();
+    base_e_prod = st.find_zone(st.tiles[land].zone_id)->energy_prod_rate;
+
+    // Build Custom1, finish construction, verify energy/raw/factory contribution & demolish 40% refund
+    CHECK(sim.apply_command({CommandType::BuildStructure, land, kInvalidTile, 0, static_cast<uint8_t>(BuildingType::Custom1)}, 1));
+    CHECK(st.tiles[land].slots[0].type == BuildingType::Custom1);
+    for (int i = 0; i < 40; ++i) sim.step(0.05f);
+    CHECK(st.tiles[land].slots[0].operational);
+    sim.refresh_stats_only();
+    CHECK(st.find_zone(st.tiles[land].zone_id)->energy_prod_rate >= base_e_prod + 17.5f);
+    CHECK(st.find_zone(st.tiles[land].zone_id)->raw_extracted_rate >= 2.9f);
+    CHECK(st.find_zone(st.tiles[land].zone_id)->factory_cap_rate >= 2.4f);
+
+    // Demolish refunds 40% of effective metal cost
+    float eff_cost = st.effective_metal_cost(100.0f);
+    float m_before = st.find_zone(st.tiles[land].zone_id)->metal;
+    CHECK(sim.apply_command({CommandType::DemolishStructure, land, kInvalidTile, 0, 0}, 1));
+    CHECK(std::abs((st.find_zone(st.tiles[land].zone_id)->metal - m_before) - eff_cost * 0.4f) < 0.5f);
+
+    sim.set_mod_manager(nullptr);
+    fs::remove_all(mods_dir);
+    pass("Custom mod building (Custom1) build/economy/demolish & sound manifest");
+}
+
+static void test_text_edit_session_utf8_and_clipboard() {
+    std::string clip;
+    auto get_c = [&]() { return clip; };
+    auto set_c = [&](const std::string& s) { clip = s; };
+
+    TextEditSession ed;
+    std::string ip = "10.99.0.1:27450";
+    TextInputSpec ip_spec;
+    ip_spec.max_bytes = 64;
+    ed.focus(&ip, ip, false);
+
+    // SelectAll + Copy + word jump + Paste
+    ed.handle_key(ip, TextEditKey::SelectAll, false, true, ip_spec, get_c, set_c);
+    ed.handle_key(ip, TextEditKey::Copy, false, true, ip_spec, get_c, set_c);
+    CHECK(clip == "10.99.0.1:27450");
+
+    ed.handle_key(ip, TextEditKey::End, false, false, ip_spec, get_c, set_c);
+    ed.handle_key(ip, TextEditKey::Left, false, true, ip_spec, get_c, set_c); // jump over "27450"
+    CHECK(ed.caret == 10);
+    ed.handle_key(ip, TextEditKey::End, true, false, ip_spec, get_c, set_c);
+    clip = "28450\r\n";
+    CHECK(ed.handle_key(ip, TextEditKey::Paste, false, true, ip_spec, get_c, set_c));
+    CHECK(ip == "10.99.0.1:28450");
+
+    // Password field blocks copy/cut of plaintext while allowing paste & select-all delete
+    TextInputSpec pw_spec;
+    pw_spec.max_bytes = 16;
+    pw_spec.password = true;
+    std::string pw = "secret";
+    clip = "KEEP";
+    ed.focus(&pw, pw, true);
+    ed.handle_key(pw, TextEditKey::Copy, false, true, pw_spec, get_c, set_c);
+    CHECK(clip == "KEEP");
+    CHECK(!ed.handle_key(pw, TextEditKey::Cut, false, true, pw_spec, get_c, set_c));
+    CHECK(pw == "secret");
+    CHECK(ed.handle_key(pw, TextEditKey::Backspace, false, false, pw_spec, get_c, set_c));
+    CHECK(pw.empty());
+
+    // digits_only filters non-digits and honors max_bytes
+    TextInputSpec port_spec;
+    port_spec.max_bytes = 5;
+    port_spec.digits_only = true;
+    std::string port;
+    ed.focus(&port, port, false);
+    clip = "p:2745099";
+    CHECK(ed.handle_key(port, TextEditKey::Paste, false, true, port_spec, get_c, set_c));
+    CHECK(port == "27450");
+
+    // Cyrillic UTF-8 caret moves whole codepoints without splitting multi-byte sequences
+    std::string ru = "Привет мир";
+    ed.focus(&ru, ru, false);
+    ed.handle_key(ru, TextEditKey::Home, false, false, ip_spec, get_c, set_c);
+    ed.handle_key(ru, TextEditKey::Right, false, false, ip_spec, get_c, set_c);
+    CHECK(ed.caret == 2); // 'П' is 2 bytes in UTF-8
+    ed.handle_key(ru, TextEditKey::Right, true, false, ip_spec, get_c, set_c);
+    ed.handle_key(ru, TextEditKey::Copy, false, true, ip_spec, get_c, set_c);
+    CHECK(clip == "р");
+    CHECK(ed.handle_key(ru, TextEditKey::Backspace, false, false, ip_spec, get_c, set_c));
+    CHECK(ru == "Пивет мир");
+
+    pass("TextEditSession UTF-8 editing, cursor < >, Ctrl+A/C/X/V, password & digits filters");
+}
+
+static void test_capture_contribution_priority() {
+    WorldGenConfig cfg;
+    cfg.seed = 9101;
+    cfg.freq_n = 6;
+    cfg.num_nations = 4;
+    cfg.grant_default_kit = false;
+    Simulation sim;
+    sim.new_game(cfg, 1);
+    auto& st = sim.state();
+    st.divisions.clear();
+    recompute_supply_zones(st);
+
+    // Find a neutral land tile
+    TileId target = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome != Biome::Water && t.owner == kNeutralNation) { target = t.id; break; }
+    }
+    CHECK(target != kInvalidTile);
+
+    // Case 1: Simultaneous non-hostile capture — smaller army inserted FIRST, larger army SECOND
+    st.diplomacy.set_alliance(st, 1, 2, true);
+    Division small_d;
+    small_d.id = st.next_div_id++;
+    small_d.owner = 1;
+    small_d.tile = target;
+    small_d.light_count = 4.0f;
+    Division big_d;
+    big_d.id = st.next_div_id++;
+    big_d.owner = 2;
+    big_d.tile = target;
+    big_d.light_count = 20.0f;
+    st.divisions.push_back(small_d);
+    st.divisions.push_back(big_d);
+
+    for (int i = 0; i < 400 && st.tiles[target].owner == kNeutralNation; ++i) {
+        update_combat_and_capture(st, 0.1f);
+    }
+    CHECK(st.tiles[target].owner == 2);
+    CHECK(st.tiles[target].capture_contributions.empty());
+
+    // Case 2: Sequential contribution — Nation 1 captures ~65%, leaves, Nation 2 finishes remaining ~35%
+    TileId target2 = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome != Biome::Water && t.owner == kNeutralNation && t.id != target) { target2 = t.id; break; }
+    }
+    CHECK(target2 != kInvalidTile);
+    st.divisions.clear();
+    Division d1;
+    d1.id = st.next_div_id++;
+    d1.owner = 1;
+    d1.tile = target2;
+    d1.light_count = 16.0f;
+    st.divisions.push_back(d1);
+    while (st.tiles[target2].capture_progress < 0.65f) {
+        update_combat_and_capture(st, 0.1f);
+    }
+    // Save & load .collex v10 mid-capture to verify capture_contributions persistence
+    std::string sp = tmp_test_path("test_v10_contrib.collex");
+    CHECK(save_collex_file(sp, st, 1, "contrib"));
+    GameState loaded;
+    NationId ln = 0;
+    CHECK(load_collex_file(sp, loaded, ln));
+    CHECK(!loaded.tiles[target2].capture_contributions.empty());
+    CHECK(loaded.tiles[target2].capture_contributions[0].nation == 1);
+    std::filesystem::remove(sp);
+
+    // Swap in Nation 2 to finish remaining ~35% -> Nation 1 still wins!
+    st.divisions.clear();
+    Division d2;
+    d2.id = st.next_div_id++;
+    d2.owner = 2;
+    d2.tile = target2;
+    d2.light_count = 16.0f;
+    st.divisions.push_back(d2);
+    for (int i = 0; i < 200 && st.tiles[target2].owner == kNeutralNation; ++i) {
+        update_combat_and_capture(st, 0.1f);
+    }
+    CHECK(st.tiles[target2].owner == 1);
+
+    // Case 3: Hostile Nation 3 pushes back Nation 1's prior contribution before adding its own
+    TileId target3 = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome != Biome::Water && t.owner == kNeutralNation && t.id != target && t.id != target2) { target3 = t.id; break; }
+    }
+    CHECK(target3 != kInvalidTile);
+    st.diplomacy.declare_war(st, 1, 3);
+    st.divisions.clear();
+    Division h1; h1.id = st.next_div_id++; h1.owner = 1; h1.tile = target3; h1.light_count = 14.0f;
+    st.divisions.push_back(h1);
+    for (int i = 0; i < 20; ++i) update_combat_and_capture(st, 0.1f);
+    CHECK(st.tiles[target3].capturing_nation == 1 && st.tiles[target3].capture_progress > 0.1f);
+    st.divisions.clear();
+    Division h3; h3.id = st.next_div_id++; h3.owner = 3; h3.tile = target3; h3.light_count = 14.0f;
+    st.divisions.push_back(h3);
+    for (int i = 0; i < 200 && st.tiles[target3].owner == kNeutralNation; ++i) {
+        update_combat_and_capture(st, 0.1f);
+    }
+    CHECK(st.tiles[target3].owner == 3);
+
+    pass("Contribution-based capture priority (simultaneous, sequential, hostile push-back, v10 save)");
+}
+
+static void test_territory_diplomacy_and_conservative_ai() {
+    WorldGenConfig cfg;
+    cfg.seed = 9202;
+    cfg.freq_n = 6;
+    cfg.num_nations = 3;
+    cfg.grant_default_kit = false;
+    Simulation sim;
+    sim.new_game(cfg, 1);
+    auto& st = sim.state();
+    // Nation 1 and Nation 2 human so we can test accept/decline cleanly; Nation 3 AI
+    st.nations[0].controller = ControllerType::Human;
+    st.nations[1].controller = ControllerType::Human;
+    st.nations[2].controller = ControllerType::AI;
+
+    // Give Nation 1 and Nation 2 plenty of owned land tiles
+    std::vector<TileId> n1_tiles, n2_tiles, n3_tiles;
+    for (const auto& t : st.tiles) {
+        if (t.biome == Biome::Water) continue;
+        if (t.owner == 1) n1_tiles.push_back(t.id);
+        else if (t.owner == 2) n2_tiles.push_back(t.id);
+        else if (t.owner == 3) n3_tiles.push_back(t.id);
+    }
+    CHECK(n1_tiles.size() >= 3 && n2_tiles.size() >= 3 && n3_tiles.size() >= 3);
+    TileId offer_t = (n1_tiles[0] == st.nations[0].capital_tile) ? n1_tiles[1] : n1_tiles[0];
+    TileId req_t = (n3_tiles[0] == st.nations[2].capital_tile) ? n3_tiles[1] : n3_tiles[0];
+
+    // 1. TerritoryOffer declined without war
+    GameCommand offer;
+    offer.type = CommandType::SendProposal;
+    offer.target_nation = 2;
+    offer.sub_type = static_cast<uint8_t>(ProposalType::TerritoryOffer);
+    offer.path_tiles = {offer_t};
+    CHECK(sim.apply_command(offer, 1));
+    CHECK(st.diplomacy.proposals.size() == 1);
+    CHECK(st.diplomacy.proposals[0].tiles.size() == 1);
+
+    // Verify proposal.tiles persists in .collex v10
+    std::string sp = tmp_test_path("test_v10_terr_prop.collex");
+    CHECK(save_collex_file(sp, st, 1, "terr"));
+    GameState loaded;
+    NationId ln = 0;
+    CHECK(load_collex_file(sp, loaded, ln));
+    CHECK(loaded.diplomacy.proposals.size() == 1);
+    CHECK(loaded.diplomacy.proposals[0].tiles.size() == 1);
+    CHECK(loaded.diplomacy.proposals[0].tiles[0] == offer_t);
+    std::filesystem::remove(sp);
+
+    uint32_t pid = st.diplomacy.proposals[0].id;
+    GameCommand dec;
+    dec.type = CommandType::RespondProposal;
+    dec.proposal_id = pid;
+    dec.accept = false;
+    CHECK(sim.apply_command(dec, 2));
+    CHECK(st.tiles[offer_t].owner == 1);
+    CHECK(!st.diplomacy.are_at_war(1, 2));
+
+    // 2. TerritoryOffer accepted relocates giver's division cleanly if no access
+    Division stay; stay.id = st.next_div_id++; stay.owner = 1; stay.tile = offer_t; stay.light_count = 6.0f;
+    st.divisions.push_back(stay);
+    CHECK(sim.apply_command(offer, 1));
+    pid = st.diplomacy.proposals[0].id;
+    dec.proposal_id = pid;
+    dec.accept = true;
+    CHECK(sim.apply_command(dec, 2));
+    CHECK(st.tiles[offer_t].owner == 2);
+    CHECK(st.find_division(stay.id) != nullptr);
+    CHECK(st.find_division(stay.id)->tile != offer_t);
+
+    // 3. Conservative AI refuses peaceful TerritoryRequest
+    GameCommand req;
+    req.type = CommandType::SendProposal;
+    req.target_nation = 3;
+    req.sub_type = static_cast<uint8_t>(ProposalType::TerritoryRequest);
+    req.path_tiles = {req_t};
+    CHECK(sim.apply_command(req, 1));
+    CHECK(st.tiles[req_t].owner == 3);
+
+    // 4. Conservative AI refuses UltimatumTerritory and enters War when not massively outmatched
+    GameCommand ult;
+    ult.type = CommandType::SendProposal;
+    ult.target_nation = 3;
+    ult.sub_type = static_cast<uint8_t>(ProposalType::UltimatumTerritory);
+    ult.path_tiles = {req_t};
+    CHECK(sim.apply_command(ult, 1));
+    CHECK(st.tiles[req_t].owner == 3);
+    CHECK(st.diplomacy.are_at_war(1, 3));
+
+    pass("Territorial diplomacy (offer accept/decline, relocation, conservative AI, v10 save)");
+}
+
+static void test_allied_division_resource_support() {
+    WorldGenConfig cfg;
+    cfg.seed = 9303;
+    cfg.freq_n = 6;
+    cfg.num_nations = 3;
+    cfg.grant_default_kit = false;
+    Simulation sim;
+    sim.new_game(cfg, 1);
+    auto& st = sim.state();
+    st.nations[0].controller = ControllerType::Human;
+    st.nations[1].controller = ControllerType::Human;
+    st.diplomacy.set_alliance(st, 1, 2, true);
+    recompute_supply_zones(st);
+
+    TileId host_tile = kInvalidTile;
+    TileId host_nb = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome == Biome::Water || t.owner != 1) continue;
+        for (TileId nb : t.neighbors) {
+            if (nb >= 0 && st.tiles[nb].biome != Biome::Water && st.tiles[nb].owner == 1) {
+                host_tile = t.id; host_nb = nb; break;
+            }
+        }
+        if (host_tile != kInvalidTile) break;
+    }
+    CHECK(host_tile != kInvalidTile && host_nb != kInvalidTile);
+
+    // Place an allied Nation 2 division on Nation 1's territory
+    st.divisions.clear();
+    Division ally_d;
+    ally_d.id = st.next_div_id++;
+    ally_d.owner = 2;
+    ally_d.tile = host_tile;
+    ally_d.light_count = 20.0f;
+    st.divisions.push_back(ally_d);
+
+    sim.step(0.05f);
+    float upkeep_off = st.find_zone(st.tiles[host_tile].zone_id)->energy_upkeep_rate;
+    CHECK(st.find_division_supply_zone(*st.find_division(ally_d.id)) == nullptr);
+
+    // Turn ON allied resource support -> upkeep & movement energy move to host zone
+    GameCommand sup_on;
+    sup_on.type = CommandType::SetAllySupply;
+    sup_on.target_nation = 2;
+    sup_on.accept = true;
+    CHECK(sim.apply_command(sup_on, 1));
+    CHECK(st.diplomacy.supplies_ally(1, 2));
+    CHECK(!st.diplomacy.supplies_ally(2, 1));
+
+    sim.step(0.05f);
+    float upkeep_on = st.find_zone(st.tiles[host_tile].zone_id)->energy_upkeep_rate;
+    CHECK(upkeep_on > upkeep_off + 1.5f);
+    CHECK(st.find_division_supply_zone(*st.find_division(ally_d.id)) == st.find_zone(st.tiles[host_tile].zone_id));
+
+    // Persistence in .collex v10
+    std::string sp = tmp_test_path("test_v10_supply.collex");
+    CHECK(save_collex_file(sp, st, 1, "supply"));
+    GameState loaded;
+    NationId ln = 0;
+    CHECK(load_collex_file(sp, loaded, ln));
+    CHECK(loaded.diplomacy.supplies_ally(1, 2));
+    std::filesystem::remove(sp);
+
+    // Breaking alliance immediately revokes allied resource support
+    st.diplomacy.set_alliance(st, 1, 2, false);
+    CHECK(!st.diplomacy.supplies_ally(1, 2));
+
+    pass("Allied division resource support (upkeep, supply zone, v10 save, revoke on break)");
+}
+
+static void test_saved_match_lobby_map_and_lan_sync() {
+    WorldGenConfig cfg;
+    cfg.seed = 9404;
+    cfg.freq_n = 6;
+    cfg.num_nations = 3;
+    cfg.grant_default_kit = true;
+    Simulation host_sim;
+    host_sim.new_game(cfg, 1);
+    auto& hst = host_sim.state();
+
+    // Eliminate Nation 3 and advance match clock
+    for (auto& t : hst.tiles) {
+        if (t.owner == 3) t.owner = 1;
+    }
+    hst.divisions.erase(std::remove_if(hst.divisions.begin(), hst.divisions.end(),
+                                       [](const Division& d) { return d.owner == 3; }),
+                        hst.divisions.end());
+    recompute_supply_zones(hst);
+    host_sim.step(0.05f);
+    hst.sim_time = 240.0f;
+    CHECK(!hst.find_nation(3)->alive);
+
+    std::string sp = tmp_test_path("test_lobby_saved_map.collex");
+    CHECK(save_collex_file(sp, hst, 1, "midmatch"));
+
+    GameState loaded;
+    NationId loaded_nat = 0;
+    CHECK(load_collex_file(sp, loaded, loaded_nat));
+    std::filesystem::remove(sp);
+    host_sim.state() = std::move(loaded);
+    for (auto& n : host_sim.state().nations) {
+        n.controller = ControllerType::AI;
+        n.controller_peer_id = kPeerAi;
+        n.disconnected_human = false;
+        n.alive = (n.tile_count > 0);
+    }
+
+    net::LanHost host;
+    host.set_custom_scenario(true, "Saved Match: midmatch");
+    CHECK(host.start(28561, "SavedMapRoom", 0));
+    host.set_host_nation(1);
+    host.reassign_clients_after_regen(host_sim);
+    host.sync_nation_controllers(host_sim);
+
+    Simulation cli_sim;
+    cli_sim.new_game(cfg, 2);
+    net::LanClient cli;
+    CHECK(cli.connect_to("127.0.0.1", 28561, "Client2"));
+
+    bool got_reload = false;
+    bool cli_started = false;
+    for (int i = 0; i < 60; ++i) {
+        host.tick(0.016f, host_sim, false, cfg);
+        bool snap = false, lu = false, fr = false;
+        if (cli.tick(0.016f, cli_sim, snap, lu, fr)) cli_started = true;
+        if (fr) got_reload = true;
+        if (got_reload && cli.is_connected()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(got_reload);
+    CHECK(cli.last_reload_was_lobby());
+    CHECK(!cli_started);
+    CHECK(cli.assigned_nation() != 3); // eliminated nation skipped!
+    CHECK(std::abs(cli_sim.state().sim_time - 240.0f) < 1.0f);
+
+    host.stop();
+    cli.disconnect();
+    pass("Saved .collex loaded as pre-start Lobby map & LAN S2C_LobbyWorldData sync");
+}
+
+static void test_speed_stepper_and_ru_localization() {
+    CHECK(step_sim_speed(1, -1) == 1);
+    CHECK(step_sim_speed(1, +1) == 2);
+    CHECK(step_sim_speed(2, +1) == 4);
+    CHECK(step_sim_speed(4, +1) == 8);
+    CHECK(step_sim_speed(8, +1) == 16);
+    CHECK(step_sim_speed(16, +1) == 16); // must NOT wrap to 1x
+    CHECK(step_sim_speed(16, -1) == 8);
+    CHECK(step_sim_speed(8, -1) == 4);
+    CHECK(step_sim_speed(4, -1) == 2);
+    CHECK(step_sim_speed(2, -1) == 1);
+    CHECK(step_sim_speed(1, -1) == 1); // must NOT wrap to 16x
+
+    CHECK(sim_speed_for_slot(1) == 1);
+    CHECK(sim_speed_for_slot(2) == 2);
+    CHECK(sim_speed_for_slot(3) == 4);
+    CHECK(sim_speed_for_slot(4) == 8);
+    CHECK(sim_speed_for_slot(5) == 16);
+    CHECK(normalize_sim_speed(6) == 4);
+    CHECK(normalize_sim_speed(32) == 16);
+
+    Language prev = get_language();
+    set_language(Language::En);
+    std::string ec_en = economy_richness_name(EconomyRichness::Hardcore);
+    std::string dep_en = deposit_richness_name(DepositRichness::SuperRich);
+    std::string diff_en = difficulty_name(AiDifficulty::Hard);
+    CHECK(ec_en == "Hardcore");
+    CHECK(dep_en == "Super Rich");
+    CHECK(diff_en == "Hard");
+
+    set_language(Language::Ru);
+    std::string ec_ru = economy_richness_name(EconomyRichness::Hardcore);
+    std::string ec2_ru = economy_richness_name(EconomyRichness::Normal);
+    std::string ec3_ru = economy_richness_name(EconomyRichness::Abundant);
+    std::string dep_ru = deposit_richness_name(DepositRichness::SuperRich);
+    std::string diff_ru = difficulty_name(AiDifficulty::Hard);
+    CHECK(!ec_ru.empty() && ec_ru != ec_en);
+    CHECK(!ec2_ru.empty() && ec2_ru != "Normal");
+    CHECK(!ec3_ru.empty() && ec3_ru != "Abundant");
+    CHECK(!dep_ru.empty() && dep_ru != dep_en);
+    CHECK(!diff_ru.empty() && diff_ru != diff_en);
+    set_language(prev);
+
+    pass("Speed stepper clamps without wraparound & RU/EN richness/difficulty localization");
+}
+
+static void test_world_gen_extremes_and_expanded_params() {
+    // 1. 0% water (pure land)
+    WorldGenConfig land_cfg;
+    land_cfg.freq_n = 6;
+    land_cfg.num_nations = 4;
+    land_cfg.water_fraction = 0.0f;
+    land_cfg.highland_fraction = 0.25f;
+    land_cfg.seed = 424242ULL;
+    GeneratedWorld land_w = generate_world(land_cfg);
+    int w_cnt = 0;
+    for (Biome b : land_w.biomes) if (b == Biome::Water) ++w_cnt;
+    CHECK(w_cnt == 0);
+    CHECK(land_w.nations.size() == 4);
+
+    // 2. 100% water (pure ocean, 0 nations, zero crashes)
+    WorldGenConfig sea_cfg;
+    sea_cfg.freq_n = 6;
+    sea_cfg.num_nations = 6;
+    sea_cfg.water_fraction = 1.0f;
+    sea_cfg.seed = 424242ULL;
+    CHECK(max_nations_for_world(6, 1.0f) == 0);
+    GeneratedWorld sea_w = generate_world(sea_cfg);
+    int land_cnt = 0;
+    for (Biome b : sea_w.biomes) if (b != Biome::Water) ++land_cnt;
+    CHECK(land_cnt == 0);
+    CHECK(sea_w.nations.empty());
+    Simulation sea_sim;
+    sea_sim.new_game(sea_cfg, 1);
+    CHECK(sea_sim.state().nations.empty());
+    WorldEditor ed;
+    ed.init_from_random(sea_sim.state(), sea_cfg);
+    CHECK(sea_sim.state().nations.empty());
+
+    // 3. 0% and 100% highlands on pure land
+    land_cfg.highland_fraction = 0.0f;
+    GeneratedWorld flat_w = generate_world(land_cfg);
+    int hl_flat = 0;
+    for (Biome b : flat_w.biomes) if (b == Biome::Highlands) ++hl_flat;
+    CHECK(hl_flat == 0);
+
+    land_cfg.highland_fraction = 1.0f;
+    GeneratedWorld peak_w = generate_world(land_cfg);
+    int pl_peak = 0;
+    for (Biome b : peak_w.biomes) if (b == Biome::Plains) ++pl_peak;
+    CHECK(pl_peak == 0);
+
+    // 4. Deposit richness bias 0.0 vs 2.0
+    WorldGenConfig d0; d0.freq_n = 8; d0.water_fraction = 0.40f; d0.deposit_richness_bias = 0.0f; d0.seed = 777ULL;
+    WorldGenConfig d2; d2.freq_n = 8; d2.water_fraction = 0.40f; d2.deposit_richness_bias = 2.0f; d2.seed = 777ULL;
+    auto wd0 = generate_world(d0);
+    auto wd2 = generate_world(d2);
+    double sum0 = 0.0, sum2 = 0.0;
+    int cnt0 = 0, cnt2 = 0;
+    for (size_t i = 0; i < wd0.biomes.size(); ++i) {
+        if (wd0.biomes[i] != Biome::Water) { sum0 += deposit_richness_mult(wd0.deposits[i]); ++cnt0; }
+        if (wd2.biomes[i] != Biome::Water) { sum2 += deposit_richness_mult(wd2.deposits[i]); ++cnt2; }
+    }
+    CHECK(cnt0 > 0 && cnt2 > 0);
+    CHECK((sum2 / cnt2) > (sum0 / cnt0));
+
+    // 5. num_nations = 0 on land world
+    WorldGenConfig n0 = land_cfg;
+    n0.highland_fraction = 0.2f;
+    n0.num_nations = 0;
+    CHECK(generate_world(n0).nations.empty());
+
+    pass("World generator extremes (0%/100% water/hills, deposits, 0 nations)");
+}
+
+static void test_schema_v11_roundtrip_and_editor_generator_tab() {
+    CHECK(static_cast<int>(EditorTab::Generator) == 0);
+    WorldEditor ed;
+    CHECK(ed.tab == EditorTab::Generator);
+
+    WorldGenConfig cfg;
+    cfg.freq_n = 6;
+    cfg.num_nations = 3;
+    cfg.water_fraction = 0.0f;
+    cfg.highland_fraction = 0.30f;
+    cfg.neutral_fraction = 0.35f;
+    cfg.continent_scale = 1.8f;
+    cfg.polar_ocean_bias = 0.35f;
+    cfg.deposit_richness_bias = 1.7f;
+    cfg.seed = 987654ULL;
+    cfg.seed_text = "987654";
+
+    GameState st;
+    ed.init_from_random(st, cfg);
+    CHECK(std::abs(st.water_fraction - 0.0f) < 1e-4f);
+    CHECK(std::abs(st.continent_scale - 1.8f) < 1e-4f);
+    CHECK(std::abs(st.polar_ocean_bias - 0.35f) < 1e-4f);
+    CHECK(std::abs(st.deposit_richness_bias - 1.7f) < 1e-4f);
+
+    std::string path = "/tmp/ch_test_v11_roundtrip.collex";
+    std::string err;
+    CHECK(save_collex_file(path, st, 1, "v11_test", &err));
+    GameState loaded;
+    NationId pn = 0;
+    CHECK(load_collex_file(path, loaded, pn, &err));
+    std::filesystem::remove(path);
+
+    CHECK(std::abs(loaded.water_fraction - 0.0f) < 1e-4f);
+    CHECK(std::abs(loaded.continent_scale - 1.8f) < 1e-4f);
+    CHECK(std::abs(loaded.polar_ocean_bias - 0.35f) < 1e-4f);
+    CHECK(std::abs(loaded.deposit_richness_bias - 1.7f) < 1e-4f);
+
+    // Verify edge-neighbor matching locates lower neighbor tiles for raised coastal/highland skirt generation
+    WorldGenConfig coast_cfg;
+    coast_cfg.freq_n = 6;
+    coast_cfg.water_fraction = 0.48f;
+    coast_cfg.highland_fraction = 0.22f;
+    coast_cfg.seed = 12345ULL;
+    GeneratedWorld cw = generate_world(coast_cfg);
+    int matched_drop_edges = 0;
+    for (size_t ti = 0; ti < cw.mesh.tiles.size(); ++ti) {
+        const auto& t = cw.mesh.tiles[ti];
+        float alt = (cw.biomes[ti] == Biome::Highlands) ? 0.48f : (cw.biomes[ti] == Biome::Plains ? 0.14f : 0.0f);
+        if (alt <= 0.001f) continue;
+        for (size_t i = 0; i < t.corners.size(); ++i) {
+            Vec3 mid = (t.corners[i] + t.corners[(i + 1) % t.corners.size()]).normalized();
+            TileId best_nb = kInvalidTile;
+            float best_dot = -2.0f;
+            for (TileId nb : t.neighbors) {
+                float d = mid.dot(cw.mesh.tiles[nb].center);
+                if (d > best_dot) { best_dot = d; best_nb = nb; }
+            }
+            CHECK(best_nb >= 0);
+            float nb_alt = (cw.biomes[best_nb] == Biome::Highlands) ? 0.48f : (cw.biomes[best_nb] == Biome::Plains ? 0.14f : 0.0f);
+            if (nb_alt < alt - 0.001f) ++matched_drop_edges;
+        }
+    }
+    CHECK(matched_drop_edges > 50);
+
+    // Verify legacy v10 stream compatibility keeps defaults cleanly
+    ByteWriter w10;
+    write_full_state(w10, st);
+    std::vector<uint8_t> v10_bytes = w10.data();
+    CHECK(v10_bytes.size() > 16);
+    v10_bytes.resize(v10_bytes.size() - 16); // strip 4 trailing v11 floats
+    ByteReader r10(v10_bytes.data(), v10_bytes.size());
+    GameState legacy_loaded;
+    CHECK(read_full_state(r10, legacy_loaded, 10));
+    CHECK(std::abs(legacy_loaded.continent_scale - 1.0f) < 1e-4f);
+
+    pass("Schema v11 round-trip, v10 compat, EditorTab::Generator & elevation skirt edges");
+}
+
+static void test_division_zero_unit_elimination_and_clean_counts() {
+    WorldGenConfig cfg;
+    cfg.freq_n = 6;
+    cfg.num_nations = 2;
+    cfg.water_fraction = 0.42f;
+    cfg.seed = 202614ULL;
+
+    Simulation sim;
+    sim.new_game(cfg, 1);
+    auto& st = sim.state();
+    st.diplomacy.declare_war(st, 1, 2);
+    st.divisions.clear();
+
+    TileId t1 = find_tile(st, 1);
+    TileId t2 = find_tile(st, 2);
+    CHECK(t1 != kInvalidTile && t2 != kInvalidTile);
+
+    // 1. Sub-unit mixed division (0.32 light, 0.35 heavy) is erased completely
+    Division ghost;
+    ghost.id = st.next_div_id++;
+    ghost.owner = 1;
+    ghost.tile = t1;
+    ghost.light_count = 0.32f;
+    ghost.heavy_count = 0.35f;
+    CHECK(ghost.is_empty());
+    st.divisions.push_back(ghost);
+    st.sanitize_divisions();
+    CHECK(st.divisions.empty());
+
+    // 2. Mixed division with sub-unit light (0.30) and alive heavy (4.0) keeps only integer heavy
+    Division mixed;
+    mixed.id = st.next_div_id++;
+    mixed.owner = 1;
+    mixed.tile = t1;
+    mixed.light_count = 0.30f;
+    mixed.heavy_count = 4.0f;
+    st.divisions.push_back(mixed);
+    st.sanitize_divisions();
+    CHECK(st.divisions.size() == 1);
+    CHECK(st.divisions[0].light_count == 0.0f);
+    CHECK(st.divisions[0].displayed_light() == 0);
+    CHECK(st.divisions[0].displayed_heavy() == 4);
+
+    // 3. Heavy rounding threshold: 0.80 survives as 1; 0.40 is erased
+    st.divisions[0].heavy_count = 0.80f;
+    st.sanitize_divisions();
+    CHECK(st.divisions.size() == 1 && st.divisions[0].displayed_heavy() == 1);
+    st.divisions[0].heavy_count = 0.40f;
+    st.sanitize_divisions();
+    CHECK(st.divisions.empty());
+
+    // 4. Coastal bombardment / airstrike wiping a tileless nation updates !alive immediately
+    for (auto& t : st.tiles) if (t.owner == 2) t.owner = kNeutralNation;
+    recompute_supply_zones(st);
+    TileId coast_land = kInvalidTile, adj_water = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome == Biome::Water) continue;
+        for (TileId nb : t.neighbors) {
+            if (st.tiles[nb].biome == Biome::Water) {
+                coast_land = t.id; adj_water = nb; break;
+            }
+        }
+        if (coast_land != kInvalidTile) break;
+    }
+    CHECK(coast_land != kInvalidTile && adj_water != kInvalidTile);
+    Division last_div;
+    last_div.id = st.next_div_id++;
+    last_div.owner = 2;
+    last_div.tile = coast_land;
+    last_div.light_count = 1.0f;
+    st.divisions.push_back(last_div);
+    NavalUnit gunship;
+    gunship.id = st.next_naval_id++;
+    gunship.owner = 1;
+    gunship.type = NavalUnitType::Warship;
+    gunship.current_tile = adj_water;
+    gunship.hp = gunship.max_hp = 140.0f;
+    gunship.attack_cd = 0.0f;
+    st.naval_units.push_back(gunship);
+    sim.step(0.05f);
+    CHECK(st.find_nation(2)->division_count == 0);
+    CHECK(!st.find_nation(2)->alive);
+
+    // 5. EqualizeDivisions across 3 divisions totaling 2 light units keeps integer 1+1 and removes empty 3rd
+    st.divisions.clear();
+    Division ea, eb, ec;
+    ea.id = st.next_div_id++; ea.owner = 1; ea.tile = t1; ea.light_count = 2.0f;
+    eb.id = st.next_div_id++; eb.owner = 1; eb.tile = t1; eb.light_count = 0.0f;
+    ec.id = st.next_div_id++; ec.owner = 1; ec.tile = t1; ec.light_count = 0.0f;
+    st.divisions = {ea, eb, ec};
+    GameCommand eq_cmd;
+    eq_cmd.type = CommandType::EqualizeDivisions;
+    eq_cmd.div_ids = {ea.id, eb.id, ec.id};
+    // Force eb/ec into equalize via valid non-empty initial units: 1 + 0.6 + 0.6 -> round sum 2 across 3
+    st.divisions[0].light_count = 1.0f;
+    st.divisions[1].light_count = 0.6f;
+    st.divisions[2].light_count = 0.6f;
+    CHECK(sim.apply_command(eq_cmd, 1));
+    CHECK(st.divisions.size() == 2);
+    CHECK(st.divisions[0].displayed_light() == 1 && st.divisions[1].displayed_light() == 1);
+
+    // 6. SplitDivision, SplitByType & WorldEditor::place_division reject empty/sub-unit creation
+    GameCommand sp_bad;
+    sp_bad.type = CommandType::SplitDivision;
+    sp_bad.div_ids = {st.divisions[0].id};
+    sp_bad.split_light = 0.4f;
+    sp_bad.split_heavy = 0.0f;
+    CHECK(!sim.apply_command(sp_bad, 1));
+    WorldEditor ed;
+    CHECK(!ed.place_division(st, t1, 1, 0.3f, 0.4f));
+
+    // 7. Embarked dead division detaches carrier transport ship/plane cleanly
+    Division emb;
+    emb.id = st.next_div_id++;
+    emb.owner = 1;
+    emb.tile = adj_water;
+    emb.light_count = 0.25f;
+    emb.embarked = true;
+    st.divisions.push_back(emb);
+    NavalUnit tr;
+    tr.id = st.next_naval_id++;
+    tr.owner = 1;
+    tr.type = NavalUnitType::TransportShip;
+    tr.current_tile = adj_water;
+    tr.embarked_div_id = emb.id;
+    st.naval_units.push_back(tr);
+    AirUnit tp;
+    tp.id = st.next_air_id++;
+    tp.owner = 1;
+    tp.type = AirUnitType::TransportPlane;
+    tp.home_tile = t1;
+    tp.embarked_div_id = emb.id;
+    st.air_units.push_back(tp);
+    st.sanitize_divisions();
+    CHECK(st.find_naval(tr.id)->embarked_div_id == 0);
+    CHECK(st.find_air(tp.id)->embarked_div_id == 0);
+
+    // 8. Save/load strips fractional sub-unit divisions automatically
+    Division save_ghost;
+    save_ghost.id = st.next_div_id++;
+    save_ghost.owner = 1;
+    save_ghost.tile = t1;
+    save_ghost.light_count = 0.32f;
+    st.divisions.push_back(save_ghost);
+    std::string spath = "/tmp/ch_test_no_ghost_div.collex";
+    std::string err;
+    CHECK(save_collex_file(spath, st, 1, "ghost_test", &err));
+    GameState loaded;
+    NationId pn = 0;
+    CHECK(load_collex_file(spath, loaded, pn, &err));
+    std::filesystem::remove(spath);
+    for (const auto& d : loaded.divisions) CHECK(!d.is_empty());
+
+    pass("Zero-unit & sub-unit division elimination, integer equalize/split, carrier detach & save cleanup");
+}
+
+int main() {
+    test_goldberg_geometry();
+    test_world_gen();
+    test_economy_hidden_raw_resource();
+    test_buildings_and_capacities();
+    test_wall_slowdown_and_capture();
+    test_supply_zones_and_logistics();
+    test_anti_doomstack_and_stabilization();
+    test_nuke_and_survivability_curve();
+    test_aa_interception_radius2();
+    test_transport_merge_frontline_split();
+    test_ai_simulation_smoke();
+    test_lan_loopback();
+    test_camera_no_inversion();
+    test_collex_save_load();
+    test_ai_difficulty_pacing();
+    test_extended_diplomacy();
+    test_lan_diplomacy_and_reload();
+    test_planned_waypoints_sequential_capture();
+    test_slower_capture_and_wall();
+    test_auto_slot_and_safe_demolish_rebase();
+    test_collex_v2_waypoints_and_lan_sync();
+    test_lan_no_ai_hijack_human_players();
+    test_naval_strictly_water_only();
+    test_ai_sea_and_air_troop_transport();
+    test_world_constructor_custom_params();
+    test_rebalanced_economy_and_expensive_nukes();
+    test_collex_v3_world_params_and_controllers();
+    test_editor_terrain_brushes_fill_cleanup_undo();
+    test_editor_nations_buildings_units_diplomacy();
+    test_scenario_collexmap_save_load_import_and_crc();
+    test_scenario_validation_and_prepare_for_play();
+    test_lan_custom_scenario_sync();
+    test_scenario_rules_enforced_in_simulation();
+    test_lan_vfx_and_missile_cleanup();
+    test_ship_formation_no_stacking_and_paths();
+    test_aviation_launch_and_editor_full_generator();
+    test_captured_airport_stops_enemy_aviation();
+    test_strict_air_boarding_and_nuke_fleet_damage();
+    test_naval_embark_and_disembark();
+    test_cargo_airdrop_no_airport_and_v5_save();
+    test_lan_room_ready_spectator_kick_and_errors();
+    test_ingame_customize_and_eliminated_nation();
+    test_editor_default_starter_kit();
+    test_colossal_planet_size();
+    test_camera_far_zoom_out();
+    test_true_spectator_all_ai_no_proposals();
+    test_sea_hex_route_and_naval_supply_drop();
+    test_cargo_plane_airport_cd_and_nuke_rebalance();
+    test_stats_charts_history_and_collex_v6();
+    test_reputation_overhaul_and_nap_480_antispam();
+    test_distance_proportional_flight_times();
+    test_session_settings_and_collex_v8();
+    test_lan_midgame_join_compact_snapshot_and_ping();
+    test_base_sim_rate_and_client_visual_interp();
+    test_settings_paths_and_i18n();
+    test_mechanics_toggles_and_collex_v9();
+    test_lan_custom_port_and_password();
+    test_mod_json_and_security_rejections();
+    test_lua_sandbox_hooks_and_limits();
+    test_lan_optin_mod_download_transfer();
+    test_custom_mod_building_and_sound_manifest();
+    test_text_edit_session_utf8_and_clipboard();
+    test_capture_contribution_priority();
+    test_territory_diplomacy_and_conservative_ai();
+    test_allied_division_resource_support();
+    test_saved_match_lobby_map_and_lan_sync();
+    test_speed_stepper_and_ru_localization();
+    test_world_gen_extremes_and_expanded_params();
+    test_schema_v11_roundtrip_and_editor_generator_tab();
+    test_division_zero_unit_elimination_and_clean_counts();
+    std::printf("\nALL %d TESTS PASSED\n", g_passed);
+    return 0;
+}

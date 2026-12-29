@@ -1,0 +1,836 @@
+#pragma once
+
+#include "core/serialize.hpp"
+#include "simulation/commands.hpp"
+#include "simulation/game_state.hpp"
+#include "simulation/save_load.hpp"
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace ch::net {
+
+using ByteWriter = ch::ByteWriter;
+using ByteReader = ch::ByteReader;
+
+constexpr uint16_t kDefaultTcpPort = 27450;
+constexpr uint16_t kDiscoveryUdpPort = 27451;
+constexpr uint32_t kProtocolMagic = 0x43484558U; // "CHEX"
+
+enum class MsgType : uint8_t {
+    C2S_Hello = 1,
+    C2S_SelectNation = 2,
+    C2S_Command = 3,
+    C2S_SetReady = 4,
+    C2S_SetSpectator = 5,
+    C2S_Ping = 6,
+    C2S_RequestFullState = 7,
+    C2S_RequestModBundle = 8,
+    C2S_ModsReady = 9,
+    S2C_LobbyState = 10,
+    S2C_StartGame = 11,
+    S2C_StateSnapshot = 12,
+    S2C_FullWorldReload = 13,
+    S2C_LobbyWorldData = 14,
+    S2C_Kicked = 15,
+    S2C_Pong = 16,
+    S2C_ModManifestList = 17,
+    S2C_ModChunk = 18
+};
+
+struct LobbyParticipant {
+    uint32_t peer_id = 0;
+    std::string name;
+    NationId nation_id = 0;
+    bool is_host = false;
+    bool is_ready = false;
+    bool is_spectator = false;
+};
+
+struct LobbyNationInfo {
+    NationId id = 0;
+    std::string name;
+    Color4 color;
+    bool taken_by_player = false;
+    uint32_t controller_peer_id = kPeerAi;
+    bool disconnected_human = false;
+    bool playable = true;
+};
+
+struct LobbyState {
+    WorldGenConfig world_cfg;
+    ScenarioRules rules;
+    bool allow_midgame_join = true;
+    AiDifficulty difficulty = AiDifficulty::Medium;
+    bool game_started = false;
+    bool is_custom_scenario = false;
+    std::string scenario_name;
+    std::string room_name = "Комната CollapseHex";
+    std::string host_status = "Настраивает игру";
+    NationId assigned_nation = 1;
+    uint32_t assigned_peer_id = 0;
+    std::vector<LobbyNationInfo> nations;
+    std::vector<LobbyParticipant> participants;
+};
+
+inline void write_command(ByteWriter& w, const GameCommand& c) {
+    w.u8(static_cast<uint8_t>(c.type));
+    w.i32(c.tile);
+    w.i32(c.target_tile);
+    w.i32(c.slot);
+    w.u8(c.sub_type);
+    w.u32(c.anchor_div_id);
+    w.u32(c.air_id);
+    w.u32(c.naval_id);
+    w.u16(c.nation_id);
+    w.f32(c.split_light);
+    w.f32(c.split_heavy);
+    w.u16(static_cast<uint16_t>(c.div_ids.size()));
+    for (DivisionId d : c.div_ids) w.u32(d);
+    w.u16(static_cast<uint16_t>(c.path_tiles.size()));
+    for (TileId t : c.path_tiles) w.i32(t);
+    w.str(c.text);
+    w.color4(c.color);
+
+    // Diplomacy fields
+    w.u16(c.target_nation);
+    w.u16(c.third_nation);
+    w.u32(c.proposal_id);
+    w.f32(c.metal_amount);
+    w.f32(c.energy_amount);
+    w.f32(c.duration);
+    w.u8(c.accept ? 1 : 0);
+}
+
+inline bool read_command(ByteReader& r, GameCommand& c) {
+    c.type = static_cast<CommandType>(r.u8());
+    c.tile = r.i32();
+    c.target_tile = r.i32();
+    c.slot = r.i32();
+    c.sub_type = r.u8();
+    c.anchor_div_id = r.u32();
+    c.air_id = r.u32();
+    c.naval_id = r.u32();
+    c.nation_id = r.u16();
+    c.split_light = r.f32();
+    c.split_heavy = r.f32();
+    uint16_t dc = r.u16();
+    c.div_ids.resize(dc);
+    for (uint16_t i = 0; i < dc; ++i) c.div_ids[i] = r.u32();
+    uint16_t pc = r.u16();
+    c.path_tiles.resize(pc);
+    for (uint16_t i = 0; i < pc; ++i) c.path_tiles[i] = r.i32();
+    c.text = r.str();
+    c.color = r.color4();
+
+    c.target_nation = r.u16();
+    c.third_nation = r.u16();
+    c.proposal_id = r.u32();
+    c.metal_amount = r.f32();
+    c.energy_amount = r.f32();
+    c.duration = r.f32();
+    c.accept = (r.u8() != 0);
+    return r.ok();
+}
+
+inline void write_lobby(ByteWriter& w, const LobbyState& ls) {
+    w.u64(ls.world_cfg.seed);
+    w.str(ls.world_cfg.seed_text);
+    w.i32(ls.world_cfg.freq_n);
+    w.i32(ls.world_cfg.num_nations);
+    w.f32(ls.world_cfg.water_fraction);
+    w.f32(ls.world_cfg.highland_fraction);
+    w.f32(ls.world_cfg.neutral_fraction);
+    w.f32(ls.world_cfg.continent_scale);
+    w.f32(ls.world_cfg.polar_ocean_bias);
+    w.f32(ls.world_cfg.deposit_richness_bias);
+    w.u8(static_cast<uint8_t>(ls.world_cfg.economy_richness));
+    w.f32(ls.rules.economy_output_mult);
+    w.f32(ls.rules.economy_cost_mult);
+    w.f32(ls.rules.capture_speed_mult);
+    w.f32(ls.rules.ai_speed_mult);
+    w.u8(ls.rules.nukes_enabled ? 1 : 0);
+    w.u16(ls.rules.disabled_buildings_mask);
+    w.u32(ls.rules.disabled_mechanics_mask);
+    w.f32(ls.rules.doomstack_penalty_mult);
+    w.f32(ls.rules.energy_deficit_penalty_mult);
+    w.f32(ls.rules.air_flight_duration_mult);
+    w.f32(ls.rules.air_cooldown_mult);
+    w.f32(ls.rules.stabilization_cd_mult);
+    w.f32(ls.rules.wall_defense_mult);
+    w.f32(ls.rules.nap_duration_sec);
+    w.f32(ls.rules.match_time_limit_sec);
+    w.u8(ls.allow_midgame_join ? 1 : 0);
+    w.u8(static_cast<uint8_t>(ls.difficulty));
+    w.u8(ls.game_started ? 1 : 0);
+    w.u8(ls.is_custom_scenario ? 1 : 0);
+    w.str(ls.scenario_name);
+    w.str(ls.room_name);
+    w.str(ls.host_status);
+    w.u16(ls.assigned_nation);
+    w.u32(ls.assigned_peer_id);
+    w.u16(static_cast<uint16_t>(ls.nations.size()));
+    for (const auto& n : ls.nations) {
+        w.u16(n.id);
+        w.str(n.name);
+        w.color4(n.color);
+        w.u8(n.taken_by_player ? 1 : 0);
+        w.u32(n.controller_peer_id);
+        w.u8(n.disconnected_human ? 1 : 0);
+        w.u8(n.playable ? 1 : 0);
+    }
+    w.u16(static_cast<uint16_t>(ls.participants.size()));
+    for (const auto& p : ls.participants) {
+        w.u32(p.peer_id);
+        w.str(p.name);
+        w.u16(p.nation_id);
+        w.u8((p.is_host ? 1 : 0) | (p.is_ready ? 2 : 0) | (p.is_spectator ? 4 : 0));
+    }
+}
+
+inline bool read_lobby(ByteReader& r, LobbyState& ls) {
+    ls.world_cfg.seed = r.u64();
+    ls.world_cfg.seed_text = r.str();
+    ls.world_cfg.freq_n = r.i32();
+    ls.world_cfg.num_nations = r.i32();
+    ls.world_cfg.water_fraction = clamp_val(r.f32(), 0.0f, 1.0f);
+    ls.world_cfg.highland_fraction = clamp_val(r.f32(), 0.0f, 1.0f);
+    ls.world_cfg.neutral_fraction = clamp_val(r.f32(), 0.0f, 1.0f);
+    ls.world_cfg.continent_scale = clamp_val(r.f32(), 0.4f, 2.4f);
+    ls.world_cfg.polar_ocean_bias = clamp_val(r.f32(), 0.0f, 0.50f);
+    ls.world_cfg.deposit_richness_bias = clamp_val(r.f32(), 0.0f, 2.0f);
+    uint8_t eru = r.u8();
+    ls.world_cfg.economy_richness = (eru <= 2) ? static_cast<EconomyRichness>(eru) : EconomyRichness::Normal;
+    ls.rules.economy_output_mult = clamp_val(r.f32(), 0.25f, 4.0f);
+    ls.rules.economy_cost_mult = clamp_val(r.f32(), 0.25f, 4.0f);
+    ls.rules.capture_speed_mult = clamp_val(r.f32(), 0.25f, 3.0f);
+    ls.rules.ai_speed_mult = clamp_val(r.f32(), 0.25f, 3.0f);
+    ls.rules.nukes_enabled = (r.u8() != 0);
+    ls.rules.disabled_buildings_mask = r.u16();
+    ls.rules.disabled_mechanics_mask = r.u32();
+    ls.rules.doomstack_penalty_mult = clamp_val(r.f32(), 0.0f, 2.5f);
+    ls.rules.energy_deficit_penalty_mult = clamp_val(r.f32(), 0.0f, 2.0f);
+    ls.rules.air_flight_duration_mult = clamp_val(r.f32(), 0.25f, 3.0f);
+    ls.rules.air_cooldown_mult = clamp_val(r.f32(), 0.25f, 3.0f);
+    ls.rules.stabilization_cd_mult = clamp_val(r.f32(), 0.0f, 3.0f);
+    ls.rules.wall_defense_mult = clamp_val(r.f32(), 0.25f, 2.5f);
+    ls.rules.nap_duration_sec = clamp_val(r.f32(), 60.0f, 900.0f);
+    ls.rules.match_time_limit_sec = clamp_val(r.f32(), 0.0f, 7200.0f);
+    ls.allow_midgame_join = (r.u8() != 0);
+    uint8_t du = r.u8();
+    ls.difficulty = (du <= 3) ? static_cast<AiDifficulty>(du) : AiDifficulty::Medium;
+    ls.game_started = (r.u8() != 0);
+    ls.is_custom_scenario = (r.u8() != 0);
+    ls.scenario_name = r.str();
+    ls.room_name = r.str();
+    ls.host_status = r.str();
+    ls.assigned_nation = r.u16();
+    ls.assigned_peer_id = r.u32();
+    uint16_t nc = r.u16();
+    ls.nations.resize(nc);
+    for (uint16_t i = 0; i < nc; ++i) {
+        ls.nations[i].id = r.u16();
+        ls.nations[i].name = r.str();
+        ls.nations[i].color = r.color4();
+        ls.nations[i].taken_by_player = (r.u8() != 0);
+        ls.nations[i].controller_peer_id = r.u32();
+        ls.nations[i].disconnected_human = (r.u8() != 0);
+        ls.nations[i].playable = (r.u8() != 0);
+    }
+    uint16_t pc = r.u16();
+    ls.participants.resize(pc);
+    for (uint16_t i = 0; i < pc; ++i) {
+        ls.participants[i].peer_id = r.u32();
+        ls.participants[i].name = r.str();
+        ls.participants[i].nation_id = r.u16();
+        uint8_t pf = r.u8();
+        ls.participants[i].is_host = (pf & 1) != 0;
+        ls.participants[i].is_ready = (pf & 2) != 0;
+        ls.participants[i].is_spectator = (pf & 4) != 0;
+    }
+    return r.ok();
+}
+
+inline void write_snapshot(ByteWriter& w, const GameState& st) {
+    w.f32(st.sim_time);
+    w.u64(st.tick_count);
+    w.u8(static_cast<uint8_t>(st.difficulty));
+    w.u8(static_cast<uint8_t>(st.economy_richness));
+    w.f32(st.rules.economy_output_mult);
+    w.f32(st.rules.economy_cost_mult);
+    w.f32(st.rules.capture_speed_mult);
+    w.f32(st.rules.ai_speed_mult);
+    w.u8(st.rules.nukes_enabled ? 1 : 0);
+    w.u16(st.rules.disabled_buildings_mask);
+    w.u32(st.rules.disabled_mechanics_mask);
+    w.f32(st.rules.doomstack_penalty_mult);
+    w.f32(st.rules.energy_deficit_penalty_mult);
+    w.f32(st.rules.air_flight_duration_mult);
+    w.f32(st.rules.air_cooldown_mult);
+    w.f32(st.rules.stabilization_cd_mult);
+    w.f32(st.rules.wall_defense_mult);
+    w.f32(st.rules.nap_duration_sec);
+    w.f32(st.rules.match_time_limit_sec);
+    w.u8(st.host_sim_speed);
+    w.u8(st.host_paused ? 1 : 0);
+    w.u8(st.game_over ? 1 : 0);
+    w.u16(st.winner_id);
+
+    // Compact sparse dynamic tile data (5x-8x smaller over virtual LAN!)
+    w.u32(static_cast<uint32_t>(st.tiles.size()));
+    for (const auto& t : st.tiles) {
+        uint8_t slot_mask = 0;
+        for (int s = 0; s < kMaxBuildingSlots; ++s) {
+            if (t.slots[s].type != BuildingType::None) slot_mask |= static_cast<uint8_t>(1u << s);
+        }
+        uint8_t tflags = 0;
+        if (t.owner != kNeutralNation || t.zone_id != 0) tflags |= 1;
+        if (t.capturing_nation != kNeutralNation || t.capture_progress > 0.0f) tflags |= 2;
+        if (t.stabilization_timer > 0.0f || t.scorch_timer > 0.0f) tflags |= 4;
+        if (slot_mask != 0) tflags |= 8;
+        w.u8(tflags);
+        if (tflags & 1) {
+            w.u16(t.owner);
+            w.u32(t.zone_id);
+        }
+        if (tflags & 2) {
+            w.u16(t.capturing_nation);
+            w.f32(t.capture_progress);
+        }
+        if (tflags & 4) {
+            w.f32(t.stabilization_timer);
+            w.f32(t.scorch_timer);
+        }
+        if (tflags & 8) {
+            w.u8(slot_mask);
+            for (int s = 0; s < kMaxBuildingSlots; ++s) {
+                if ((slot_mask & (1u << s)) == 0) continue;
+                const auto& sl = t.slots[s];
+                w.u8(static_cast<uint8_t>(sl.type));
+                w.f32(sl.build_progress);
+                w.u8(sl.operational ? 1 : 0);
+                w.f32(sl.prod_timer);
+                w.u16(static_cast<uint16_t>(sl.queue_count));
+                w.u16(static_cast<uint16_t>(sl.warhead_count));
+                w.f32(sl.nuke_cooldown);
+            }
+        }
+    }
+
+    // Nations
+    w.u16(static_cast<uint16_t>(st.nations.size()));
+    for (const auto& n : st.nations) {
+        w.u16(n.id);
+        w.str(n.name);
+        w.color4(n.color);
+        w.u8(static_cast<uint8_t>(n.controller));
+        w.u32(n.controller_peer_id);
+        w.u8(n.disconnected_human ? 1 : 0);
+        w.u8(n.alive ? 1 : 0);
+        w.f32(n.total_raw_rate);
+        w.f32(n.total_factory_cap);
+        w.f32(n.total_metal_rate);
+        w.f32(n.total_metal);
+        w.f32(n.total_energy);
+        w.f32(n.total_energy_prod);
+        w.f32(n.total_energy_upkeep);
+        w.i32(n.tile_count);
+        w.i32(n.zone_count);
+        w.i32(n.division_count);
+        w.f32(n.total_light);
+        w.f32(n.total_heavy);
+        w.f32(n.infamy);
+    }
+
+    // Zones
+    w.u32(static_cast<uint32_t>(st.zones.size()));
+    for (const auto& z : st.zones) {
+        w.u32(z.id);
+        w.u16(z.nation_id);
+        w.f32(z.metal);
+        w.f32(z.energy);
+        w.f32(z.energy_cap);
+        w.f32(z.raw_extracted_rate);
+        w.f32(z.factory_cap_rate);
+        w.f32(z.metal_net_rate);
+        w.f32(z.energy_prod_rate);
+        w.f32(z.energy_upkeep_rate);
+        w.f32(z.energy_efficiency);
+        w.f32(z.inbound_metal_rate);
+        w.f32(z.inbound_energy_rate);
+        w.u8((z.is_isolated ? 1 : 0) | (z.has_airport ? 2 : 0) | (z.has_seaport ? 4 : 0));
+    }
+
+    // Divisions
+    w.u32(static_cast<uint32_t>(st.divisions.size()));
+    for (const auto& d : st.divisions) {
+        w.u32(d.id);
+        w.u16(d.owner);
+        w.i32(d.tile);
+        w.f32(d.light_count);
+        w.f32(d.heavy_count);
+        w.i32(d.next_tile);
+        w.f32(d.move_progress);
+        w.u32(d.merge_target_id);
+        w.u8((d.in_combat ? 1 : 0) | (d.is_encircled ? 2 : 0) | (d.embarked ? 4 : 0) | (d.waiting_capture ? 8 : 0));
+        uint16_t pl = static_cast<uint16_t>(std::min<size_t>(d.path.size(), 64));
+        w.u16(pl);
+        for (uint16_t i = 0; i < pl; ++i) w.i32(d.path[i]);
+        uint16_t wl = static_cast<uint16_t>(std::min<size_t>(d.waypoints.size(), 32));
+        w.u16(wl);
+        for (uint16_t i = 0; i < wl; ++i) w.i32(d.waypoints[i]);
+    }
+
+    // Air units
+    w.u32(static_cast<uint32_t>(st.air_units.size()));
+    for (const auto& a : st.air_units) {
+        w.u32(a.id);
+        w.u16(a.owner);
+        w.u8(static_cast<uint8_t>(a.type));
+        w.i32(a.home_tile);
+        w.u8(static_cast<uint8_t>(a.home_slot));
+        w.u8(static_cast<uint8_t>(a.state));
+        w.i32(a.target_tile);
+        w.i32(a.dest_airport_tile);
+        w.vec3(a.pos_sphere);
+        w.f32(a.flight_t);
+        w.f32(a.cooldown);
+        w.u32(a.embarked_div_id);
+        w.f32(a.cargo_metal);
+        w.f32(a.cargo_energy);
+    }
+
+    // Naval units
+    w.u32(static_cast<uint32_t>(st.naval_units.size()));
+    for (const auto& s : st.naval_units) {
+        w.u32(s.id);
+        w.u16(s.owner);
+        w.u8(static_cast<uint8_t>(s.type));
+        w.i32(s.home_tile);
+        w.u8(static_cast<uint8_t>(s.home_slot));
+        w.i32(s.current_tile);
+        w.i32(s.next_tile);
+        w.f32(s.move_progress);
+        w.f32(s.hp);
+        w.f32(s.max_hp);
+        w.u8((s.logistics_active ? 1 : 0) | (s.logistics_returning ? 2 : 0));
+        w.i32(s.logistics_dest_port);
+        w.u32(s.embarked_div_id);
+        w.i32(s.disembark_target_tile);
+        w.f32(s.cargo_metal);
+        w.f32(s.cargo_energy);
+        w.i32(s.supply_drop_tile);
+        w.f32(s.supply_drop_cooldown);
+        uint16_t spl = static_cast<uint16_t>(std::min<size_t>(s.path.size(), 32));
+        w.u16(spl);
+        for (uint16_t i = 0; i < spl; ++i) w.i32(s.path[i]);
+    }
+
+    // Missiles
+    w.u32(static_cast<uint32_t>(st.missiles.size()));
+    for (const auto& m : st.missiles) {
+        w.u32(m.id);
+        w.u16(m.owner);
+        w.i32(m.launch_tile);
+        w.i32(m.target_tile);
+        w.f32(m.progress);
+    }
+
+    // Logistics bridges
+    w.u32(static_cast<uint32_t>(st.logistics_bridges.size()));
+    for (const auto& b : st.logistics_bridges) {
+        w.u16(b.owner);
+        w.u32(b.from_zone);
+        w.u32(b.to_zone);
+        w.i32(b.from_tile);
+        w.i32(b.to_tile);
+        w.u8(b.is_sea ? 1 : 0);
+        w.f32(b.metal_rate);
+        w.f32(b.energy_rate);
+        w.u16(static_cast<uint16_t>(b.vehicle_count));
+        uint16_t rlen = static_cast<uint16_t>(std::min<size_t>(b.route_tiles.size(), 128));
+        w.u16(rlen);
+        for (uint16_t i = 0; i < rlen; ++i) w.i32(b.route_tiles[i]);
+    }
+
+    // Diplomacy state synced every snapshot
+    st.diplomacy.write_to(w);
+    for (const auto& pr : st.diplomacy.proposals) {
+        uint16_t tcnt = static_cast<uint16_t>(std::min<size_t>(pr.tiles.size(), 128));
+        w.u16(tcnt);
+        for (uint16_t i = 0; i < tcnt; ++i) w.i32(pr.tiles[i]);
+    }
+    for (const auto& dp : st.diplomacy.pairs) {
+        w.f32(dp.trust);
+        w.f32(dp.grievance);
+        w.f32(dp.tribute_opinion);
+        w.f32(dp.nap_cooldown);
+        w.f32(dp.proposal_cooldown);
+        w.f32(dp.border_friction);
+    }
+
+    // Recent diplomatic / network events (last 8)
+    uint8_t ev_cnt = static_cast<uint8_t>(std::min<size_t>(st.diplomacy.recent_events.size(), 8));
+    w.u8(ev_cnt);
+    size_t ev_start = st.diplomacy.recent_events.size() - ev_cnt;
+    for (size_t i = ev_start; i < st.diplomacy.recent_events.size(); ++i) {
+        w.str(st.diplomacy.recent_events[i]);
+    }
+
+    // Active VFX events (up to 32 newest)
+    uint8_t vfx_cnt = static_cast<uint8_t>(std::min<size_t>(st.vfx_events.size(), 32));
+    w.u8(vfx_cnt);
+    size_t vfx_start = st.vfx_events.size() - vfx_cnt;
+    for (size_t i = vfx_start; i < st.vfx_events.size(); ++i) {
+        const auto& v = st.vfx_events[i];
+        w.u32(v.id);
+        w.u8(static_cast<uint8_t>(v.type));
+        w.vec3(v.from_pos);
+        w.vec3(v.to_pos);
+        w.color4(v.color);
+        w.f32(v.age);
+        w.f32(v.duration);
+    }
+
+    // Compact stats history (last up to 36 samples) & action history (last up to 40 events)
+    uint8_t sh_cnt = static_cast<uint8_t>(std::min<size_t>(st.stats_history.size(), 36));
+    w.u8(sh_cnt);
+    size_t sh_start = st.stats_history.size() - sh_cnt;
+    for (size_t i = sh_start; i < st.stats_history.size(); ++i) {
+        const auto& s = st.stats_history[i];
+        w.f32(s.sim_time);
+        uint16_t np = static_cast<uint16_t>(std::min<size_t>(s.nations.size(), 64));
+        w.u16(np);
+        for (uint16_t k = 0; k < np; ++k) {
+            const auto& pt = s.nations[k];
+            w.u16(pt.nation_id);
+            w.i32(pt.tile_count);
+            w.f32(pt.army_power);
+            w.f32(pt.metal_rate);
+            w.f32(pt.energy_net);
+        }
+    }
+    uint8_t ah_cnt = static_cast<uint8_t>(std::min<size_t>(st.action_history.size(), 40));
+    w.u8(ah_cnt);
+    size_t ah_start = st.action_history.size() - ah_cnt;
+    for (size_t i = ah_start; i < st.action_history.size(); ++i) {
+        const auto& ev = st.action_history[i];
+        w.f32(ev.sim_time);
+        w.u8(static_cast<uint8_t>(ev.category));
+        w.u16(ev.nation_id);
+        w.str(ev.text);
+    }
+}
+
+inline bool read_snapshot(ByteReader& r, GameState& st) {
+    st.sim_time = r.f32();
+    st.tick_count = r.u64();
+    uint8_t du = r.u8();
+    st.difficulty = (du <= 3) ? static_cast<AiDifficulty>(du) : AiDifficulty::Medium;
+    uint8_t eru = r.u8();
+    st.economy_richness = (eru <= 2) ? static_cast<EconomyRichness>(eru) : EconomyRichness::Normal;
+    st.rules.economy_output_mult = clamp_val(r.f32(), 0.25f, 4.0f);
+    st.rules.economy_cost_mult = clamp_val(r.f32(), 0.25f, 4.0f);
+    st.rules.capture_speed_mult = clamp_val(r.f32(), 0.25f, 3.0f);
+    st.rules.ai_speed_mult = clamp_val(r.f32(), 0.25f, 3.0f);
+    st.rules.nukes_enabled = (r.u8() != 0);
+    st.rules.disabled_buildings_mask = r.u16();
+    st.rules.disabled_mechanics_mask = r.u32();
+    st.rules.doomstack_penalty_mult = clamp_val(r.f32(), 0.0f, 2.5f);
+    st.rules.energy_deficit_penalty_mult = clamp_val(r.f32(), 0.0f, 2.0f);
+    st.rules.air_flight_duration_mult = clamp_val(r.f32(), 0.25f, 3.0f);
+    st.rules.air_cooldown_mult = clamp_val(r.f32(), 0.25f, 3.0f);
+    st.rules.stabilization_cd_mult = clamp_val(r.f32(), 0.0f, 3.0f);
+    st.rules.wall_defense_mult = clamp_val(r.f32(), 0.25f, 2.5f);
+    st.rules.nap_duration_sec = clamp_val(r.f32(), 60.0f, 900.0f);
+    st.rules.match_time_limit_sec = clamp_val(r.f32(), 0.0f, 7200.0f);
+    uint8_t hspd = r.u8();
+    st.host_sim_speed = (hspd == 1 || hspd == 2 || hspd == 4 || hspd == 8 || hspd == 16) ? hspd : 1;
+    st.host_paused = (r.u8() != 0);
+    st.game_over = (r.u8() != 0);
+    st.winner_id = r.u16();
+
+    uint32_t tc = r.u32();
+    if (!r.ok() || tc != st.tiles.size()) return false;
+    for (uint32_t i = 0; i < tc; ++i) {
+        auto& t = st.tiles[i];
+        uint8_t tflags = r.u8();
+        if (tflags & 1) {
+            t.owner = r.u16();
+            t.zone_id = r.u32();
+        } else {
+            t.owner = kNeutralNation;
+            t.zone_id = 0;
+        }
+        if (tflags & 2) {
+            t.capturing_nation = r.u16();
+            t.capture_progress = r.f32();
+        } else {
+            t.capturing_nation = kNeutralNation;
+            t.capture_progress = 0.0f;
+        }
+        if (tflags & 4) {
+            t.stabilization_timer = r.f32();
+            t.scorch_timer = r.f32();
+        } else {
+            t.stabilization_timer = 0.0f;
+            t.scorch_timer = 0.0f;
+        }
+        for (int s = 0; s < kMaxBuildingSlots; ++s) t.slots[s] = BuildingSlot{};
+        if (tflags & 8) {
+            uint8_t slot_mask = r.u8();
+            for (int s = 0; s < kMaxBuildingSlots; ++s) {
+                if ((slot_mask & (1u << s)) == 0) continue;
+                auto& sl = t.slots[s];
+                sl.type = static_cast<BuildingType>(r.u8());
+                sl.build_progress = r.f32();
+                sl.operational = (r.u8() != 0);
+                sl.prod_timer = r.f32();
+                sl.queue_count = r.u16();
+                sl.warhead_count = r.u16();
+                sl.nuke_cooldown = r.f32();
+            }
+        }
+    }
+
+    uint16_t nc = r.u16();
+    if (!r.ok() || nc > 128) return false;
+    st.nations.resize(nc);
+    for (uint16_t i = 0; i < nc; ++i) {
+        auto& n = st.nations[i];
+        n.id = r.u16();
+        n.name = r.str();
+        n.color = r.color4();
+        uint8_t cu = r.u8();
+        n.controller = (cu == 1) ? ControllerType::Human : ControllerType::AI;
+        n.controller_peer_id = r.u32();
+        n.disconnected_human = (r.u8() != 0);
+        n.alive = (r.u8() != 0);
+        n.total_raw_rate = r.f32();
+        n.total_factory_cap = r.f32();
+        n.total_metal_rate = r.f32();
+        n.total_metal = r.f32();
+        n.total_energy = r.f32();
+        n.total_energy_prod = r.f32();
+        n.total_energy_upkeep = r.f32();
+        n.tile_count = r.i32();
+        n.zone_count = r.i32();
+        n.division_count = r.i32();
+        n.total_light = r.f32();
+        n.total_heavy = r.f32();
+        n.infamy = clamp_val(r.f32(), 0.0f, 100.0f);
+    }
+
+    uint32_t zc = r.u32();
+    if (!r.ok() || zc > 2000) return false;
+    st.zones.resize(zc);
+    for (uint32_t i = 0; i < zc; ++i) {
+        auto& z = st.zones[i];
+        z.id = r.u32();
+        z.nation_id = r.u16();
+        z.tiles.clear();
+        z.metal = r.f32();
+        z.energy = r.f32();
+        z.energy_cap = r.f32();
+        z.raw_extracted_rate = r.f32();
+        z.factory_cap_rate = r.f32();
+        z.metal_net_rate = r.f32();
+        z.energy_prod_rate = r.f32();
+        z.energy_upkeep_rate = r.f32();
+        z.energy_efficiency = r.f32();
+        z.inbound_metal_rate = r.f32();
+        z.inbound_energy_rate = r.f32();
+        uint8_t flags = r.u8();
+        z.is_isolated = (flags & 1) != 0;
+        z.has_airport = (flags & 2) != 0;
+        z.has_seaport = (flags & 4) != 0;
+    }
+    for (const auto& t : st.tiles) {
+        if (t.zone_id != 0) {
+            if (auto* z = st.find_zone(t.zone_id)) z->tiles.push_back(t.id);
+        }
+    }
+
+    uint32_t dc = r.u32();
+    if (!r.ok() || dc > 5000) return false;
+    st.divisions.resize(dc);
+    for (uint32_t i = 0; i < dc; ++i) {
+        auto& d = st.divisions[i];
+        d.id = r.u32();
+        d.owner = r.u16();
+        d.tile = r.i32();
+        d.light_count = r.f32();
+        d.heavy_count = r.f32();
+        d.next_tile = r.i32();
+        d.move_progress = r.f32();
+        d.merge_target_id = r.u32();
+        uint8_t f = r.u8();
+        d.in_combat = (f & 1) != 0;
+        d.is_encircled = (f & 2) != 0;
+        d.embarked = (f & 4) != 0;
+        d.waiting_capture = (f & 8) != 0;
+        uint16_t pl = r.u16();
+        d.path.resize(pl);
+        for (uint16_t j = 0; j < pl; ++j) d.path[j] = r.i32();
+        uint16_t wl = r.u16();
+        d.waypoints.resize(wl);
+        for (uint16_t j = 0; j < wl; ++j) d.waypoints[j] = r.i32();
+    }
+
+    uint32_t ac = r.u32();
+    if (!r.ok() || ac > 2000) return false;
+    st.air_units.resize(ac);
+    for (uint32_t i = 0; i < ac; ++i) {
+        auto& a = st.air_units[i];
+        a.id = r.u32();
+        a.owner = r.u16();
+        a.type = static_cast<AirUnitType>(r.u8());
+        a.home_tile = r.i32();
+        a.home_slot = r.u8();
+        a.state = static_cast<AirState>(r.u8());
+        a.target_tile = r.i32();
+        a.dest_airport_tile = r.i32();
+        a.pos_sphere = r.vec3();
+        a.flight_t = r.f32();
+        a.cooldown = r.f32();
+        a.embarked_div_id = r.u32();
+        a.cargo_metal = std::max(0.0f, r.f32());
+        a.cargo_energy = std::max(0.0f, r.f32());
+    }
+
+    uint32_t sc = r.u32();
+    if (!r.ok() || sc > 2000) return false;
+    st.naval_units.resize(sc);
+    for (uint32_t i = 0; i < sc; ++i) {
+        auto& s = st.naval_units[i];
+        s.id = r.u32();
+        s.owner = r.u16();
+        s.type = static_cast<NavalUnitType>(r.u8());
+        s.home_tile = r.i32();
+        s.home_slot = r.u8();
+        s.current_tile = r.i32();
+        s.next_tile = r.i32();
+        s.move_progress = r.f32();
+        s.hp = r.f32();
+        s.max_hp = r.f32();
+        uint8_t sflags = r.u8();
+        s.logistics_active = (sflags & 1) != 0;
+        s.logistics_returning = (sflags & 2) != 0;
+        s.logistics_dest_port = r.i32();
+        s.embarked_div_id = r.u32();
+        s.disembark_target_tile = r.i32();
+        s.cargo_metal = std::max(0.0f, r.f32());
+        s.cargo_energy = std::max(0.0f, r.f32());
+        s.supply_drop_tile = r.i32();
+        s.supply_drop_cooldown = std::max(0.0f, r.f32());
+        uint16_t spl = r.u16();
+        s.path.resize(spl);
+        for (uint16_t j = 0; j < spl; ++j) s.path[j] = r.i32();
+    }
+
+    uint32_t mc = r.u32();
+    if (!r.ok() || mc > 500) return false;
+    st.missiles.resize(mc);
+    for (uint32_t i = 0; i < mc; ++i) {
+        auto& m = st.missiles[i];
+        m.id = r.u32();
+        m.owner = r.u16();
+        m.launch_tile = r.i32();
+        m.target_tile = r.i32();
+        m.progress = r.f32();
+    }
+
+    uint32_t bc = r.u32();
+    if (!r.ok() || bc > 2000) return false;
+    st.logistics_bridges.resize(bc);
+    for (uint32_t i = 0; i < bc; ++i) {
+        auto& b = st.logistics_bridges[i];
+        b.owner = r.u16();
+        b.from_zone = r.u32();
+        b.to_zone = r.u32();
+        b.from_tile = r.i32();
+        b.to_tile = r.i32();
+        b.is_sea = (r.u8() != 0);
+        b.metal_rate = r.f32();
+        b.energy_rate = r.f32();
+        b.vehicle_count = r.u16();
+        uint16_t rlen = r.u16();
+        b.route_tiles.resize(rlen);
+        for (uint16_t j = 0; j < rlen; ++j) b.route_tiles[j] = r.i32();
+    }
+
+    if (!st.diplomacy.read_from(r)) return false;
+    for (auto& pr : st.diplomacy.proposals) {
+        uint16_t tcnt = r.u16();
+        if (tcnt > 128) return false;
+        pr.tiles.resize(tcnt);
+        for (uint16_t i = 0; i < tcnt; ++i) pr.tiles[i] = r.i32();
+    }
+    for (auto& dp : st.diplomacy.pairs) {
+        dp.trust = clamp_val(r.f32(), 0.0f, 35.0f);
+        dp.grievance = clamp_val(r.f32(), -100.0f, 0.0f);
+        dp.tribute_opinion = clamp_val(r.f32(), 0.0f, kMaxTributeOpinion);
+        dp.nap_cooldown = std::max(0.0f, r.f32());
+        dp.proposal_cooldown = std::max(0.0f, r.f32());
+        dp.border_friction = clamp_val(r.f32(), -30.0f, 0.0f);
+    }
+
+    uint8_t ev_cnt = r.u8();
+    st.diplomacy.recent_events.clear();
+    for (uint8_t i = 0; i < ev_cnt; ++i) {
+        st.diplomacy.recent_events.push_back(r.str());
+    }
+
+    uint8_t vfx_cnt = r.u8();
+    std::vector<VfxEvent> next_vfx;
+    next_vfx.reserve(vfx_cnt);
+    for (uint8_t i = 0; i < vfx_cnt; ++i) {
+        VfxEvent v;
+        v.id = r.u32();
+        v.type = static_cast<VfxType>(r.u8());
+        v.from_pos = r.vec3();
+        v.to_pos = r.vec3();
+        v.color = r.color4();
+        v.age = r.f32();
+        v.duration = r.f32();
+        for (const auto& cur : st.vfx_events) {
+            if (cur.id == v.id) {
+                v.age = std::max(v.age, cur.age);
+                break;
+            }
+        }
+        if (v.age < v.duration) next_vfx.push_back(v);
+    }
+    st.vfx_events = std::move(next_vfx);
+
+    uint8_t sh_cnt = r.u8();
+    st.stats_history.resize(sh_cnt);
+    for (uint8_t i = 0; i < sh_cnt; ++i) {
+        auto& s = st.stats_history[i];
+        s.sim_time = r.f32();
+        uint16_t np = r.u16();
+        s.nations.resize(np);
+        for (uint16_t k = 0; k < np; ++k) {
+            auto& pt = s.nations[k];
+            pt.nation_id = r.u16();
+            pt.tile_count = r.i32();
+            pt.army_power = r.f32();
+            pt.metal_rate = r.f32();
+            pt.energy_net = r.f32();
+        }
+    }
+    uint8_t ah_cnt = r.u8();
+    st.action_history.resize(ah_cnt);
+    for (uint8_t i = 0; i < ah_cnt; ++i) {
+        auto& ev = st.action_history[i];
+        ev.sim_time = r.f32();
+        uint8_t cat = r.u8();
+        ev.category = (cat <= 3) ? static_cast<HistoryCategory>(cat) : HistoryCategory::Diplomacy;
+        ev.nation_id = r.u16();
+        ev.text = r.str();
+    }
+    st.sanitize_divisions();
+    return r.ok();
+}
+
+} // namespace ch::net

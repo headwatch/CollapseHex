@@ -1,0 +1,1160 @@
+#include "simulation/save_load.hpp"
+#include "simulation/pathfinding.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+
+namespace ch {
+
+namespace {
+
+constexpr char kCollexMagic[6] = {'C', 'O', 'L', 'L', 'E', 'X'};
+constexpr char kScenarioMagic[6] = {'C', 'H', 'M', 'A', 'P', '1'};
+
+void write_scen_meta(ByteWriter& w, const ScenarioFileMeta& m) {
+    w.str(m.name);
+    w.str(m.author);
+    w.str(m.description);
+    w.str(m.timestamp);
+    w.i32(m.freq_n);
+    w.i32(m.tile_count);
+    w.i32(m.nation_count);
+}
+
+bool read_scen_meta(ByteReader& r, ScenarioFileMeta& m) {
+    m.name = r.str();
+    m.author = r.str();
+    m.description = r.str();
+    m.timestamp = r.str();
+    m.freq_n = r.i32();
+    m.tile_count = r.i32();
+    m.nation_count = r.i32();
+    return r.ok();
+}
+
+std::filesystem::path to_fs_path(const std::string& utf8) {
+#ifdef _WIN32
+    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
+#else
+    return std::filesystem::path(utf8);
+#endif
+}
+
+std::string from_fs_path(const std::filesystem::path& p) {
+#ifdef _WIN32
+    auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+#else
+    return p.string();
+#endif
+}
+
+std::string current_timestamp_str() {
+    auto now = std::chrono::system_clock::now();
+    std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_buf{};
+#ifdef _WIN32
+    localtime_s(&tm_buf, &tt);
+#else
+    localtime_r(&tt, &tm_buf);
+#endif
+    char buf[64];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_buf);
+    return buf;
+}
+
+void write_meta(ByteWriter& w, const SaveFileMeta& m) {
+    w.str(m.save_name);
+    w.str(m.timestamp);
+    w.str(m.nation_name);
+    w.color4(m.nation_color);
+    w.u16(m.player_nation);
+    w.u8(static_cast<uint8_t>(m.difficulty));
+    w.i32(m.freq_n);
+    w.f32(m.sim_time);
+}
+
+bool read_meta(ByteReader& r, SaveFileMeta& m) {
+    m.save_name = r.str();
+    m.timestamp = r.str();
+    m.nation_name = r.str();
+    m.nation_color = r.color4();
+    m.player_nation = r.u16();
+    m.difficulty = static_cast<AiDifficulty>(r.u8());
+    m.freq_n = r.i32();
+    m.sim_time = r.f32();
+    return r.ok();
+}
+
+} // namespace
+
+void write_full_state(ByteWriter& w, const GameState& st) {
+    w.u64(st.seed);
+    w.i32(st.freq_n);
+    w.f32(st.sim_time);
+    w.u64(st.tick_count);
+    w.u8(static_cast<uint8_t>(st.difficulty));
+    w.f32(st.avg_tile_radius);
+    w.u8(st.game_over ? 1 : 0);
+    w.u16(st.winner_id);
+
+    w.u32(st.next_zone_id);
+    w.u32(st.next_div_id);
+    w.u32(st.next_air_id);
+    w.u32(st.next_naval_id);
+    w.u32(st.next_missile_id);
+    w.u32(st.next_vfx_id);
+
+    uint64_t rng_s[4]{};
+    st.rng.get_state(rng_s);
+    for (int i = 0; i < 4; ++i) w.u64(rng_s[i]);
+
+    // Tiles (full geometry + dynamic state + 3 slots)
+    w.u32(static_cast<uint32_t>(st.tiles.size()));
+    for (const auto& t : st.tiles) {
+        w.i32(t.id);
+        w.vec3(t.center);
+        w.u8(static_cast<uint8_t>(t.corners.size()));
+        for (const auto& c : t.corners) w.vec3(c);
+        w.u8(static_cast<uint8_t>(t.neighbors.size()));
+        for (TileId nb : t.neighbors) w.i32(nb);
+        w.u8((t.is_pentagon ? 1 : 0) | (t.is_coastal ? 2 : 0));
+        w.u8(static_cast<uint8_t>(t.biome));
+        w.f32(t.elevation);
+        w.u8(0); // Legacy river_mask slot preserved for binary format compatibility.
+
+        w.u16(t.owner);
+        w.u32(t.zone_id);
+        w.u16(t.capturing_nation);
+        w.f32(t.capture_progress);
+        w.f32(t.stabilization_timer);
+        w.f32(t.scorch_timer);
+        for (int s = 0; s < kMaxBuildingSlots; ++s) {
+            const auto& sl = t.slots[s];
+            w.u8(static_cast<uint8_t>(sl.type));
+            w.f32(sl.build_progress);
+            w.u8(sl.operational ? 1 : 0);
+            w.f32(sl.prod_timer);
+            w.i32(sl.queue_count);
+            w.i32(sl.warhead_count);
+            w.f32(sl.aa_cooldown);
+        }
+    }
+
+    // Legacy river segments slot kept empty for binary format compatibility.
+    w.u32(0);
+
+    // Nations
+    w.u16(static_cast<uint16_t>(st.nations.size()));
+    for (const auto& n : st.nations) {
+        w.u16(n.id);
+        w.str(n.name);
+        w.color4(n.color);
+        w.u8((n.is_human() ? 1 : 0) | (n.alive ? 2 : 0));
+        w.i32(n.capital_tile);
+        w.f32(n.total_raw_rate);
+        w.f32(n.total_factory_cap);
+        w.f32(n.total_metal_rate);
+        w.f32(n.total_metal);
+        w.f32(n.total_energy);
+        w.f32(n.total_energy_prod);
+        w.f32(n.total_energy_upkeep);
+        w.i32(n.tile_count);
+        w.i32(n.zone_count);
+        w.i32(n.division_count);
+        w.f32(n.total_light);
+        w.f32(n.total_heavy);
+    }
+
+    // Supply zones
+    w.u32(static_cast<uint32_t>(st.zones.size()));
+    for (const auto& z : st.zones) {
+        w.u32(z.id);
+        w.u16(z.nation_id);
+        w.u32(static_cast<uint32_t>(z.tiles.size()));
+        for (TileId tid : z.tiles) w.i32(tid);
+        w.f32(z.metal);
+        w.f32(z.energy);
+        w.f32(z.energy_cap);
+        w.f32(z.raw_extracted_rate);
+        w.f32(z.factory_cap_rate);
+        w.f32(z.metal_net_rate);
+        w.f32(z.energy_prod_rate);
+        w.f32(z.energy_upkeep_rate);
+        w.f32(z.energy_efficiency);
+        w.f32(z.inbound_metal_rate);
+        w.f32(z.inbound_energy_rate);
+        w.u8((z.is_isolated ? 1 : 0) | (z.has_airport ? 2 : 0) | (z.has_seaport ? 4 : 0));
+    }
+
+    // Divisions
+    w.u32(static_cast<uint32_t>(st.divisions.size()));
+    for (const auto& d : st.divisions) {
+        w.u32(d.id);
+        w.u16(d.owner);
+        w.i32(d.tile);
+        w.f32(d.light_count);
+        w.f32(d.heavy_count);
+        w.i32(d.next_tile);
+        w.f32(d.move_progress);
+        w.u32(d.merge_target_id);
+        w.u8((d.in_combat ? 1 : 0) | (d.is_encircled ? 2 : 0) | (d.embarked ? 4 : 0) | (d.waiting_capture ? 8 : 0));
+        w.u16(static_cast<uint16_t>(d.path.size()));
+        for (TileId pt : d.path) w.i32(pt);
+        w.u16(static_cast<uint16_t>(d.waypoints.size()));
+        for (TileId wt : d.waypoints) w.i32(wt);
+    }
+
+    // Air units
+    w.u32(static_cast<uint32_t>(st.air_units.size()));
+    for (const auto& a : st.air_units) {
+        w.u32(a.id);
+        w.u16(a.owner);
+        w.u8(static_cast<uint8_t>(a.type));
+        w.i32(a.home_tile);
+        w.i32(a.home_slot);
+        w.u8(static_cast<uint8_t>(a.state));
+        w.i32(a.target_tile);
+        w.i32(a.dest_airport_tile);
+        w.vec3(a.pos_sphere);
+        w.f32(a.flight_t);
+        w.f32(a.cooldown);
+        w.u32(a.embarked_div_id);
+        w.i32(a.last_aa_check_idx);
+        w.u16(static_cast<uint16_t>(a.route_tiles.size()));
+        for (TileId rt : a.route_tiles) w.i32(rt);
+    }
+
+    // Naval units
+    w.u32(static_cast<uint32_t>(st.naval_units.size()));
+    for (const auto& s : st.naval_units) {
+        w.u32(s.id);
+        w.u16(s.owner);
+        w.u8(static_cast<uint8_t>(s.type));
+        w.i32(s.home_tile);
+        w.i32(s.home_slot);
+        w.i32(s.current_tile);
+        w.i32(s.next_tile);
+        w.f32(s.move_progress);
+        w.f32(s.hp);
+        w.f32(s.max_hp);
+        w.f32(s.attack_cd);
+        w.u8(s.logistics_active ? 1 : 0);
+        w.i32(s.logistics_dest_port);
+        w.u32(s.embarked_div_id);
+        w.i32(s.disembark_target_tile);
+        w.u16(static_cast<uint16_t>(s.path.size()));
+        for (TileId pt : s.path) w.i32(pt);
+    }
+
+    // Nuclear missiles
+    w.u32(static_cast<uint32_t>(st.missiles.size()));
+    for (const auto& m : st.missiles) {
+        w.u32(m.id);
+        w.u16(m.owner);
+        w.i32(m.launch_tile);
+        w.i32(m.target_tile);
+        w.f32(m.progress);
+        w.f32(m.speed);
+        w.u8(m.intercepted ? 1 : 0);
+        w.i32(m.last_aa_check_idx);
+        w.u16(static_cast<uint16_t>(m.path_tiles.size()));
+        for (TileId pt : m.path_tiles) w.i32(pt);
+    }
+
+    // Logistics bridges
+    w.u32(static_cast<uint32_t>(st.logistics_bridges.size()));
+    for (const auto& b : st.logistics_bridges) {
+        w.u16(b.owner);
+        w.u32(b.from_zone);
+        w.u32(b.to_zone);
+        w.i32(b.from_tile);
+        w.i32(b.to_tile);
+        w.u8(b.is_sea ? 1 : 0);
+        w.f32(b.metal_rate);
+        w.f32(b.energy_rate);
+        w.i32(b.vehicle_count);
+    }
+
+    // Full diplomacy state
+    st.diplomacy.write_to(w);
+
+    // Schema v3 additions: World Constructor parameters, silo cooldowns, explicit controller ownership
+    w.f32(st.water_fraction);
+    w.f32(st.highland_fraction);
+    w.f32(st.neutral_fraction);
+    w.u8(static_cast<uint8_t>(st.economy_richness));
+    w.str(st.seed_text);
+    for (const auto& t : st.tiles) {
+        for (int s = 0; s < kMaxBuildingSlots; ++s) {
+            w.f32(t.slots[s].nuke_cooldown);
+        }
+    }
+    for (const auto& n : st.nations) {
+        w.u8(static_cast<uint8_t>(n.controller));
+        w.u32(n.controller_peer_id);
+        w.u8(n.disconnected_human ? 1 : 0);
+    }
+
+    // Schema v4 additions: Scenario metadata, global rules, tile deposits, nation presets
+    w.str(st.scenario_meta.name);
+    w.str(st.scenario_meta.author);
+    w.str(st.scenario_meta.description);
+    w.u8(st.scenario_meta.is_scenario ? 1 : 0);
+    w.f32(st.rules.economy_output_mult);
+    w.f32(st.rules.economy_cost_mult);
+    w.f32(st.rules.capture_speed_mult);
+    w.f32(st.rules.ai_speed_mult);
+    w.u8(st.rules.nukes_enabled ? 1 : 0);
+    for (const auto& t : st.tiles) {
+        w.u8(static_cast<uint8_t>(t.deposit));
+    }
+    for (const auto& n : st.nations) {
+        w.u8(n.playable ? 1 : 0);
+        w.u8(static_cast<uint8_t>(n.ai_personality));
+        w.f32(n.start_metal);
+        w.f32(n.start_energy);
+    }
+
+    // Schema v5 additions: CargoPlane manual airdrop payload
+    for (const auto& a : st.air_units) {
+        w.f32(a.cargo_metal);
+        w.f32(a.cargo_energy);
+    }
+
+    // Schema v6 additions: Naval supply drop, sea route hexes, stats history & action history
+    for (const auto& sh : st.naval_units) {
+        w.f32(sh.cargo_metal);
+        w.f32(sh.cargo_energy);
+        w.i32(sh.supply_drop_tile);
+        w.f32(sh.supply_drop_cooldown);
+    }
+    for (const auto& b : st.logistics_bridges) {
+        uint16_t rlen = static_cast<uint16_t>(std::min<size_t>(b.route_tiles.size(), 256));
+        w.u16(rlen);
+        for (uint16_t i = 0; i < rlen; ++i) w.i32(b.route_tiles[i]);
+    }
+    w.f32(st.next_stats_sample_time);
+    uint16_t sh_cnt = static_cast<uint16_t>(std::min<size_t>(st.stats_history.size(), 240));
+    w.u16(sh_cnt);
+    for (uint16_t i = 0; i < sh_cnt; ++i) {
+        const auto& s = st.stats_history[i];
+        w.f32(s.sim_time);
+        uint16_t np = static_cast<uint16_t>(std::min<size_t>(s.nations.size(), 64));
+        w.u16(np);
+        for (uint16_t k = 0; k < np; ++k) {
+            const auto& pt = s.nations[k];
+            w.u16(pt.nation_id);
+            w.i32(pt.tile_count);
+            w.f32(pt.army_power);
+            w.f32(pt.metal_rate);
+            w.f32(pt.energy_net);
+            w.f32(pt.total_metal);
+        }
+    }
+    uint16_t ah_cnt = static_cast<uint16_t>(std::min<size_t>(st.action_history.size(), 200));
+    w.u16(ah_cnt);
+    for (uint16_t i = 0; i < ah_cnt; ++i) {
+        const auto& ev = st.action_history[i];
+        w.f32(ev.sim_time);
+        w.u8(static_cast<uint8_t>(ev.category));
+        w.u16(ev.nation_id);
+        w.str(ev.text);
+    }
+
+    // Schema v7 additions: reputation/infamy model, NAP anti-spam cooldowns, freighter return leg
+    for (const auto& n : st.nations) {
+        w.f32(n.infamy);
+    }
+    for (const auto& dp : st.diplomacy.pairs) {
+        w.f32(dp.trust);
+        w.f32(dp.grievance);
+        w.f32(dp.tribute_opinion);
+        w.f32(dp.nap_cooldown);
+        w.f32(dp.proposal_cooldown);
+    }
+    for (const auto& sh : st.naval_units) {
+        w.u8(sh.logistics_returning ? 1 : 0);
+    }
+
+    // Schema v8 additions: extended session settings rules
+    w.u16(st.rules.disabled_buildings_mask);
+    w.f32(st.rules.doomstack_penalty_mult);
+    w.f32(st.rules.energy_deficit_penalty_mult);
+    w.f32(st.rules.air_flight_duration_mult);
+    w.f32(st.rules.air_cooldown_mult);
+    w.f32(st.rules.stabilization_cd_mult);
+    w.f32(st.rules.wall_defense_mult);
+    w.f32(st.rules.nap_duration_sec);
+    w.f32(st.rules.match_time_limit_sec);
+
+    // Schema v9 additions: disabled mechanics mask + custom mod building IDs
+    w.u32(st.rules.disabled_mechanics_mask);
+    for (int i = 0; i < 6; ++i) {
+        w.str(st.custom_buildings[static_cast<size_t>(i)].active
+                  ? st.custom_buildings[static_cast<size_t>(i)].id
+                  : std::string{});
+    }
+
+    // Schema v10 additions: territorial proposal tiles + sparse capture contributions
+    for (const auto& pr : st.diplomacy.proposals) {
+        uint16_t tcnt = static_cast<uint16_t>(std::min<size_t>(pr.tiles.size(), 128));
+        w.u16(tcnt);
+        for (uint16_t i = 0; i < tcnt; ++i) w.i32(pr.tiles[i]);
+    }
+    std::vector<TileId> contrib_tiles;
+    for (const auto& t : st.tiles) {
+        if (!t.capture_contributions.empty()) contrib_tiles.push_back(t.id);
+    }
+    w.u32(static_cast<uint32_t>(contrib_tiles.size()));
+    for (TileId tid : contrib_tiles) {
+        const auto& cc = st.tiles[tid].capture_contributions;
+        w.i32(tid);
+        uint8_t cnt = static_cast<uint8_t>(std::min<size_t>(cc.size(), 64));
+        w.u8(cnt);
+        for (uint8_t k = 0; k < cnt; ++k) {
+            w.u16(cc[k].nation);
+            w.f32(cc[k].amount);
+        }
+    }
+
+    // Schema v11 additions: expanded world generator parameters
+    w.f32(st.continent_scale);
+    w.f32(st.polar_ocean_bias);
+    w.f32(0.0f); // Legacy river_density slot preserved for v11 compatibility.
+    w.f32(st.deposit_richness_bias);
+}
+
+bool read_full_state(ByteReader& r, GameState& st, uint32_t schema_version) {
+    GameState tmp;
+    tmp.seed = r.u64();
+    tmp.freq_n = r.i32();
+    tmp.sim_time = r.f32();
+    tmp.tick_count = r.u64();
+    uint8_t diff_u = r.u8();
+    if (diff_u > 3) return false;
+    tmp.difficulty = static_cast<AiDifficulty>(diff_u);
+    tmp.avg_tile_radius = r.f32();
+    tmp.game_over = (r.u8() != 0);
+    tmp.winner_id = r.u16();
+
+    tmp.next_zone_id = r.u32();
+    tmp.next_div_id = r.u32();
+    tmp.next_air_id = r.u32();
+    tmp.next_naval_id = r.u32();
+    tmp.next_missile_id = r.u32();
+    tmp.next_vfx_id = r.u32();
+
+    uint64_t rng_s[4]{};
+    for (int i = 0; i < 4; ++i) rng_s[i] = r.u64();
+    tmp.rng.set_state(rng_s);
+
+    uint32_t tc = r.u32();
+    if (!r.ok() || tc == 0 || tc > 10000) return false;
+    tmp.tiles.resize(tc);
+    for (uint32_t i = 0; i < tc; ++i) {
+        auto& t = tmp.tiles[i];
+        t.id = r.i32();
+        t.center = r.vec3();
+        uint8_t cc = r.u8();
+        if (cc < 3 || cc > 10) return false;
+        t.corners.resize(cc);
+        for (uint8_t k = 0; k < cc; ++k) t.corners[k] = r.vec3();
+        uint8_t nc = r.u8();
+        if (nc < 3 || nc > 10) return false;
+        t.neighbors.resize(nc);
+        for (uint8_t k = 0; k < nc; ++k) t.neighbors[k] = r.i32();
+        uint8_t fl = r.u8();
+        t.is_pentagon = (fl & 1) != 0;
+        t.is_coastal = (fl & 2) != 0;
+        t.biome = static_cast<Biome>(r.u8());
+        t.elevation = r.f32();
+        (void)r.u8(); // Discard legacy river_mask byte.
+
+        t.owner = r.u16();
+        t.zone_id = r.u32();
+        t.capturing_nation = r.u16();
+        t.capture_progress = r.f32();
+        t.stabilization_timer = r.f32();
+        t.scorch_timer = r.f32();
+        for (int s = 0; s < kMaxBuildingSlots; ++s) {
+            auto& sl = t.slots[s];
+            sl.type = static_cast<BuildingType>(r.u8());
+            sl.build_progress = r.f32();
+            sl.operational = (r.u8() != 0);
+            sl.prod_timer = r.f32();
+            sl.queue_count = r.i32();
+            sl.warhead_count = r.i32();
+            sl.aa_cooldown = r.f32();
+        }
+    }
+
+    uint32_t rc = r.u32();
+    if (!r.ok() || rc > 20000) return false;
+    for (uint32_t i = 0; i < rc; ++i) {
+        (void)r.vec3();
+        (void)r.vec3();
+        (void)r.f32();
+    }
+
+    uint16_t nat_c = r.u16();
+    if (!r.ok() || nat_c > 64) return false;
+    tmp.nations.resize(nat_c);
+    for (uint16_t i = 0; i < nat_c; ++i) {
+        auto& n = tmp.nations[i];
+        n.id = r.u16();
+        n.name = r.str();
+        n.color = r.color4();
+        uint8_t nf = r.u8();
+        n.controller = (nf & 1) != 0 ? ControllerType::Human : ControllerType::AI;
+        n.controller_peer_id = (nf & 1) != 0 ? kPeerHost : kPeerAi;
+        n.disconnected_human = false;
+        n.alive = (nf & 2) != 0;
+        n.capital_tile = r.i32();
+        n.total_raw_rate = r.f32();
+        n.total_factory_cap = r.f32();
+        n.total_metal_rate = r.f32();
+        n.total_metal = r.f32();
+        n.total_energy = r.f32();
+        n.total_energy_prod = r.f32();
+        n.total_energy_upkeep = r.f32();
+        n.tile_count = r.i32();
+        n.zone_count = r.i32();
+        n.division_count = r.i32();
+        n.total_light = r.f32();
+        n.total_heavy = r.f32();
+    }
+
+    uint32_t zc = r.u32();
+    if (!r.ok() || zc > 5000) return false;
+    tmp.zones.resize(zc);
+    for (uint32_t i = 0; i < zc; ++i) {
+        auto& z = tmp.zones[i];
+        z.id = r.u32();
+        z.nation_id = r.u16();
+        uint32_t ztc = r.u32();
+        if (!r.ok() || ztc > 10000) return false;
+        z.tiles.resize(ztc);
+        for (uint32_t k = 0; k < ztc; ++k) z.tiles[k] = r.i32();
+        z.metal = r.f32();
+        z.energy = r.f32();
+        z.energy_cap = r.f32();
+        z.raw_extracted_rate = r.f32();
+        z.factory_cap_rate = r.f32();
+        z.metal_net_rate = r.f32();
+        z.energy_prod_rate = r.f32();
+        z.energy_upkeep_rate = r.f32();
+        z.energy_efficiency = r.f32();
+        z.inbound_metal_rate = r.f32();
+        z.inbound_energy_rate = r.f32();
+        uint8_t fl = r.u8();
+        z.is_isolated = (fl & 1) != 0;
+        z.has_airport = (fl & 2) != 0;
+        z.has_seaport = (fl & 4) != 0;
+    }
+
+    uint32_t dc = r.u32();
+    if (!r.ok() || dc > 5000) return false;
+    tmp.divisions.resize(dc);
+    for (uint32_t i = 0; i < dc; ++i) {
+        auto& d = tmp.divisions[i];
+        d.id = r.u32();
+        d.owner = r.u16();
+        d.tile = r.i32();
+        d.light_count = r.f32();
+        d.heavy_count = r.f32();
+        d.next_tile = r.i32();
+        d.move_progress = r.f32();
+        d.merge_target_id = r.u32();
+        uint8_t f = r.u8();
+        d.in_combat = (f & 1) != 0;
+        d.is_encircled = (f & 2) != 0;
+        d.embarked = (f & 4) != 0;
+        d.waiting_capture = (f & 8) != 0;
+        uint16_t pl = r.u16();
+        d.path.resize(pl);
+        for (uint16_t k = 0; k < pl; ++k) d.path[k] = r.i32();
+        if (schema_version >= 2) {
+            uint16_t wl = r.u16();
+            d.waypoints.resize(wl);
+            for (uint16_t k = 0; k < wl; ++k) d.waypoints[k] = r.i32();
+        }
+    }
+
+    uint32_t ac = r.u32();
+    if (!r.ok() || ac > 2000) return false;
+    tmp.air_units.resize(ac);
+    for (uint32_t i = 0; i < ac; ++i) {
+        auto& a = tmp.air_units[i];
+        a.id = r.u32();
+        a.owner = r.u16();
+        a.type = static_cast<AirUnitType>(r.u8());
+        a.home_tile = r.i32();
+        a.home_slot = r.i32();
+        a.state = static_cast<AirState>(r.u8());
+        a.target_tile = r.i32();
+        a.dest_airport_tile = r.i32();
+        a.pos_sphere = r.vec3();
+        a.flight_t = r.f32();
+        a.cooldown = r.f32();
+        a.embarked_div_id = r.u32();
+        a.last_aa_check_idx = r.i32();
+        uint16_t rl = r.u16();
+        a.route_tiles.resize(rl);
+        for (uint16_t k = 0; k < rl; ++k) a.route_tiles[k] = r.i32();
+    }
+
+    uint32_t sc = r.u32();
+    if (!r.ok() || sc > 2000) return false;
+    tmp.naval_units.resize(sc);
+    for (uint32_t i = 0; i < sc; ++i) {
+        auto& s = tmp.naval_units[i];
+        s.id = r.u32();
+        s.owner = r.u16();
+        s.type = static_cast<NavalUnitType>(r.u8());
+        s.home_tile = r.i32();
+        s.home_slot = r.i32();
+        s.current_tile = r.i32();
+        s.next_tile = r.i32();
+        s.move_progress = r.f32();
+        s.hp = r.f32();
+        s.max_hp = r.f32();
+        s.attack_cd = r.f32();
+        s.logistics_active = (r.u8() != 0);
+        s.logistics_dest_port = r.i32();
+        s.embarked_div_id = r.u32();
+        s.disembark_target_tile = r.i32();
+        uint16_t pl = r.u16();
+        s.path.resize(pl);
+        for (uint16_t k = 0; k < pl; ++k) s.path[k] = r.i32();
+    }
+
+    uint32_t mc = r.u32();
+    if (!r.ok() || mc > 500) return false;
+    tmp.missiles.resize(mc);
+    for (uint32_t i = 0; i < mc; ++i) {
+        auto& m = tmp.missiles[i];
+        m.id = r.u32();
+        m.owner = r.u16();
+        m.launch_tile = r.i32();
+        m.target_tile = r.i32();
+        m.progress = r.f32();
+        m.speed = r.f32();
+        m.intercepted = (r.u8() != 0);
+        m.last_aa_check_idx = r.i32();
+        uint16_t pl = r.u16();
+        m.path_tiles.resize(pl);
+        for (uint16_t k = 0; k < pl; ++k) m.path_tiles[k] = r.i32();
+    }
+
+    uint32_t bc = r.u32();
+    if (!r.ok() || bc > 2000) return false;
+    tmp.logistics_bridges.resize(bc);
+    for (uint32_t i = 0; i < bc; ++i) {
+        auto& b = tmp.logistics_bridges[i];
+        b.owner = r.u16();
+        b.from_zone = r.u32();
+        b.to_zone = r.u32();
+        b.from_tile = r.i32();
+        b.to_tile = r.i32();
+        b.is_sea = (r.u8() != 0);
+        b.metal_rate = r.f32();
+        b.energy_rate = r.f32();
+        b.vehicle_count = r.i32();
+    }
+
+    if (!tmp.diplomacy.read_from(r) || !r.ok()) return false;
+
+    if (schema_version >= 3) {
+        tmp.water_fraction = clamp_val(r.f32(), 0.0f, 1.0f);
+        tmp.highland_fraction = clamp_val(r.f32(), 0.0f, 1.0f);
+        tmp.neutral_fraction = clamp_val(r.f32(), 0.0f, 1.0f);
+        uint8_t er = r.u8();
+        tmp.economy_richness = (er <= 2) ? static_cast<EconomyRichness>(er) : EconomyRichness::Normal;
+        tmp.seed_text = r.str();
+        for (auto& t : tmp.tiles) {
+            for (int s = 0; s < kMaxBuildingSlots; ++s) {
+                t.slots[s].nuke_cooldown = std::max(0.0f, r.f32());
+            }
+        }
+        for (auto& n : tmp.nations) {
+            uint8_t cu = r.u8();
+            n.controller = (cu == 1) ? ControllerType::Human : ControllerType::AI;
+            n.controller_peer_id = r.u32();
+            n.disconnected_human = (r.u8() != 0);
+        }
+        if (!r.ok()) return false;
+    }
+
+    if (schema_version >= 4) {
+        tmp.scenario_meta.name = r.str();
+        tmp.scenario_meta.author = r.str();
+        tmp.scenario_meta.description = r.str();
+        tmp.scenario_meta.is_scenario = (r.u8() != 0);
+        tmp.rules.economy_output_mult = clamp_val(r.f32(), 0.25f, 4.0f);
+        tmp.rules.economy_cost_mult = clamp_val(r.f32(), 0.25f, 4.0f);
+        tmp.rules.capture_speed_mult = clamp_val(r.f32(), 0.25f, 3.0f);
+        tmp.rules.ai_speed_mult = clamp_val(r.f32(), 0.25f, 3.0f);
+        tmp.rules.nukes_enabled = (r.u8() != 0);
+        for (auto& t : tmp.tiles) {
+            uint8_t du = r.u8();
+            t.deposit = (du <= 3) ? static_cast<DepositRichness>(du) : DepositRichness::Normal;
+        }
+        for (auto& n : tmp.nations) {
+            n.playable = (r.u8() != 0);
+            uint8_t pu = r.u8();
+            n.ai_personality = (pu <= 3) ? static_cast<AiPersonality>(pu) : AiPersonality::Balanced;
+            n.start_metal = std::max(0.0f, r.f32());
+            n.start_energy = std::max(0.0f, r.f32());
+        }
+        if (!r.ok()) return false;
+    }
+
+    if (schema_version >= 5) {
+        for (auto& a : tmp.air_units) {
+            a.cargo_metal = std::max(0.0f, r.f32());
+            a.cargo_energy = std::max(0.0f, r.f32());
+        }
+        if (!r.ok()) return false;
+    }
+
+    if (schema_version >= 6) {
+        for (auto& sh : tmp.naval_units) {
+            sh.cargo_metal = std::max(0.0f, r.f32());
+            sh.cargo_energy = std::max(0.0f, r.f32());
+            sh.supply_drop_tile = r.i32();
+            sh.supply_drop_cooldown = std::max(0.0f, r.f32());
+        }
+        for (auto& b : tmp.logistics_bridges) {
+            uint16_t rlen = r.u16();
+            if (!r.ok() || rlen > 512) return false;
+            b.route_tiles.resize(rlen);
+            for (uint16_t i = 0; i < rlen; ++i) b.route_tiles[i] = r.i32();
+        }
+        tmp.next_stats_sample_time = std::max(0.0f, r.f32());
+        uint16_t sh_cnt = r.u16();
+        if (!r.ok() || sh_cnt > 500) return false;
+        tmp.stats_history.resize(sh_cnt);
+        for (uint16_t i = 0; i < sh_cnt; ++i) {
+            auto& s = tmp.stats_history[i];
+            s.sim_time = r.f32();
+            uint16_t np = r.u16();
+            if (!r.ok() || np > 128) return false;
+            s.nations.resize(np);
+            for (uint16_t k = 0; k < np; ++k) {
+                auto& pt = s.nations[k];
+                pt.nation_id = r.u16();
+                pt.tile_count = r.i32();
+                pt.army_power = r.f32();
+                pt.metal_rate = r.f32();
+                pt.energy_net = r.f32();
+                pt.total_metal = r.f32();
+            }
+        }
+        uint16_t ah_cnt = r.u16();
+        if (!r.ok() || ah_cnt > 500) return false;
+        tmp.action_history.resize(ah_cnt);
+        for (uint16_t i = 0; i < ah_cnt; ++i) {
+            auto& ev = tmp.action_history[i];
+            ev.sim_time = r.f32();
+            uint8_t cat = r.u8();
+            ev.category = (cat <= 3) ? static_cast<HistoryCategory>(cat) : HistoryCategory::Diplomacy;
+            ev.nation_id = r.u16();
+            ev.text = r.str();
+        }
+        if (!r.ok()) return false;
+    }
+
+    if (schema_version >= 7) {
+        for (auto& n : tmp.nations) {
+            n.infamy = clamp_val(r.f32(), 0.0f, 100.0f);
+        }
+        for (auto& dp : tmp.diplomacy.pairs) {
+            dp.trust = clamp_val(r.f32(), 0.0f, 35.0f);
+            dp.grievance = clamp_val(r.f32(), -100.0f, 0.0f);
+            dp.tribute_opinion = clamp_val(r.f32(), 0.0f, kMaxTributeOpinion);
+            dp.nap_cooldown = std::max(0.0f, r.f32());
+            dp.proposal_cooldown = std::max(0.0f, r.f32());
+        }
+        for (auto& sh : tmp.naval_units) {
+            sh.logistics_returning = (r.u8() != 0);
+        }
+        if (!r.ok()) return false;
+    }
+
+    if (schema_version >= 8) {
+        tmp.rules.disabled_buildings_mask = r.u16();
+        tmp.rules.doomstack_penalty_mult = clamp_val(r.f32(), 0.0f, 2.5f);
+        tmp.rules.energy_deficit_penalty_mult = clamp_val(r.f32(), 0.0f, 2.0f);
+        tmp.rules.air_flight_duration_mult = clamp_val(r.f32(), 0.25f, 3.0f);
+        tmp.rules.air_cooldown_mult = clamp_val(r.f32(), 0.25f, 3.0f);
+        tmp.rules.stabilization_cd_mult = clamp_val(r.f32(), 0.0f, 3.0f);
+        tmp.rules.wall_defense_mult = clamp_val(r.f32(), 0.25f, 2.5f);
+        tmp.rules.nap_duration_sec = clamp_val(r.f32(), 60.0f, 900.0f);
+        tmp.rules.match_time_limit_sec = clamp_val(r.f32(), 0.0f, 7200.0f);
+        if (!r.ok()) return false;
+    }
+
+    if (schema_version >= 9) {
+        tmp.rules.disabled_mechanics_mask = r.u32();
+        for (int i = 0; i < 6; ++i) {
+            std::string cid = r.str();
+            if (!cid.empty()) {
+                tmp.custom_buildings[static_cast<size_t>(i)].id = std::move(cid);
+            }
+        }
+        if (!r.ok()) return false;
+    } else if (schema_version >= 4 && !tmp.rules.nukes_enabled) {
+        // Legacy v4-v8 saves treated nukes_enabled=false as both silo and launch disabled.
+        tmp.rules.set_building_disabled(BuildingType::MissileSilo, true);
+        tmp.rules.set_mechanic_disabled(MechanicFlag::DisableNukeLaunch, true);
+    }
+
+    if (schema_version >= 10) {
+        for (auto& pr : tmp.diplomacy.proposals) {
+            uint16_t tcnt = r.u16();
+            if (tcnt > 128) return false;
+            pr.tiles.resize(tcnt);
+            for (uint16_t i = 0; i < tcnt; ++i) pr.tiles[i] = r.i32();
+        }
+        uint32_t cc_tiles = r.u32();
+        if (!r.ok() || cc_tiles > tc) return false;
+        for (uint32_t i = 0; i < cc_tiles; ++i) {
+            TileId tid = r.i32();
+            uint8_t cnt = r.u8();
+            if (!r.ok() || cnt > 64) return false;
+            std::vector<CaptureContribution> list;
+            list.reserve(cnt);
+            for (uint8_t k = 0; k < cnt; ++k) {
+                NationId nid = r.u16();
+                float amt = r.f32();
+                if (amt > 0.0f) list.push_back({nid, amt});
+            }
+            if (tid >= 0 && tid < static_cast<TileId>(tmp.tiles.size())) {
+                tmp.tiles[tid].capture_contributions = std::move(list);
+            }
+        }
+        if (!r.ok()) return false;
+    } else {
+        // Seed contribution list cleanly from legacy v1-v9 saves
+        for (auto& t : tmp.tiles) {
+            if (t.capture_progress > 0.0f && t.capturing_nation != kNeutralNation) {
+                t.capture_contributions = {{t.capturing_nation, t.capture_progress}};
+            }
+        }
+    }
+
+    if (schema_version >= 11) {
+        tmp.continent_scale = clamp_val(r.f32(), 0.4f, 2.4f);
+        tmp.polar_ocean_bias = clamp_val(r.f32(), 0.0f, 0.50f);
+        (void)r.f32(); // Discard legacy river_density float.
+        tmp.deposit_richness_bias = clamp_val(r.f32(), 0.0f, 2.0f);
+        if (!r.ok()) return false;
+    }
+
+    // Water-only naval invariant safeguard when loading older v1/v2 saves
+    for (auto& sh : tmp.naval_units) {
+        if (sh.current_tile < 0 || sh.current_tile >= static_cast<TileId>(tmp.tiles.size()) ||
+            tmp.tiles[sh.current_tile].biome != Biome::Water) {
+            TileId wt = find_adjacent_water_tile(tmp, sh.current_tile);
+            if (wt == kInvalidTile) wt = find_adjacent_water_tile(tmp, sh.home_tile);
+            if (wt == kInvalidTile) {
+                for (const auto& t : tmp.tiles) {
+                    if (t.biome == Biome::Water) { wt = t.id; break; }
+                }
+            }
+            sh.current_tile = wt;
+            sh.next_tile = kInvalidTile;
+            sh.path.clear();
+            sh.move_progress = 0.0f;
+        }
+    }
+
+    tmp.sanitize_divisions();
+    st = std::move(tmp);
+    return true;
+}
+
+bool save_collex_file(const std::string& path, const GameState& state,
+                      NationId player_nation, const std::string& save_name,
+                      std::string* out_err) {
+    try {
+        std::filesystem::path p = to_fs_path(path);
+        if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path());
+
+        SaveFileMeta meta;
+        meta.save_name = save_name.empty() ? from_fs_path(p.stem()) : save_name;
+        meta.timestamp = current_timestamp_str();
+        meta.player_nation = player_nation;
+        meta.difficulty = state.difficulty;
+        meta.freq_n = state.freq_n;
+        meta.sim_time = state.sim_time;
+        if (const auto* nat = state.find_nation(player_nation)) {
+            meta.nation_name = nat->name;
+            meta.nation_color = nat->color;
+        } else {
+            meta.nation_name = "Неизвестно";
+            meta.nation_color = Color4::from_hex(0x64748B);
+        }
+
+        ByteWriter payload;
+        write_meta(payload, meta);
+        write_full_state(payload, state);
+
+        uint32_t checksum = crc32(payload.data().data(), payload.data().size());
+
+        ByteWriter file_buf;
+        file_buf.bytes(reinterpret_cast<const uint8_t*>(kCollexMagic), sizeof(kCollexMagic));
+        file_buf.u32(kCollexSchemaVersion);
+        file_buf.u32(checksum);
+        file_buf.bytes(payload.data().data(), payload.data().size());
+
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            if (out_err) *out_err = "Не удалось открыть файл для записи";
+            return false;
+        }
+        out.write(reinterpret_cast<const char*>(file_buf.data().data()),
+                  static_cast<std::streamsize>(file_buf.data().size()));
+        if (!out.good()) {
+            if (out_err) *out_err = "Ошибка записи файла .collex";
+            return false;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        if (out_err) *out_err = e.what();
+        return false;
+    }
+}
+
+bool load_collex_file(const std::string& path, GameState& out_state,
+                      NationId& out_player_nation, std::string* out_err) {
+    std::ifstream in(to_fs_path(path), std::ios::binary | std::ios::ate);
+    if (!in) {
+        if (out_err) *out_err = "Файл сохранения не найден";
+        return false;
+    }
+    std::streamsize sz = in.tellg();
+    if (sz < 18) {
+        if (out_err) *out_err = "Повреждённый файл .collex (слишком мал)";
+        return false;
+    }
+    in.seekg(0, std::ios::beg);
+    std::vector<uint8_t> raw(static_cast<size_t>(sz));
+    if (!in.read(reinterpret_cast<char*>(raw.data()), sz)) {
+        if (out_err) *out_err = "Ошибка чтения файла .collex";
+        return false;
+    }
+
+    if (std::memcmp(raw.data(), kCollexMagic, sizeof(kCollexMagic)) != 0) {
+        if (out_err) *out_err = "Неверный формат файла (ожидается .collex)";
+        return false;
+    }
+
+    ByteReader hdr(raw.data() + sizeof(kCollexMagic), raw.size() - sizeof(kCollexMagic));
+    uint32_t ver = hdr.u32();
+    if (ver < 1 || ver > kCollexSchemaVersion) {
+        if (out_err) *out_err = "Неподдерживаемая версия сохранения";
+        return false;
+    }
+    uint32_t expected_crc = hdr.u32();
+    const uint8_t* payload_ptr = raw.data() + sizeof(kCollexMagic) + hdr.pos();
+    size_t payload_len = hdr.remaining();
+    uint32_t actual_crc = crc32(payload_ptr, payload_len);
+    if (expected_crc != actual_crc) {
+        if (out_err) *out_err = "Ошибка контрольной суммы (файл повреждён)";
+        return false;
+    }
+
+    ByteReader r(payload_ptr, payload_len);
+    SaveFileMeta meta;
+    if (!read_meta(r, meta)) {
+        if (out_err) *out_err = "Не удалось прочитать заголовок .collex";
+        return false;
+    }
+    if (!read_full_state(r, out_state, ver)) {
+        if (out_err) *out_err = "Не удалось восстановить состояние игры";
+        return false;
+    }
+    out_player_nation = meta.player_nation;
+    return true;
+}
+
+std::vector<SaveFileMeta> list_collex_saves(const std::string& dir) {
+    std::vector<SaveFileMeta> result;
+    namespace fs = std::filesystem;
+    fs::path dpath = to_fs_path(dir);
+    if (!fs::exists(dpath) || !fs::is_directory(dpath)) return result;
+
+    for (const auto& entry : fs::directory_iterator(dpath)) {
+        if (!entry.is_regular_file()) continue;
+        if (entry.path().extension() != ".collex") continue;
+
+        std::ifstream in(entry.path(), std::ios::binary);
+        if (!in) continue;
+        std::vector<uint8_t> head(512);
+        in.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size()));
+        auto got = static_cast<size_t>(in.gcount());
+        if (got < 24 || std::memcmp(head.data(), kCollexMagic, sizeof(kCollexMagic)) != 0) continue;
+
+        ByteReader r(head.data() + sizeof(kCollexMagic), got - sizeof(kCollexMagic));
+        uint32_t ver = r.u32();
+        if (ver < 1 || ver > kCollexSchemaVersion) continue;
+        (void)r.u32(); // skip crc for fast directory scan
+
+        SaveFileMeta m;
+        if (read_meta(r, m)) {
+            m.path = from_fs_path(entry.path());
+            m.filename = from_fs_path(entry.path().filename());
+            m.valid = true;
+            result.push_back(std::move(m));
+        }
+    }
+
+    std::sort(result.begin(), result.end(), [](const SaveFileMeta& a, const SaveFileMeta& b) {
+        return a.timestamp > b.timestamp;
+    });
+    return result;
+}
+
+bool save_scenario_file(const std::string& path, const GameState& state, std::string* out_err) {
+    try {
+        std::filesystem::path p = to_fs_path(path);
+        if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path());
+
+        GameState copy = state;
+        copy.scenario_meta.is_scenario = true;
+
+        ScenarioFileMeta meta;
+        meta.name = copy.scenario_meta.name.empty() ? from_fs_path(p.stem()) : copy.scenario_meta.name;
+        meta.author = copy.scenario_meta.author;
+        meta.description = copy.scenario_meta.description;
+        meta.timestamp = current_timestamp_str();
+        meta.freq_n = copy.freq_n;
+        meta.tile_count = static_cast<int>(copy.tiles.size());
+        meta.nation_count = static_cast<int>(copy.nations.size());
+
+        ByteWriter payload;
+        write_scen_meta(payload, meta);
+        write_full_state(payload, copy);
+
+        uint32_t checksum = crc32(payload.data().data(), payload.data().size());
+
+        ByteWriter file_buf;
+        file_buf.bytes(reinterpret_cast<const uint8_t*>(kScenarioMagic), sizeof(kScenarioMagic));
+        file_buf.u32(kCollexSchemaVersion);
+        file_buf.u32(checksum);
+        file_buf.bytes(payload.data().data(), payload.data().size());
+
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            if (out_err) *out_err = "Не удалось открыть файл сценария для записи";
+            return false;
+        }
+        out.write(reinterpret_cast<const char*>(file_buf.data().data()),
+                  static_cast<std::streamsize>(file_buf.data().size()));
+        if (!out.good()) {
+            if (out_err) *out_err = "Ошибка записи файла .collexmap";
+            return false;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        if (out_err) *out_err = e.what();
+        return false;
+    }
+}
+
+bool load_scenario_file(const std::string& path, GameState& out_state, std::string* out_err) {
+    std::ifstream in(to_fs_path(path), std::ios::binary | std::ios::ate);
+    if (!in) {
+        if (out_err) *out_err = "Файл сценария не найден";
+        return false;
+    }
+    std::streamsize sz = in.tellg();
+    if (sz < 20) {
+        if (out_err) *out_err = "Повреждённый файл .collexmap (слишком мал)";
+        return false;
+    }
+    in.seekg(0, std::ios::beg);
+    std::vector<uint8_t> raw(static_cast<size_t>(sz));
+    if (!in.read(reinterpret_cast<char*>(raw.data()), sz)) {
+        if (out_err) *out_err = "Ошибка чтения файла .collexmap";
+        return false;
+    }
+    if (std::memcmp(raw.data(), kScenarioMagic, sizeof(kScenarioMagic)) != 0) {
+        if (out_err) *out_err = "Неверный формат файла (ожидается .collexmap)";
+        return false;
+    }
+
+    ByteReader hdr(raw.data() + sizeof(kScenarioMagic), raw.size() - sizeof(kScenarioMagic));
+    uint32_t ver = hdr.u32();
+    if (ver < 1 || ver > kCollexSchemaVersion) {
+        if (out_err) *out_err = "Неподдерживаемая версия сценария";
+        return false;
+    }
+    uint32_t expected_crc = hdr.u32();
+    const uint8_t* payload_ptr = raw.data() + sizeof(kScenarioMagic) + hdr.pos();
+    size_t payload_len = hdr.remaining();
+    if (crc32(payload_ptr, payload_len) != expected_crc) {
+        if (out_err) *out_err = "Ошибка контрольной суммы (файл повреждён)";
+        return false;
+    }
+
+    ByteReader r(payload_ptr, payload_len);
+    ScenarioFileMeta meta;
+    if (!read_scen_meta(r, meta)) {
+        if (out_err) *out_err = "Не удалось прочитать заголовок .collexmap";
+        return false;
+    }
+    if (!read_full_state(r, out_state, ver)) {
+        if (out_err) *out_err = "Не удалось восстановить данные сценария";
+        return false;
+    }
+    out_state.scenario_meta.is_scenario = true;
+    if (out_state.scenario_meta.name.empty()) out_state.scenario_meta.name = meta.name;
+    return true;
+}
+
+std::vector<ScenarioFileMeta> list_scenarios(const std::string& dir) {
+    std::vector<ScenarioFileMeta> result;
+    namespace fs = std::filesystem;
+    fs::path dpath = to_fs_path(dir);
+    if (!fs::exists(dpath) || !fs::is_directory(dpath)) return result;
+
+    for (const auto& entry : fs::directory_iterator(dpath)) {
+        if (!entry.is_regular_file()) continue;
+        if (entry.path().extension() != ".collexmap") continue;
+
+        std::ifstream in(entry.path(), std::ios::binary);
+        if (!in) continue;
+        std::vector<uint8_t> head(2048);
+        in.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size()));
+        auto got = static_cast<size_t>(in.gcount());
+        if (got < 24 || std::memcmp(head.data(), kScenarioMagic, sizeof(kScenarioMagic)) != 0) continue;
+
+        ByteReader r(head.data() + sizeof(kScenarioMagic), got - sizeof(kScenarioMagic));
+        uint32_t ver = r.u32();
+        if (ver < 1 || ver > kCollexSchemaVersion) continue;
+        (void)r.u32(); // skip CRC for quick directory listing
+
+        ScenarioFileMeta m;
+        if (read_scen_meta(r, m)) {
+            m.path = from_fs_path(entry.path());
+            m.filename = from_fs_path(entry.path().filename());
+            m.valid = true;
+            result.push_back(std::move(m));
+        }
+    }
+
+    std::sort(result.begin(), result.end(), [](const ScenarioFileMeta& a, const ScenarioFileMeta& b) {
+        return a.timestamp > b.timestamp;
+    });
+    return result;
+}
+
+} // namespace ch
