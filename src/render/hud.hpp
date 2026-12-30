@@ -10,6 +10,7 @@
 #include "simulation/game_state.hpp"
 #include "simulation/save_load.hpp"
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace ch {
@@ -33,6 +34,12 @@ inline bool is_territory_targeting(TargetingMode m) {
            m == TargetingMode::SelectTerritoryRequest ||
            m == TargetingMode::SelectTerritoryUltimatum;
 }
+
+enum class RecruitMode : uint8_t {
+    None = 0,
+    Light = 1,
+    Heavy = 2
+};
 
 enum class AppMode : uint8_t {
     Lobby = 0,
@@ -101,6 +108,11 @@ struct HudAction {
     bool cycle_peer_nation = false;
     uint32_t target_peer_id = 0;
     bool select_tile_divisions = false;
+    bool select_tile_ships = false;
+    bool toggle_recruit_mode = false;
+    uint8_t set_recruit_mode = 0; // 0 = unchanged, 1 = off, 2 = light, 3 = heavy
+    bool open_diplo_nation = false;
+    NationId open_diplo_nation_id = 0;
     bool select_single_division = false;
     DivisionId select_single_div_id = 0;
     bool select_div_additive = false;
@@ -233,6 +245,9 @@ struct HudState {
     std::vector<mods::ModUiPanel>* mod_panels = nullptr;
 
     TargetingMode targeting = TargetingMode::None;
+    RecruitMode recruit_mode = RecruitMode::None;
+    TileId hovered_tile_last = kInvalidTile;
+    std::unordered_set<uint32_t> dismissed_war_alerts;
     NationId territory_target_nation = 0;
     std::vector<TileId> territory_selected_tiles;
     bool territory_remove_mode = false;

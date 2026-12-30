@@ -54,8 +54,11 @@ struct ClientSlot {
     bool is_spectator = false;
     bool awaiting_hello = true;
     bool awaiting_mods = false;
+    bool world_synced = false;
+    uint64_t synced_world_hash = 0;
     bool needs_snapshot = false;
     bool closing = false;
+    bool shutdown_sent = false;
     float close_timer = 0.0f;
     float idle_timer = 0.0f;
     float full_reload_cd = 0.0f;
@@ -153,6 +156,7 @@ private:
     float snapshot_interval_sec_ = 0.10f;
     std::string scenario_name_;
     uint32_t next_peer_id_ = 2;
+    uint32_t world_revision_ = 1;
     float beacon_timer_ = 0.0f;
     float snapshot_timer_ = 0.0f;
     float dirty_snapshot_cd_ = 0.0f;
@@ -202,6 +206,8 @@ public:
     void send_set_ready(bool ready);
     void send_set_spectator(bool spectator);
     void send_command(const GameCommand& cmd);
+    void request_lobby_world();
+    void send_world_synced(uint64_t hash);
     void send_mod_msg_to_host(const std::string& mod_id, const std::string& tag, const std::string& payload);
     std::vector<IncomingModNetMsg> drain_incoming_mod_msgs();
 
@@ -216,6 +222,10 @@ public:
     bool is_spectator() const { return is_spectator_; }
     bool is_ready() const { return is_ready_; }
     bool last_reload_was_lobby() const { return last_reload_was_lobby_; }
+    bool is_syncing_map() const { return syncing_map_; }
+    float map_sync_progress() const { return map_rx_progress_; }
+    float map_sync_elapsed() const { return sync_elapsed_; }
+    uint64_t local_world_hash() const { return local_world_hash_; }
     const std::string& last_error() const { return last_error_; }
 
 private:
@@ -256,6 +266,12 @@ private:
     float awaiting_ping_elapsed_ = 0.0f;
     int rtt_ms_ = -1;
     float resync_req_cd_ = 0.0f;
+    bool syncing_map_ = false;
+    float sync_elapsed_ = 0.0f;
+    float sync_req_cd_ = 0.0f;
+    uint64_t local_world_hash_ = 0;
+    uint64_t expected_world_hash_ = 0;
+    float map_rx_progress_ = 0.0f;
     std::vector<IncomingModNetMsg> incoming_mod_msgs_;
 
     void send_frame(MsgType type, const std::vector<uint8_t>& payload);

@@ -7,7 +7,7 @@
 
 namespace ch {
 
-constexpr uint32_t kCollexSchemaVersion = 14;
+constexpr uint32_t kCollexSchemaVersion = 15;
 
 struct SaveFileMeta {
     std::string path;
@@ -39,6 +39,7 @@ struct ScenarioFileMeta {
 // Full lossless state serialization shared by .collex saves, .collexmap scenarios, and LAN reloads.
 void write_full_state(ByteWriter& w, const GameState& st);
 bool read_full_state(ByteReader& r, GameState& st, uint32_t schema_version = kCollexSchemaVersion);
+uint64_t compute_world_sync_hash(const GameState& st);
 
 bool save_collex_file(const std::string& path, const GameState& state,
                       NationId player_nation, const std::string& save_name,

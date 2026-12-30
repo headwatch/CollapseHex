@@ -40,7 +40,8 @@ enum class CommandType : uint8_t {
     SetAllySupply = 29,
     ConfigureAutoProd = 30,
     DisbandDivisions = 31,
-    DisbandNaval = 32
+    DisbandNaval = 32,
+    RecruitDivision = 33
 };
 
 struct GameCommand {

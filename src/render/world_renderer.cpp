@@ -1,6 +1,7 @@
 #include "render/world_renderer.hpp"
 #include "render/shaders.hpp"
 #include "render/vector_icons.hpp"
+#include "simulation/combat.hpp"
 #include "simulation/pathfinding.hpp"
 
 #include <algorithm>
@@ -203,6 +204,7 @@ void WorldRenderer::update_tile_attributes(const GameState& state, const WorldRe
     std::unordered_set<TileId> preview_set(input.frontline_preview.begin(), input.frontline_preview.end());
     std::unordered_set<TileId> brush_set(input.editor_brush_preview.begin(), input.editor_brush_preview.end());
     std::unordered_set<TileId> terr_set(input.territory_highlight_tiles.begin(), input.territory_highlight_tiles.end());
+    std::unordered_set<TileId> nuke_set(input.nuke_preview_tiles.begin(), input.nuke_preview_tiles.end());
     std::vector<DynVert> dverts(tile_vert_count_);
 
     for (size_t ti = 0; ti < state.tiles.size(); ++ti) {
@@ -242,18 +244,43 @@ void WorldRenderer::update_tile_attributes(const GameState& state, const WorldRe
         if (is_terr_hi) {
             base = base.mix(input.territory_highlight_color, 0.44f);
         }
+        bool is_nuke_hi = nuke_set.count(t.id) > 0;
+        if (is_nuke_hi) {
+            base = base.mix(input.nuke_preview_color, 0.48f);
+        }
         auto mo_it = state.mod_tile_overlays.find(t.id);
         if (mo_it != state.mod_tile_overlays.end() && mo_it->second.tint.a > 0.005f) {
             base = base.mix(mo_it->second.tint, clamp_val(mo_it->second.tint.a, 0.0f, 1.0f));
         }
 
         float hi = 0.0f;
-        if (is_terr_hi) hi = 1.85f;
+        if (input.recruit_overlay_mode != 0 && !input.in_lobby && !input.in_editor) {
+            bool is_heavy = (input.recruit_overlay_mode == 2);
+            int bcnt = (t.biome != Biome::Water && t.owner == input.player_nation)
+                     ? count_recruit_buildings_in_range(state, t.id, input.player_nation, is_heavy)
+                     : 0;
+            if (bcnt > 0) {
+                float pfrac = clamp_val(t.recruit_pool / kTileRecruitPoolMax, 0.0f, 1.0f);
+                if (t.recruit_pool >= kTileRecruitBatchDrain - 0.001f && t.stabilization_timer <= 0.0f) {
+                    Color4 glow = is_heavy ? Color4::from_hex(0xF59E0B) : Color4::from_hex(0x38BDF8);
+                    base = base.mix(glow, 0.30f + 0.36f * pfrac);
+                    hi = 0.65f + 0.95f * pfrac;
+                } else {
+                    // Drained or stabilizing hex loses illumination in recruitment mode
+                    base = base.darken(0.55f);
+                    hi = 0.0f;
+                }
+            } else {
+                base = base.darken(0.76f);
+            }
+        }
+        if (is_nuke_hi) hi = 1.65f;
+        else if (is_terr_hi) hi = 1.85f;
         else if (t.id == input.selected_tile) hi = 2.0f;
         else if (input.in_editor && t.id == input.hovered_tile) hi = 1.8f;
         else if (input.in_editor && brush_set.count(t.id)) hi = 1.0f;
         else if (preview_set.count(t.id)) hi = 1.0f;
-        else if (t.id == input.hovered_tile) hi = input.is_targeting ? 1.8f : 0.45f;
+        else if (t.id == input.hovered_tile) hi = std::max(hi, input.is_targeting ? 1.8f : 0.45f);
 
         float stab_max = std::max(0.1f, kStabilizationDuration * clamp_val(state.rules.stabilization_cd_mult, 0.0f, 3.0f));
         float stab_frac = input.in_lobby ? 0.0f : clamp_val(t.stabilization_timer / stab_max, 0.0f, 1.0f);
@@ -1321,6 +1348,7 @@ void WorldRenderer::render_world_markers(const GameState& state, const Camera& c
                                          float view_w, float view_h,
                                          const WorldRenderInput& input) {
     last_div_hits_.clear();
+    last_ship_hits_.clear();
     last_cluster_hits_.clear();
     if (input.in_lobby) {
         // Only show subtle nation name pins in lobby
@@ -1398,6 +1426,50 @@ void WorldRenderer::render_world_markers(const GameState& state, const Camera& c
                 ui.draw_solid_rect(r, 10.0f, {1.0f, 1.0f, 1.0f, 0.86f}, n.color.with_alpha(0.9f));
                 font.draw_text_centered(n.name, px.x, px.y + 18.0f, 11, Color4::from_hex(0x0F172A), true);
             }
+        }
+    }
+
+    // 1c. Per-hex recruitment field manpower pills & active training progress bars
+    if (!input.in_editor && input.recruit_overlay_mode != 0 && zoom > 0.34f) {
+        bool is_heavy = (input.recruit_overlay_mode == 2);
+        for (const auto& t : state.tiles) {
+            if (t.biome == Biome::Water || t.owner != input.player_nation) continue;
+            int bcnt = count_recruit_buildings_in_range(state, t.id, input.player_nation, is_heavy);
+            if (bcnt <= 0) continue;
+            float alt = (t.biome == Biome::Highlands) ? 0.65f : 0.35f;
+            Vec2 px;
+            if (!cam.project_to_screen(t.center, alt, view_w, view_h, px)) continue;
+            bool ready = (t.recruit_pool >= kTileRecruitBatchDrain - 0.001f && t.stabilization_timer <= 0.0f);
+            char rbuf[32];
+            if (bcnt > 1 && zoom > 0.56f) {
+                std::snprintf(rbuf, sizeof(rbuf), "%.0f x%.2f", std::floor(t.recruit_pool), recruit_speed_mult(bcnt));
+            } else if (!ready) {
+                std::snprintf(rbuf, sizeof(rbuf), "%.0f/16", std::floor(t.recruit_pool));
+            } else {
+                std::snprintf(rbuf, sizeof(rbuf), "%.0f", std::floor(t.recruit_pool));
+            }
+            float rw = std::max(26.0f, font.measure_text(rbuf, 9, true).x + 10.0f);
+            Rect rp{px.x - rw * 0.5f, px.y - 7.5f, rw, 15.0f};
+            Color4 bg = ready ? (is_heavy ? Color4::from_hex(0x78350F, 0.88f) : Color4::from_hex(0x0369A1, 0.88f))
+                              : Color4::from_hex(0x1E293B, 0.72f);
+            Color4 bd = ready ? Color4{1.0f, 1.0f, 1.0f, 0.92f} : Color4::from_hex(0x64748B, 0.75f);
+            ui.draw_solid_rect(rp, 6.0f, bg, bd);
+            font.draw_text_centered(rbuf, px.x, px.y, 9, ready ? Color4{1, 1, 1, 1} : Color4::from_hex(0xCBD5E1), true);
+            if (t.recruit_active_type != 0) {
+                float bt = (t.recruit_active_type == 2) ? kHeavyDivBuildTime : kLightDivBuildTime;
+                Color4 bc = (t.recruit_active_type == 2) ? Color4::from_hex(0xF59E0B) : Color4::from_hex(0x38BDF8);
+                ui.draw_progress_bar({px.x - 16.0f, px.y + 10.0f, 32.0f, 4.0f}, clamp_val(t.recruit_timer / bt, 0.0f, 1.0f), bc);
+            }
+        }
+    } else if (!input.in_editor && zoom > 0.44f) {
+        for (const auto& t : state.tiles) {
+            if (t.biome == Biome::Water || t.owner != input.player_nation || t.recruit_active_type == 0) continue;
+            float alt = (t.biome == Biome::Highlands) ? 0.65f : 0.35f;
+            Vec2 px;
+            if (!cam.project_to_screen(t.center, alt, view_w, view_h, px)) continue;
+            float bt = (t.recruit_active_type == 2) ? kHeavyDivBuildTime : kLightDivBuildTime;
+            Color4 bc = (t.recruit_active_type == 2) ? Color4::from_hex(0xF59E0B) : Color4::from_hex(0x38BDF8);
+            ui.draw_progress_bar({px.x - 16.0f, px.y + 12.0f, 32.0f, 4.0f}, clamp_val(t.recruit_timer / bt, 0.0f, 1.0f), bc);
         }
     }
 
@@ -1613,6 +1685,7 @@ void WorldRenderer::render_world_markers(const GameState& state, const Camera& c
         Rect sr{px.x - bw * 0.5f, px.y - bh * 0.5f, bw, bh};
         ui.draw_solid_rect(sr, 7.0f, n_col.darken(sel ? 0.80f : 0.68f),
                            sel ? Color4::from_hex(0xFACC15) : Color4{1, 1, 1, 0.92f});
+        last_ship_hits_.push_back({s.id, s.current_tile, sr, s.owner == input.player_nation});
         draw_naval_unit_icon(ui, s.type, {sr.x + 3.0f, sr.y + 2.0f, sr.w - 6.0f, sr.h - 4.0f}, kIconMonoLight);
         if (s.type == NavalUnitType::TransportShip && s.embarked_div_id != 0) {
             ui.draw_circle({sr.x + sr.w - 2.0f, sr.y + 2.0f}, 6.0f, Color4::from_hex(0xF59E0B), {1.0f, 1.0f, 1.0f, 0.95f});

@@ -359,10 +359,12 @@ static void test_supply_zones_and_logistics() {
 }
 
 static void test_anti_doomstack_and_stabilization() {
-    // Mathematical checks
-    CHECK(stack_move_energy_mult(120.0f) > stack_move_energy_mult(60.0f) * 2.5f);
+    // Mathematical checks: zero energy concentration penalty, capped combat/capture/speed debuffs
+    CHECK(std::abs(stack_move_energy_mult(120.0f) - 1.0f) < 0.001f);
+    CHECK(std::abs(stack_upkeep_energy_mult(120.0f) - 1.0f) < 0.001f);
     CHECK(stack_attack_efficiency(200.0f) < stack_attack_efficiency(60.0f) * 2.0f);
     CHECK(stack_defense_vulnerability(180.0f) > 1.5f);
+    CHECK(stack_capture_speed_mult(180.0f) < 0.85f);
 
     // Stabilization cooldown strictly blocks building after capture
     Simulation sim;
@@ -2895,6 +2897,8 @@ static void test_session_settings_and_collex_v8() {
     CHECK(std::abs(stack_defense_vulnerability(180.0f, 0.0f) - 1.0f) < 0.001f);
     CHECK(stack_defense_vulnerability(180.0f, 2.0f) > stack_defense_vulnerability(180.0f, 1.0f));
     CHECK(std::abs(stack_move_energy_mult(180.0f, 0.0f) - 1.0f) < 0.001f);
+    CHECK(std::abs(stack_move_energy_mult(180.0f, 2.0f) - 1.0f) < 0.001f);
+    CHECK(std::abs(stack_upkeep_energy_mult(180.0f, 2.0f) - 1.0f) < 0.001f);
 
     // 3. Stabilization CD multiplier
     st.divisions.clear();
@@ -4644,14 +4648,14 @@ static void test_hex_level_anti_doomstack_equivalence() {
         return sim;
     };
 
-    // 1. Standing upkeep energy equivalence (15x10 vs 1x150 on one hex)
+    // 1. Standing upkeep energy equivalence (15x10 vs 1x150 on one hex, NO concentration energy penalty)
     Simulation s_big = setup(false);
     Simulation s_spl = setup(true);
     s_big.refresh_stats_only();
     s_spl.refresh_stats_only();
     float up_big = s_big.state().find_nation(1)->total_energy_upkeep;
     float up_spl = s_spl.state().find_nation(1)->total_energy_upkeep;
-    CHECK(up_big > 150.0f * kHeavyEnergyUpkeep * 1.5f); // penalty actively applied
+    CHECK(std::abs(up_big - 150.0f * kHeavyEnergyUpkeep) < 0.05f);
     CHECK(std::abs(up_big - up_spl) < 0.05f);
 
     // 2. Combat damage & losses equivalence
@@ -5482,12 +5486,14 @@ static void test_cluster_box_and_shift_selection_completeness() {
     }
     CHECK(moving == 8);
 
-    // Verify stack_move_speed_mult and stack_upkeep_energy_mult kick in strictly above kSoftStackCap
+    // Verify capped overstack debuffs & zero Energy concentration penalty strictly above kSoftStackCap
     CHECK(stack_move_speed_mult(60.0f) == 1.0f);
     CHECK(stack_move_speed_mult(180.0f) < 0.80f);
-    CHECK(stack_upkeep_energy_mult(180.0f) > 1.5f);
+    CHECK(stack_capture_speed_mult(180.0f) < 0.85f);
+    CHECK(std::abs(stack_upkeep_energy_mult(180.0f) - 1.0f) < 0.001f);
+    CHECK(std::abs(stack_move_energy_mult(180.0f) - 1.0f) < 0.001f);
     CHECK(stack_defense_vulnerability(180.0f) > 1.5f);
-    pass("Cluster full-group selection/move (8/8) & softened overstack penalties");
+    pass("Cluster full-group selection/move (8/8) & capped overstack debuffs");
 }
 
 static void write_png_chunk(std::vector<uint8_t>& out, const char type[4], const std::vector<uint8_t>& data) {
@@ -5746,8 +5752,8 @@ static void test_mod_v3_textures_audio_overlays_and_v14_save() {
     CHECK(sim.state().shared_mod_storage["v3_pack:mode"] == "playing");
     CHECK(sim.state().shared_mod_storage["v3_pack:nuke"] == "0:1");
 
-    // Round-trip .collex v14 save/load
-    CHECK(kCollexSchemaVersion == 14);
+    // Round-trip .collex v14+ save/load
+    CHECK(kCollexSchemaVersion >= 14);
     std::string sp = (tmp / "v14.collex").string();
     std::string err;
     CHECK(save_collex_file(sp, sim.state(), 1, "v14_test", &err));
@@ -6260,6 +6266,396 @@ static void test_disband_divisions_and_naval_and_descriptions() {
     pass("DisbandDivisions, DisbandNaval (LAN + embarking safety) & clean building descriptions");
 }
 
+static void test_overstack_no_energy_penalty_and_capped_debuffs() {
+    // 1. Bounded debuffs even at huge stack size 10000
+    CHECK(std::abs(stack_upkeep_energy_mult(10000.0f, 1.0f) - 1.0f) < 0.001f);
+    CHECK(std::abs(stack_move_energy_mult(10000.0f, 2.5f) - 1.0f) < 0.001f);
+    CHECK(stack_attack_efficiency_mult(10000.0f, 1.0f) >= 0.30f);
+    CHECK(stack_attack_efficiency_mult(10000.0f, 2.5f) >= 0.20f);
+    CHECK(stack_defense_vulnerability(10000.0f, 1.0f) <= 2.05f);
+    CHECK(stack_defense_vulnerability(10000.0f, 2.5f) <= 2.65f);
+    CHECK(stack_move_speed_mult(10000.0f, 1.0f) >= 0.49f);
+    CHECK(stack_move_speed_mult(10000.0f, 2.5f) >= 0.40f);
+    CHECK(stack_capture_speed_mult(10000.0f, 1.0f) >= 0.44f);
+    CHECK(stack_capture_speed_mult(10000.0f, 2.5f) >= 0.35f);
+
+    // 2. 30 divisions x 10 light on 30 hexes costs EXACT SAME Energy upkeep as 1 x 300 on 1 hex
+    WorldGenConfig wcfg; wcfg.freq_n = 8; wcfg.num_nations = 2; wcfg.water_fraction = 0.0f; wcfg.seed = 9701ULL;
+    auto make_sim = [&](int mode) -> Simulation {
+        Simulation sim;
+        sim.new_game(wcfg, 1);
+        auto& st = sim.state();
+        st.divisions.clear();
+        std::vector<TileId> land;
+        for (auto& t : st.tiles) {
+            if (t.biome == Biome::Water) continue;
+            t.owner = 1;
+            t.slots = {};
+            land.push_back(t.id);
+        }
+        st.tiles[land.back()].owner = 2;
+        recompute_supply_zones(st);
+        for (auto& z : st.zones) { z.energy_cap = 5000.0f; z.energy = 4000.0f; }
+        if (mode == 0) {
+            CHECK(land.size() >= 31);
+            for (int i = 0; i < 30; ++i) {
+                Division d; d.id = st.next_div_id++; d.owner = 1; d.tile = land[static_cast<size_t>(i)]; d.light_count = 10.0f;
+                st.divisions.push_back(d);
+            }
+        } else if (mode == 1) {
+            Division d; d.id = st.next_div_id++; d.owner = 1; d.tile = land[0]; d.light_count = 300.0f;
+            st.divisions.push_back(d);
+        } else {
+            Division d; d.id = st.next_div_id++; d.owner = 1; d.tile = land[0]; d.light_count = 900.0f;
+            st.divisions.push_back(d);
+        }
+        sim.refresh_stats_only();
+        return sim;
+    };
+    Simulation s_spread = make_sim(0);
+    Simulation s_300    = make_sim(1);
+    Simulation s_900    = make_sim(2);
+    float up_spread = s_spread.state().find_nation(1)->total_energy_upkeep;
+    float up_300    = s_300.state().find_nation(1)->total_energy_upkeep;
+    float up_900    = s_900.state().find_nation(1)->total_energy_upkeep;
+    CHECK(std::abs(up_spread - 300.0f * kLightEnergyUpkeep) < 0.05f);
+    CHECK(std::abs(up_spread - up_300) < 0.05f);
+    CHECK(std::abs(up_900 - 900.0f * kLightEnergyUpkeep) < 0.05f);
+
+    // 3. Overstacked 300-unit force captures strictly slower than optimal 60-unit force
+    auto capture_prog = [&](float units) {
+        Simulation sim;
+        sim.new_game(wcfg, 1);
+        auto& st = sim.state();
+        st.divisions.clear();
+        TileId neutral = kInvalidTile;
+        for (const auto& t : st.tiles) if (t.biome != Biome::Water && t.owner == kNeutralNation) { neutral = t.id; break; }
+        CHECK(neutral != kInvalidTile);
+        Division d; d.id = st.next_div_id++; d.owner = 1; d.tile = neutral; d.light_count = units;
+        st.divisions.push_back(d);
+        update_combat_and_capture(st, 1.0f);
+        return st.tiles[static_cast<size_t>(neutral)].capture_progress;
+    };
+    float cap_60  = capture_prog(60.0f);
+    float cap_300 = capture_prog(300.0f);
+    CHECK(cap_300 < cap_60 * 0.78f);
+    CHECK(cap_300 > cap_60 * 0.35f);
+
+    pass("Overstack balance: zero Energy penalty (30x10 == 1x300, linear 900) & capped combat/capture/speed debuffs");
+}
+
+static void test_recruitment_field_radius2_pool_and_diminishing_speed() {
+    WorldGenConfig wcfg; wcfg.freq_n = 8; wcfg.num_nations = 2; wcfg.water_fraction = 0.0f; wcfg.seed = 9702ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    st.divisions.clear();
+    TileId origin = kInvalidTile;
+    for (auto& t : st.tiles) {
+        if (t.biome == Biome::Water) continue;
+        t.owner = 1;
+        t.slots = {};
+        t.recruit_pool = kTileRecruitPoolMax;
+        t.stabilization_timer = 0.0f;
+        if (origin == kInvalidTile) origin = t.id;
+    }
+    // Give nation 2 a distant tile so origin's local radius-2 neighborhood is purely owned by 1.
+    TileId n2_far = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome != Biome::Water && t.id != origin &&
+            geodesic_dist(st.tiles[static_cast<size_t>(origin)].center, t.center) > 1.5f) {
+            n2_far = t.id;
+            break;
+        }
+    }
+    CHECK(n2_far != kInvalidTile);
+    st.tiles[static_cast<size_t>(n2_far)].owner = 2;
+    recompute_supply_zones(st);
+    SupplyZone* z = st.find_zone(st.tiles[static_cast<size_t>(origin)].zone_id);
+    z->metal = 5000.0f; z->energy = 2000.0f; z->energy_cap = 2000.0f;
+
+    // 1. Without any building, cannot recruit on origin
+    CHECK(check_recruit_on_tile(st, origin, 1, false) == RecruitBlockReason::NoBuildingInRange);
+    CHECK(!sim.apply_command({CommandType::RecruitDivision, origin, kInvalidTile, 0, 0}, 1));
+
+    // Find tiles at exact graph distance 1, 2, 3 from origin
+    std::vector<int> dist(st.tiles.size(), 999);
+    std::vector<TileId> bfs = {origin};
+    dist[static_cast<size_t>(origin)] = 0;
+    for (size_t i = 0; i < bfs.size(); ++i) {
+        TileId cur = bfs[i];
+        for (TileId nb : st.tiles[static_cast<size_t>(cur)].neighbors) {
+            if (nb >= 0 && dist[static_cast<size_t>(nb)] == 999) {
+                dist[static_cast<size_t>(nb)] = dist[static_cast<size_t>(cur)] + 1;
+                bfs.push_back(nb);
+            }
+        }
+    }
+    TileId d1 = kInvalidTile, d2 = kInvalidTile, d3 = kInvalidTile;
+    for (size_t i = 0; i < st.tiles.size(); ++i) {
+        if (dist[i] == 1 && d1 == kInvalidTile) d1 = static_cast<TileId>(i);
+        if (dist[i] == 2 && d2 == kInvalidTile) d2 = static_cast<TileId>(i);
+        if (dist[i] == 3 && d3 == kInvalidTile) d3 = static_cast<TileId>(i);
+    }
+    CHECK(d1 != kInvalidTile && d2 != kInvalidTile && d3 != kInvalidTile);
+
+    // 2. Operational Barracks + MilFactory on origin project radius-2 field; distance 3 rejected
+    st.tiles[static_cast<size_t>(origin)].slots[0] = {BuildingType::Barracks, 1.0f, true, 0, 0, 0, 0, 0, 1};
+    st.tiles[static_cast<size_t>(origin)].slots[1] = {BuildingType::MilitaryFactory, 1.0f, true, 0, 0, 0, 0, 0, 1};
+    CHECK(count_recruit_buildings_in_range(st, origin, 1, false) == 1);
+    CHECK(count_recruit_buildings_in_range(st, d1, 1, false) == 1);
+    CHECK(count_recruit_buildings_in_range(st, d2, 1, false) == 1);
+    CHECK(count_recruit_buildings_in_range(st, d3, 1, false) == 0);
+    CHECK(!sim.apply_command({CommandType::RecruitDivision, d3, kInvalidTile, 0, 0}, 1));
+
+    // 3. Light and Heavy BOTH share and drain the SAME manpower pool equally (16 each from 32 -> 0)
+    CHECK(sim.apply_command({CommandType::RecruitDivision, d2, kInvalidTile, 0, 0}, 1));
+    CHECK(std::abs(st.tiles[static_cast<size_t>(d2)].recruit_pool - 16.0f) < 0.05f);
+    CHECK(sim.apply_command({CommandType::RecruitDivision, d2, kInvalidTile, 0, 1}, 1));
+    CHECK(std::abs(st.tiles[static_cast<size_t>(d2)].recruit_pool - 0.0f) < 0.05f);
+    CHECK(check_recruit_on_tile(st, d2, 1, false) == RecruitBlockReason::LowManpower);
+    CHECK(!sim.apply_command({CommandType::RecruitDivision, d2, kInvalidTile, 0, 0}, 1));
+
+    // 4. Schema v15 save/load & LAN snapshot preserve recruit_pool and queues
+    std::string sp = tmp_test_path("test_ch_v15_recruit.collex");
+    CHECK(save_collex_file(sp, st, 1, "recruit_v15"));
+    GameState loaded; NationId ln = 0;
+    CHECK(load_collex_file(sp, loaded, ln));
+    std::remove(sp.c_str());
+    CHECK(std::abs(loaded.tiles[static_cast<size_t>(d2)].recruit_pool) < 0.05f);
+    CHECK(loaded.tiles[static_cast<size_t>(d2)].recruit_queue_light == 1);
+    CHECK(loaded.tiles[static_cast<size_t>(d2)].recruit_queue_heavy == 1);
+
+    net::ByteWriter sw; net::write_snapshot(sw, st);
+    GameState snap = st;
+    snap.tiles[static_cast<size_t>(d2)].recruit_pool = kTileRecruitPoolMax;
+    snap.tiles[static_cast<size_t>(d2)].recruit_queue_light = 0;
+    net::ByteReader sr(sw.data().data(), sw.data().size());
+    CHECK(net::read_snapshot(sr, snap));
+    CHECK(std::abs(snap.tiles[static_cast<size_t>(d2)].recruit_pool) < 0.05f);
+    CHECK(snap.tiles[static_cast<size_t>(d2)].recruit_queue_light == 1);
+    CHECK(snap.tiles[static_cast<size_t>(d2)].recruit_queue_heavy == 1);
+
+    // 5. Equal regen restores manpower and unlocks recruitment again
+    for (int i = 0; i < 600; ++i) sim.step(0.05f);
+    CHECK(st.tiles[static_cast<size_t>(d2)].recruit_pool >= 16.0f);
+    CHECK(!st.divisions.empty());
+    CHECK(check_recruit_on_tile(st, d2, 1, false) == RecruitBlockReason::Ok);
+
+    // 6. Strong diminishing returns cap on stacking multiple Barracks/Factories
+    CHECK(std::abs(recruit_speed_mult(1) - 1.0f) < 0.001f);
+    CHECK(recruit_speed_mult(2) > 1.05f && recruit_speed_mult(2) < 1.20f);
+    CHECK(recruit_speed_mult(20) > recruit_speed_mult(2));
+    CHECK(recruit_speed_mult(20) < 1.35f);
+
+    pass("Radius-2 recruitment field, shared manpower pool, regen, diminishing speed cap & v15 sync");
+}
+
+static void test_nuke_blast_radius_non_war_protection() {
+    WorldGenConfig wcfg; wcfg.freq_n = 8; wcfg.num_nations = 3; wcfg.water_fraction = 0.35f; wcfg.seed = 9703ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    for (auto& t : st.tiles) { t.owner = kNeutralNation; t.slots = {}; }
+    TileId n1_silo = kInvalidTile, n2_adj_n3 = kInvalidTile, n3_t = kInvalidTile, n2_clean = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.biome == Biome::Water) continue;
+        if (n1_silo == kInvalidTile) { n1_silo = t.id; continue; }
+        if (n2_adj_n3 == kInvalidTile && geodesic_dist(st.tiles[n1_silo].center, t.center) > 0.8f) {
+            for (TileId nb : t.neighbors) {
+                if (nb >= 0 && st.tiles[static_cast<size_t>(nb)].biome != Biome::Water && nb != n1_silo) {
+                    n2_adj_n3 = t.id; n3_t = nb; break;
+                }
+            }
+            continue;
+        }
+        if (n2_clean == kInvalidTile && n2_adj_n3 != kInvalidTile) {
+            bool far_from_n3 = (t.id != n3_t && t.id != n1_silo && t.id != n2_adj_n3);
+            for (TileId nb : t.neighbors) if (nb == n3_t || nb == n1_silo) far_from_n3 = false;
+            if (far_from_n3) n2_clean = t.id;
+        }
+    }
+    CHECK(n1_silo != kInvalidTile && n2_adj_n3 != kInvalidTile && n3_t != kInvalidTile && n2_clean != kInvalidTile);
+    st.tiles[static_cast<size_t>(n1_silo)].owner = 1;
+    st.tiles[static_cast<size_t>(n1_silo)].slots[0] = {BuildingType::MissileSilo, 1.0f, true, 0.0f, 0, 3, 0.0f, 0.0f, 1};
+    st.tiles[static_cast<size_t>(n2_adj_n3)].owner = 2;
+    st.tiles[static_cast<size_t>(n2_clean)].owner = 2;
+    st.tiles[static_cast<size_t>(n3_t)].owner = 3;
+    recompute_supply_zones(st);
+    for (auto& z : st.zones) if (z.nation_id == 1) { z.energy_cap = 1500.0f; z.energy = 1200.0f; }
+    st.diplomacy.declare_war(st, 1, 2);
+
+    // 1. N2 hex adjacent to non-war N3 MUST be blocked
+    NationId prot = kNeutralNation;
+    CHECK(!can_launch_nuke_at(st, 1, n2_adj_n3, &prot));
+    CHECK(prot == 3);
+    CHECK(!sim.apply_command({CommandType::LaunchNuke, n1_silo, n2_adj_n3, 0, 0}, 1));
+
+    // 2. N1's own hex MUST be blocked
+    CHECK(!can_launch_nuke_at(st, 1, n1_silo, &prot));
+    CHECK(!sim.apply_command({CommandType::LaunchNuke, n1_silo, n1_silo, 0, 0}, 1));
+
+    // 3. Water SeaMine owned by non-war N3 adjacent to clean N2 hex MUST also block launch
+    TileId adj_w = find_adjacent_water_tile(st, n2_clean);
+    if (adj_w != kInvalidTile) {
+        st.tiles[static_cast<size_t>(adj_w)].slots[0] = {BuildingType::SeaMine, 1.0f, true, 0, 0, 0, 0, 0, 3};
+        CHECK(!can_launch_nuke_at(st, 1, n2_clean, &prot));
+        CHECK(prot == 3);
+        st.tiles[static_cast<size_t>(adj_w)].slots[0] = BuildingSlot{};
+    }
+
+    // 4. Clean N2 hex bordering only neutral/N2 succeeds
+    CHECK(can_launch_nuke_at(st, 1, n2_clean, &prot));
+    CHECK(sim.apply_command({CommandType::LaunchNuke, n1_silo, n2_clean, 0, 0}, 1));
+    pass("Nuclear blast-radius non-war protection (land neighbors, water SeaMines & own tile)");
+}
+
+static void test_war_declaration_alerts_and_ally_join_war() {
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 3; wcfg.seed = 9704ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    st.diplomacy.set_alliance(st, 1, 2, true);
+    st.diplomacy.set_nap(1, 3, 480.0f);
+    float rel_before = st.diplomacy.relation(1, 2);
+    float inf_before = st.find_nation(1)->infamy;
+
+    // N3 declares war on ally N2 -> creates WarAlert
+    CHECK(st.diplomacy.declare_war(st, 3, 2));
+    CHECK(st.diplomacy.war_alerts.size() == 1);
+    CHECK(st.diplomacy.war_alerts[0].aggressor == 3);
+    CHECK(st.diplomacy.war_alerts[0].defender == 2);
+
+    // Schema v15 save/load & snapshot preserve WarAlerts
+    std::string sp = tmp_test_path("test_ch_v15_waralert.collex");
+    CHECK(save_collex_file(sp, st, 1, "wa_v15"));
+    GameState loaded; NationId ln = 0;
+    CHECK(load_collex_file(sp, loaded, ln));
+    std::remove(sp.c_str());
+    CHECK(loaded.diplomacy.war_alerts.size() == 1);
+    CHECK(loaded.diplomacy.war_alerts[0].aggressor == 3);
+
+    net::ByteWriter sw; net::write_snapshot(sw, st);
+    GameState snap = st;
+    snap.diplomacy.war_alerts.clear();
+    net::ByteReader sr(sw.data().data(), sw.data().size());
+    CHECK(net::read_snapshot(sr, snap));
+    CHECK(snap.diplomacy.war_alerts.size() == 1);
+    CHECK(snap.diplomacy.war_alerts[0].defender == 2);
+
+    // N1 joins ally N2's war against N3 even through active NAP!
+    GameCommand jw;
+    jw.type = CommandType::DeclareWar;
+    jw.target_nation = 3;
+    jw.third_nation = 2;
+    CHECK(sim.apply_command(jw, 1));
+    CHECK(st.diplomacy.are_at_war(1, 3));
+    CHECK(st.diplomacy.relation(1, 2) > rel_before + 10.0f);
+    CHECK(st.find_nation(1)->infamy < inf_before + 6.0f); // reduced infamy for defensive intervention
+
+    // War alerts expire cleanly once timer hits 0
+    for (auto& wa : st.diplomacy.war_alerts) wa.time_remaining = 0.05f;
+    st.diplomacy.tick(st, 0.1f);
+    CHECK(st.diplomacy.war_alerts.empty());
+
+    pass("War declaration alerts, ally Join War through NAP, v15 save/snapshot & expiry");
+}
+
+static void test_lan_map_hash_sync_after_editor_update() {
+    WorldGenConfig cfg; cfg.freq_n = 6; cfg.num_nations = 2; cfg.seed = 9705ULL;
+    Simulation hsim, csim;
+    hsim.new_game(cfg, 1);
+    WorldGenConfig other_cfg = cfg; other_cfg.seed = 1111ULL;
+    csim.new_game(other_cfg, 1);
+    CHECK(compute_world_sync_hash(hsim.state()) != compute_world_sync_hash(csim.state()));
+
+    net::LanHost host;
+    CHECK(host.start(28588, "SyncRoom", 0));
+    host.set_host_nation(1);
+    net::LanClient cli;
+    CHECK(cli.connect_to("127.0.0.1", 28588, "SyncCli"));
+
+    bool initial_synced = false;
+    for (int i = 0; i < 80; ++i) {
+        host.tick(0.05f, hsim, false, cfg);
+        bool s = false, l = false, f = false;
+        cli.tick(0.05f, csim, s, l, f);
+        if (cli.is_connected() && !cli.is_syncing_map() &&
+            compute_world_sync_hash(csim.state()) == compute_world_sync_hash(hsim.state())) {
+            initial_synced = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(initial_synced);
+
+    // Simulate returning from World Editor with modified biome + building
+    TileId edit_t = find_tile(hsim.state(), 1);
+    CHECK(edit_t != kInvalidTile);
+    hsim.state().tiles[static_cast<size_t>(edit_t)].biome = Biome::Highlands;
+    hsim.state().tiles[static_cast<size_t>(edit_t)].slots[2] = {BuildingType::Reactor, 1.0f, true, 0, 0, 0, 0, 0, 1};
+    hsim.state().scenario_meta.is_scenario = true;
+    hsim.state().scenario_meta.name = "EditedMap";
+    uint64_t new_hash = compute_world_sync_hash(hsim.state());
+    CHECK(new_hash != compute_world_sync_hash(csim.state()));
+
+    host.set_custom_scenario(true, "EditedMap");
+    host.broadcast_lobby(hsim, false, cfg);
+    host.broadcast_lobby_world(hsim);
+
+    bool resynced = false;
+    for (int i = 0; i < 80; ++i) {
+        host.tick(0.05f, hsim, false, cfg);
+        bool s = false, l = false, f = false;
+        cli.tick(0.05f, csim, s, l, f);
+        if (!cli.is_syncing_map() && compute_world_sync_hash(csim.state()) == new_hash) {
+            bool host_sees_synced = false;
+            for (const auto& p : cli.lobby_state().participants) {
+                if (p.peer_id == cli.assigned_peer_id() && !p.is_syncing_map) host_sees_synced = true;
+            }
+            if (host_sees_synced) { resynced = true; break; }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(resynced);
+    CHECK(csim.state().tiles[static_cast<size_t>(edit_t)].biome == Biome::Highlands);
+    CHECK(csim.state().tiles[static_cast<size_t>(edit_t)].slots[2].type == BuildingType::Reactor);
+
+    cli.disconnect();
+    host.stop();
+    pass("LAN map hash verification & reliable lobby resync after Editor update");
+}
+
+static void test_water_hex_accessible_with_fleet() {
+    WorldGenConfig wcfg; wcfg.freq_n = 8; wcfg.num_nations = 2; wcfg.water_fraction = 0.50f; wcfg.seed = 9706ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    TileId coast = find_tile(st, 1, Biome::Water, true);
+    CHECK(coast != kInvalidTile);
+    TileId adj_w = find_adjacent_water_tile(st, coast);
+    CHECK(adj_w != kInvalidTile);
+    for (auto& z : st.zones) if (z.nation_id == 1) z.metal = 500.0f;
+
+    // Friendly Warship occupies the coastal water hex
+    NavalUnit sh;
+    sh.id = st.next_naval_id++;
+    sh.owner = 1;
+    sh.type = NavalUnitType::Warship;
+    sh.home_tile = coast;
+    sh.current_tile = adj_w;
+    sh.hp = 140.0f; sh.max_hp = 140.0f;
+    st.naval_units.push_back(sh);
+
+    // Coastal SeaMine can still be built & demolished on that water hex while ship remains intact on water
+    CHECK(sim.apply_command({CommandType::BuildStructure, adj_w, kInvalidTile, 0, static_cast<uint8_t>(BuildingType::SeaMine)}, 1));
+    CHECK(st.tiles[static_cast<size_t>(adj_w)].slots[0].type == BuildingType::SeaMine);
+    CHECK(st.find_naval(sh.id) != nullptr && st.find_naval(sh.id)->current_tile == adj_w);
+    CHECK(sim.apply_command({CommandType::DemolishStructure, adj_w, kInvalidTile, 0, 0}, 1));
+    CHECK(st.tiles[static_cast<size_t>(adj_w)].slots[0].type == BuildingType::None);
+    pass("Coastal water hex remains buildable/accessible with friendly fleet present");
+}
+
 int main() {
     test_goldberg_geometry();
     test_world_gen();
@@ -6350,6 +6746,12 @@ int main() {
     test_mod_locales_theme_and_scancode_console_ux();
     test_stable_resource_rates_on_capture_and_advance();
     test_disband_divisions_and_naval_and_descriptions();
+    test_overstack_no_energy_penalty_and_capped_debuffs();
+    test_recruitment_field_radius2_pool_and_diminishing_speed();
+    test_nuke_blast_radius_non_war_protection();
+    test_war_declaration_alerts_and_ally_join_war();
+    test_lan_map_hash_sync_after_editor_update();
+    test_water_hex_accessible_with_fleet();
     std::printf("\nALL %d TESTS PASSED\n", g_passed);
     return 0;
 }

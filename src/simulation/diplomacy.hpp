@@ -140,12 +140,22 @@ struct ResourceObligation {
     std::string label;
 };
 
+struct WarAlert {
+    uint32_t id = 0;
+    NationId aggressor = kNeutralNation;
+    NationId defender = kNeutralNation;
+    float time_remaining = 45.0f;
+    float total_time = 45.0f;
+};
+
 struct DiplomacyState {
     std::vector<DiploPair> pairs;
     std::vector<DiploProposal> proposals;
     uint32_t next_proposal_id = 1;
     std::vector<ResourceObligation> obligations;
     uint32_t next_obligation_id = 1;
+    std::vector<WarAlert> war_alerts;
+    uint32_t next_war_alert_id = 1;
     std::vector<std::string> recent_events;
 
     void init_for_nations(const std::vector<Nation>& nations);

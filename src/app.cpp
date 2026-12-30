@@ -1,5 +1,6 @@
 #include "app.hpp"
 #include "mods/mod_archive.hpp"
+#include "simulation/combat.hpp"
 #include "simulation/logistics.hpp"
 #include "simulation/pathfinding.hpp"
 
@@ -1086,6 +1087,8 @@ void App::handle_editor_action(const EditorUiAction& act) {
             enter_editor_from_lan_ = false;
             hud_.lobby_tab = LobbyTab::HostLan;
             hud_.lobby_right_tab = 0;
+            hud_.map_source = MapSource::CustomScenario;
+            lan_host_.set_custom_scenario(true, st.scenario_meta.name);
             lan_host_.set_host_status(tr("In Lobby", "В лобби"));
             lan_host_.reassign_clients_after_regen(sim_);
             lan_host_.sync_nation_controllers(sim_);
@@ -1123,6 +1126,9 @@ void App::regenerate_world(const WorldGenConfig& cfg) {
     lan_host_.sync_nation_controllers(sim_);
     if (lan_host_.is_running()) {
         lan_host_.broadcast_lobby(sim_, hud_.mode == AppMode::Playing, world_cfg_);
+        if (hud_.mode != AppMode::Playing) {
+            lan_host_.broadcast_lobby_world(sim_);
+        }
     }
 
     world_renderer_.rebuild_static_mesh(sim_.state());
@@ -1181,6 +1187,8 @@ void App::clear_transient_overlays() {
     rmb_down_on_map_ = false;
     rmb_box_dragging_ = false;
     hud_.targeting = TargetingMode::None;
+    hud_.recruit_mode = RecruitMode::None;
+    hud_.dismissed_war_alerts.clear();
     hud_.territory_selected_tiles.clear();
     hud_.preview_proposal_tiles.clear();
     hud_.selected_divisions.clear();
@@ -1204,28 +1212,20 @@ bool App::dispatch_command(const GameCommand& cmd) {
     return ok;
 }
 
-NavalUnitId App::pick_friendly_ship_px(Vec2 mouse_px, TileId picked_tile) const {
-    float vw = static_cast<float>(win_w_);
-    float vh = static_cast<float>(win_h_);
+NavalUnitId App::pick_friendly_ship_px(Vec2 mouse_px, TileId /*picked_tile*/) const {
+    // STRICT hit-test against exact rendered ship badges so clicking empty water selects the water hex!
     NavalUnitId best_id = 0;
-    float best_d2 = 22.0f * 22.0f;
-    for (const auto& s : sim_.state().naval_units) {
-        if (s.owner != hud_.player_nation || s.hp <= 0.0f || s.current_tile < 0) continue;
-        Vec3 pos = compute_ship_sphere_pos(sim_.state(), s);
-        Vec2 px;
-        if (!cam_.project_to_screen(pos, 0.25f, vw, vh, px)) continue;
-        float d2 = (mouse_px - px).len_sq();
-        if (d2 < best_d2) { best_d2 = d2; best_id = s.id; }
-    }
-    if (best_id != 0) return best_id;
-    if (picked_tile >= 0 && sim_.state().tiles[picked_tile].biome == Biome::Water) {
-        for (const auto& s : sim_.state().naval_units) {
-            if (s.owner == hud_.player_nation && s.hp > 0.0f && s.current_tile == picked_tile) {
-                return s.id;
-            }
+    float best_d2 = 1e9f;
+    for (const auto& sh : world_renderer_.last_ship_hits()) {
+        if (!sh.friendly) continue;
+        Rect hit{sh.rect.x - 2.0f, sh.rect.y - 2.0f, sh.rect.w + 4.0f, sh.rect.h + 4.0f};
+        if (hit.contains(mouse_px)) {
+            Vec2 c{sh.rect.x + sh.rect.w * 0.5f, sh.rect.y + sh.rect.h * 0.5f};
+            float d2 = (mouse_px - c).len_sq();
+            if (d2 < best_d2) { best_d2 = d2; best_id = sh.ship_id; }
         }
     }
-    return 0;
+    return best_id;
 }
 
 bool App::pick_airport_pill_px(Vec2 mouse_px, TileId& out_tile, int& out_slot) const {
@@ -1335,8 +1335,6 @@ void App::finish_box_selection(bool additive) {
     float y0 = std::min(lmb_press_px_.y, mouse_px_.y);
     float x1 = std::max(lmb_press_px_.x, mouse_px_.x);
     float y1 = std::max(lmb_press_px_.y, mouse_px_.y);
-    float vw = static_cast<float>(win_w_);
-    float vh = static_cast<float>(win_h_);
     Rect box{x0, y0, std::max(1.0f, x1 - x0), std::max(1.0f, y1 - y0)};
 
     auto rects_overlap = [](const Rect& a, const Rect& b) {
@@ -1372,16 +1370,13 @@ void App::finish_box_selection(bool additive) {
             hud_.selected_tile = d->tile;
         }
     } else {
-        // Fallback: select friendly ships inside marquee box!
+        // Fallback: select friendly ships strictly matching rendered ship badge rects inside marquee box
         if (!additive) hud_.selected_ships.clear();
         int s_added = 0;
-        for (const auto& s : sim_.state().naval_units) {
-            if (s.owner != hud_.player_nation || s.hp <= 0.0f || s.current_tile < 0) continue;
-            Vec2 px;
-            if (!cam_.project_to_screen(compute_ship_sphere_pos(sim_.state(), s), 0.25f, vw, vh, px)) continue;
-            if (px.x >= x0 && px.x <= x1 && px.y >= y0 && px.y <= y1) {
-                if (std::find(hud_.selected_ships.begin(), hud_.selected_ships.end(), s.id) == hud_.selected_ships.end()) {
-                    hud_.selected_ships.push_back(s.id);
+        for (const auto& sh : world_renderer_.last_ship_hits()) {
+            if (sh.friendly && rects_overlap(box, sh.rect)) {
+                if (std::find(hud_.selected_ships.begin(), hud_.selected_ships.end(), sh.ship_id) == hud_.selected_ships.end()) {
+                    hud_.selected_ships.push_back(sh.ship_id);
                     ++s_added;
                 }
             }
@@ -1519,12 +1514,24 @@ void App::handle_map_click_lmb(TileId tile, Vec2 mouse_px, bool shift, bool doub
         if (tile < 0) return;
         GameCommand cmd;
         if (hud_.targeting == TargetingMode::LaunchNuke) {
+            NationId protected_nat = kNeutralNation;
+            if (!can_launch_nuke_at(sim_.state(), hud_.player_nation, tile, &protected_nat)) {
+                if (const auto* pn = sim_.state().find_nation(protected_nat)) {
+                    show_toast(std::string(tr("Blocked: blast radius hits non-war nation ",
+                                              "Заблокировано: радиус взрыва задевает ")) + pn->name);
+                } else {
+                    show_toast(tr("Target invalid (requires war, warhead & Energy)",
+                                  "Цель недоступна (нужна война, заряд и Энергия)"));
+                }
+                hud_.targeting = TargetingMode::None;
+                return;
+            }
             cmd.type = CommandType::LaunchNuke;
             cmd.tile = target_src_tile_;
             cmd.slot = target_src_slot_;
             cmd.target_tile = tile;
-            if (dispatch_command(cmd)) show_toast("Ядерная ракета запущена!");
-            else show_toast("Цель недоступна (нужна война, заряд и Энергия)");
+            if (dispatch_command(cmd)) show_toast(tr("Nuclear missile launched!", "Ядерная ракета запущена!"));
+            else show_toast(tr("Target invalid (requires war, warhead & Energy)", "Цель недоступна (нужна война, заряд и Энергия)"));
         } else if (hud_.targeting == TargetingMode::AirStrike) {
             cmd.type = CommandType::OrderAirStrike;
             cmd.air_id = target_air_id_;
@@ -1564,6 +1571,39 @@ void App::handle_map_click_lmb(TileId tile, Vec2 mouse_px, bool shift, bool doub
             if (!dispatch_command(cmd)) show_toast("Нет водного пути к цели");
         }
         hud_.targeting = TargetingMode::None;
+        return;
+    }
+
+    // Active Recruitment Mode: LMB recruits a batch on the clicked glowing hex without exiting mode
+    if (hud_.recruit_mode != RecruitMode::None) {
+        if (tile < 0) return;
+        bool is_heavy = (hud_.recruit_mode == RecruitMode::Heavy);
+        RecruitBlockReason br = check_recruit_on_tile(sim_.state(), tile, hud_.player_nation, is_heavy);
+        if (br == RecruitBlockReason::Ok) {
+            GameCommand cmd;
+            cmd.type = CommandType::RecruitDivision;
+            cmd.tile = tile;
+            cmd.sub_type = is_heavy ? 1 : 0;
+            if (dispatch_command(cmd)) {
+                show_toast(is_heavy ? tr("Recruiting heavy division (-16 manpower)", "Набор тяжёлой дивизии (-16 сил)")
+                                    : tr("Recruiting light division (-16 manpower)", "Набор лёгкой дивизии (-16 сил)"));
+            }
+        } else if (br == RecruitBlockReason::NoBuildingInRange) {
+            show_toast(is_heavy ? tr("No operational Mil. Factory within radius 2", "Нет Воен. завода в радиусе 2")
+                                : tr("No operational Barracks within radius 2", "Нет Казармы в радиусе 2"));
+        } else if (br == RecruitBlockReason::LowManpower) {
+            show_toast(tr("Hex manpower depleted (<16)", "На гексе недостаточно сил (<16)"));
+        } else if (br == RecruitBlockReason::LowMetal) {
+            show_toast(tr("Not enough Metal in this region", "Недостаточно Металла в регионе"));
+        } else if (br == RecruitBlockReason::Stabilizing) {
+            show_toast(tr("Hex is stabilizing", "Гекс на КД стабилизации"));
+        } else if (br == RecruitBlockReason::QueueFull) {
+            show_toast(tr("Hex recruitment queue is full", "Очередь набора на гексе заполнена"));
+        } else if (br == RecruitBlockReason::Disabled) {
+            show_toast(tr("Disabled by session rules", "Отключено настройками сессии"));
+        } else {
+            show_toast(tr("Select your own land hex", "Выберите свой сухопутный гекс"));
+        }
         return;
     }
 
@@ -1693,16 +1733,12 @@ void App::handle_map_click_lmb(TileId tile, Vec2 mouse_px, bool shift, bool doub
         }
         bool selectable_water = (ts.biome == Biome::Water) &&
                                 (has_my_water_slot || sim_.state().is_water_adjacent_to_nation(tile, hud_.player_nation));
-        if (ts.biome != Biome::Water || selectable_water) {
-            hud_.selected_tile = tile;
-            hud_.selected_slot = 0;
-            if (ts.owner == hud_.player_nation || selectable_water) {
-                for (int s = 0; s < kMaxBuildingSlots; ++s) {
-                    if (ts.slots[s].type == BuildingType::None) { hud_.selected_slot = s; break; }
-                }
+        hud_.selected_tile = tile;
+        hud_.selected_slot = 0;
+        if (ts.owner == hud_.player_nation || selectable_water) {
+            for (int s = 0; s < kMaxBuildingSlots; ++s) {
+                if (ts.slots[s].type == BuildingType::None) { hud_.selected_slot = s; break; }
             }
-        } else {
-            hud_.selected_tile = kInvalidTile;
         }
     } else {
         hud_.selected_tile = kInvalidTile;
@@ -1724,6 +1760,10 @@ void App::handle_map_click_rmb(TileId tile, Vec2 mouse_px, bool shift, bool ctrl
     }
     if (hud_.targeting != TargetingMode::None) {
         hud_.targeting = TargetingMode::None;
+        return;
+    }
+    if (hud_.recruit_mode != RecruitMode::None) {
+        hud_.recruit_mode = RecruitMode::None;
         return;
     }
 
@@ -2025,6 +2065,34 @@ void App::handle_hud_action(const HudAction& act) {
         }
         hud_.selected_ships.clear();
         hud_.inspect_tile_override = false;
+    }
+    if (act.select_tile_ships && hud_.selected_tile >= 0) {
+        hud_.selected_ships.clear();
+        for (const auto& s : sim_.state().naval_units) {
+            if (s.owner == hud_.player_nation && s.hp > 0.0f && s.current_tile == hud_.selected_tile) {
+                hud_.selected_ships.push_back(s.id);
+            }
+        }
+        hud_.selected_divisions.clear();
+        hud_.inspect_tile_override = false;
+    }
+    if (act.toggle_recruit_mode && !hud_.is_spectator) {
+        hud_.recruit_mode = (hud_.recruit_mode == RecruitMode::None) ? RecruitMode::Light : RecruitMode::None;
+        if (hud_.recruit_mode != RecruitMode::None) {
+            hud_.targeting = TargetingMode::None;
+        }
+    }
+    if (act.set_recruit_mode != 0 && !hud_.is_spectator) {
+        if (act.set_recruit_mode == 1) hud_.recruit_mode = RecruitMode::None;
+        else if (act.set_recruit_mode == 2) { hud_.recruit_mode = RecruitMode::Light; hud_.targeting = TargetingMode::None; }
+        else if (act.set_recruit_mode == 3) { hud_.recruit_mode = RecruitMode::Heavy; hud_.targeting = TargetingMode::None; }
+    }
+    if (act.open_diplo_nation) {
+        hud_.show_diplomacy = true;
+        hud_.show_stats = false;
+        hud_.show_save_modal = false;
+        hud_.show_session_settings = false;
+        if (act.open_diplo_nation_id != 0) hud_.diplo_selected_nation = act.open_diplo_nation_id;
     }
     if (act.select_single_division && act.select_single_div_id != 0) {
         if (act.select_div_additive) {
@@ -2730,6 +2798,9 @@ void App::handle_events() {
                     hud_.territory_selected_tiles.clear();
                     hud_.territory_remove_mode = false;
                 }
+                else if (hud_.recruit_mode != RecruitMode::None) {
+                    hud_.recruit_mode = RecruitMode::None;
+                }
                 else if (hud_.disband_confirm_armed || hud_.disband_confirm_single_id != 0) {
                     hud_.disband_confirm_armed = false;
                     hud_.disband_confirm_single_id = 0;
@@ -2781,6 +2852,11 @@ void App::handle_events() {
                 } else if (sc == SDL_SCANCODE_I) {
                     hud_.show_stats = !hud_.show_stats;
                     if (hud_.show_stats) { hud_.show_diplomacy = false; hud_.show_save_modal = false; hud_.show_session_settings = false; }
+                } else if (sc == SDL_SCANCODE_R && !hud_.is_spectator) {
+                    hud_.recruit_mode = (hud_.recruit_mode == RecruitMode::None) ? RecruitMode::Light : RecruitMode::None;
+                    if (hud_.recruit_mode != RecruitMode::None) hud_.targeting = TargetingMode::None;
+                } else if (sc == SDL_SCANCODE_Q && hud_.recruit_mode != RecruitMode::None) {
+                    hud_.recruit_mode = (hud_.recruit_mode == RecruitMode::Light) ? RecruitMode::Heavy : RecruitMode::Light;
                 } else if (sc == SDL_SCANCODE_V) {
                     cam_.set_zoom_immediate(cam_.zoom() > 0.5f ? 0.14f : 0.88f);
                 } else if (sc == SDL_SCANCODE_H || sym == SDLK_HOME) {
@@ -3181,7 +3257,7 @@ void App::update(float dt) {
                                   std::abs(hw.polar_ocean_bias - world_cfg_.polar_ocean_bias) > 0.005f ||
                                   std::abs(hw.deposit_richness_bias - world_cfg_.deposit_richness_bias) > 0.005f ||
                                   hw.economy_richness != world_cfg_.economy_richness);
-            if (!ls.is_custom_scenario && world_changed) {
+            if (!ls.is_custom_scenario && ls.world_hash == 0 && world_changed) {
                 world_cfg_ = hw;
                 hud_.seed_input_text = world_cfg_.seed_text;
                 sim_.new_game(world_cfg_, ls.assigned_nation);
@@ -3276,6 +3352,18 @@ void App::render_frame() {
     wri.in_lobby = (hud_.mode == AppMode::Lobby);
     wri.in_editor = (hud_.mode == AppMode::Editor);
     wri.show_miniatures = settings_.show_miniatures;
+    wri.recruit_overlay_mode = (hud_.mode == AppMode::Playing && !hud_.is_spectator)
+                             ? static_cast<uint8_t>(hud_.recruit_mode) : 0;
+    hud_.hovered_tile_last = hovered;
+    if (hud_.mode == AppMode::Playing && hud_.targeting == TargetingMode::LaunchNuke &&
+        hovered >= 0 && hovered < static_cast<TileId>(sim_.state().tiles.size())) {
+        wri.nuke_preview_tiles.push_back(hovered);
+        for (TileId nb : sim_.state().tiles[static_cast<size_t>(hovered)].neighbors) {
+            if (nb >= 0) wri.nuke_preview_tiles.push_back(nb);
+        }
+        bool ok_nuke = can_launch_nuke_at(sim_.state(), hud_.player_nation, hovered);
+        wri.nuke_preview_color = ok_nuke ? Color4::from_hex(0xF97316) : Color4::from_hex(0xDC2626);
+    }
     wri.textures = &textures_;
     wri.theme = &mod_mgr_.merged_ui_theme();
     wri.tex_pack = &mod_mgr_.merged_texture_pack();
@@ -3294,7 +3382,9 @@ void App::render_frame() {
     world_renderer_.render_world_markers(sim_.state(), cam_, ui_renderer_, font_, vw, vh, wri);
 
     modal_blocked_rects_.clear();
-    const bool modal_blocks = settings_ui_state_.open || lan_client_.has_pending_mod_prompt() || !preview_mod_warning_.empty() || drop_install_pending_;
+    const bool syncing_lan_map = is_lan_client_ && lan_client_.is_connected() && lan_client_.is_syncing_map();
+    const bool modal_blocks = settings_ui_state_.open || lan_client_.has_pending_mod_prompt() ||
+                              !preview_mod_warning_.empty() || drop_install_pending_ || syncing_lan_map;
     const bool bg_clicked = modal_blocks ? false : lmb_clicked_;
     const bool bg_held = modal_blocks ? false : lmb_held_;
 
@@ -3401,6 +3491,27 @@ void App::render_frame() {
         settings_ui_.draw_drop_install_modal(drop_install_desc_, drop_install_path_,
                                              ui_renderer_, font_, vw, vh, mouse_px_,
                                              lmb_clicked_, modal_blocked_rects_, sact);
+    }
+    if (syncing_lan_map) {
+        Rect card{vw * 0.5f - 180.0f, vh * 0.5f - 68.0f, 360.0f, 136.0f};
+        modal_blocked_rects_.push_back(card);
+        ui_renderer_.draw_solid_rect({0.0f, 0.0f, vw, vh}, 0.0f, {0.06f, 0.09f, 0.14f, 0.34f});
+        ui_renderer_.draw_glass_panel(card, 18.0f, {0.97f, 0.99f, 1.0f, 0.94f}, {1.0f, 1.0f, 1.0f, 0.96f}, 0.22f);
+        Vec2 sc{card.x + card.w * 0.5f, card.y + 44.0f};
+        float ang = time_s_ * 4.6f;
+        ui_renderer_.draw_arc_aa(sc, 20.0f, 3.8f, 0.0f, kTwoPi, Color4::from_hex(0xCBD5E1, 0.85f));
+        ui_renderer_.draw_arc_aa(sc, 20.0f, 3.8f, ang, ang + kPi * 1.30f, Color4::from_hex(0x0284C7));
+        font_.draw_text_centered(tr("Syncing map with host...", "Загрузка и проверка карты..."),
+                                 sc.x, card.y + 84.0f, 13, Color4::from_hex(0x0F172A), true);
+        float pct = lan_client_.map_sync_progress();
+        char pbuf[48];
+        if (pct > 0.01f) {
+            std::snprintf(pbuf, sizeof(pbuf), "%d%%", static_cast<int>(std::round(pct * 100.0f)));
+            font_.draw_text_centered(pbuf, sc.x, card.y + 106.0f, 11, Color4::from_hex(0x0284C7), true);
+        } else {
+            font_.draw_text_centered(tr("Verifying world hash...", "Проверка целостности мира..."),
+                                     sc.x, card.y + 106.0f, 10, Color4::from_hex(0x64748B), false);
+        }
     }
     handle_settings_action(sact);
 
@@ -3633,6 +3744,8 @@ bool App::run_screenshot_test(const std::string& output_dir) {
     render_frame();
     bool ok10 = save_framebuffer_ppm(output_dir + "/10_territory_selection_mode.ppm");
     hud_.targeting = TargetingMode::None;
+    hud_.recruit_mode = RecruitMode::None;
+    hud_.dismissed_war_alerts.clear();
     hud_.territory_selected_tiles.clear();
     if (!ok10) return false;
 
@@ -3700,6 +3813,63 @@ bool App::run_screenshot_test(const std::string& output_dir) {
     render_frame();
     render_frame();
     if (!save_framebuffer_ppm(output_dir + "/14_playing_hud_speed_stepper_hotkeys.ppm")) return false;
+
+    // Shot 15: Recruitment Mode illumination (full, drained/unlit & actively training hexes)
+    hud_.recruit_mode = RecruitMode::Light;
+    hud_.show_stats = false;
+    hud_.show_diplomacy = false;
+    hud_.show_save_modal = false;
+    hud_.show_session_settings = false;
+    hud_.inspect_tile_override = false;
+    hud_.selected_divisions.clear();
+    hud_.selected_ships.clear();
+    if (!st.nations.empty()) {
+        NationId p1 = st.nations.front().id;
+        hud_.player_nation = p1;
+        TileId rec_base = st.nations.front().capital_tile;
+        if (rec_base >= 0 && rec_base < static_cast<TileId>(st.tiles.size())) {
+            st.tiles[static_cast<size_t>(rec_base)].owner = p1;
+            st.tiles[static_cast<size_t>(rec_base)].slots[0] = {BuildingType::Barracks, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f, p1};
+            st.tiles[static_cast<size_t>(rec_base)].slots[1] = {BuildingType::MilitaryFactory, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f, p1};
+            recompute_supply_zones(st);
+            st.tiles[static_cast<size_t>(rec_base)].recruit_pool = kTileRecruitPoolMax;
+            st.tiles[static_cast<size_t>(rec_base)].recruit_active_type = 1;
+            st.tiles[static_cast<size_t>(rec_base)].recruit_queue_light = 1;
+            st.tiles[static_cast<size_t>(rec_base)].recruit_timer = 3.5f;
+            int nb_i = 0;
+            for (TileId nb : st.tiles[static_cast<size_t>(rec_base)].neighbors) {
+                if (nb >= 0 && st.tiles[static_cast<size_t>(nb)].biome != Biome::Water &&
+                    st.tiles[static_cast<size_t>(nb)].owner == p1) {
+                    if (nb_i == 0) st.tiles[static_cast<size_t>(nb)].recruit_pool = 0.0f; // drained -> loses illumination
+                    else if (nb_i == 1) st.tiles[static_cast<size_t>(nb)].recruit_pool = 16.0f;
+                    ++nb_i;
+                }
+            }
+            hud_.selected_tile = rec_base;
+            cam_.focus_on(st.tiles[static_cast<size_t>(rec_base)].center);
+        }
+    }
+    cam_.set_zoom_immediate(0.68f);
+    render_frame();
+    render_frame();
+    if (!save_framebuffer_ppm(output_dir + "/15_recruitment_mode_field_illumination.ppm")) return false;
+
+    // Shot 16: Top-right War Declaration alert cards (direct war + ally under attack with Join War)
+    hud_.recruit_mode = RecruitMode::None;
+    hud_.dismissed_war_alerts.clear();
+    if (st.nations.size() >= 3) {
+        NationId n1 = st.nations[0].id;
+        NationId n2 = st.nations[1].id;
+        NationId n3 = st.nations[2].id;
+        hud_.player_nation = n1;
+        st.diplomacy.set_alliance(st, n1, n2, true);
+        st.diplomacy.war_alerts.clear();
+        st.diplomacy.declare_war(st, n3, n2);
+        st.diplomacy.war_alerts.push_back({st.diplomacy.next_war_alert_id++, n3, n1, 38.0f, 45.0f});
+    }
+    render_frame();
+    render_frame();
+    if (!save_framebuffer_ppm(output_dir + "/16_war_declaration_alerts_top_right.ppm")) return false;
 
     std::printf("Screenshots saved to %s\n", output_dir.c_str());
     return true;

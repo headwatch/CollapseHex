@@ -54,6 +54,12 @@ struct TileState {
     float stabilization_timer = 0.0f;  // >0 blocks building and keeps tile hatched
     float scorch_timer = 0.0f;         // nuke crater visual decay
 
+    float recruit_pool = kTileRecruitPoolMax; // 0..kTileRecruitPoolMax, shared equally by light & heavy
+    uint8_t recruit_queue_light = 0;
+    uint8_t recruit_queue_heavy = 0;
+    uint8_t recruit_active_type = 0;          // 0 = none, 1 = light, 2 = heavy
+    float recruit_timer = 0.0f;
+
     std::array<BuildingSlot, kMaxBuildingSlots> slots{};
 
     bool has_operational(BuildingType bt) const {

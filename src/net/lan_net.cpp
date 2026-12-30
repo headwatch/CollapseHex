@@ -249,7 +249,8 @@ LobbyState make_lobby_state(const Simulation& sim, NationId assigned, uint32_t a
                             const WorldGenConfig& world_cfg, bool is_custom, const std::string& scen_name,
                             const std::string& room_name, const std::string& host_status,
                             const std::vector<ClientSlot>& clients, NationId host_nation,
-                            bool host_ready, bool host_spectator, bool allow_midgame_join) {
+                            bool host_ready, bool host_spectator, bool allow_midgame_join,
+                            uint32_t world_revision) {
     LobbyState ls;
     ls.world_cfg = world_cfg;
     ls.rules = sim.state().rules;
@@ -262,6 +263,8 @@ LobbyState make_lobby_state(const Simulation& sim, NationId assigned, uint32_t a
     ls.host_status = host_status;
     ls.assigned_nation = assigned;
     ls.assigned_peer_id = assigned_peer;
+    ls.world_hash = compute_world_sync_hash(sim.state());
+    ls.world_revision = world_revision;
     for (const auto& n : sim.state().nations) {
         LobbyNationInfo info;
         info.id = n.id;
@@ -296,6 +299,7 @@ LobbyState make_lobby_state(const Simulation& sim, NationId assigned, uint32_t a
         p.is_host = false;
         p.is_ready = c.is_ready;
         p.is_spectator = c.is_spectator;
+        p.is_syncing_map = (!c.world_synced || c.synced_world_hash != ls.world_hash);
         ls.participants.push_back(p);
     }
     return ls;
@@ -579,9 +583,10 @@ bool LanHost::kick_client(uint32_t peer_id, Simulation& sim, bool game_started,
         ByteWriter w;
         w.str(reason);
         queue_and_flush(c, build_frame(MsgType::S2C_Kicked, w.data()));
-        shutdown_write(c.fd);
+        if (c.tx_buf.empty()) shutdown_write(c.fd);
+        c.shutdown_sent = c.tx_buf.empty();
         c.closing = true;
-        c.close_timer = 0.5f;
+        c.close_timer = 1.5f;
         if (!c.is_spectator && c.nation_id != 0) {
             if (auto* nat = sim.state().find_nation(c.nation_id)) {
                 if (!game_started) {
@@ -695,7 +700,8 @@ void LanHost::send_lobby_to(ClientSlot& c, const Simulation& sim, bool game_star
     ByteWriter w;
     LobbyState ls = make_lobby_state(sim, c.is_spectator ? 0 : c.nation_id, c.peer_id, game_started, world_cfg,
                                      is_custom_scenario_, scenario_name_, host_name_, host_status_,
-                                     clients_, host_nation_, host_ready_, host_spectator_, allow_midgame_join_);
+                                     clients_, host_nation_, host_ready_, host_spectator_, allow_midgame_join_,
+                                     world_revision_);
     write_lobby(w, ls);
     queue_and_flush(c, build_frame(MsgType::S2C_LobbyState, w.data()));
 }
@@ -724,11 +730,15 @@ void LanHost::send_full_reload_to(ClientSlot& c, const Simulation& sim) {
 
 void LanHost::broadcast_lobby_world(const Simulation& sim) {
     host_ready_ = false;
+    ++world_revision_;
     ByteWriter payload;
     write_full_state(payload, sim.state());
     for (auto& c : clients_) {
         if (c.closing || !is_valid_socket(c.fd)) continue;
         c.is_ready = false;
+        c.world_synced = false;
+        c.synced_world_hash = 0;
+        c.full_reload_cd = 1.5f;
         ByteWriter w;
         w.u16(c.is_spectator ? 0 : c.nation_id);
         w.u32(c.peer_id);
@@ -746,15 +756,18 @@ void LanHost::broadcast_lobby(const Simulation& sim, bool game_started, const Wo
 void LanHost::broadcast_start(Simulation& sim, const WorldGenConfig& world_cfg) {
     host_status_ = tr("In Game", "В игре");
     sync_nation_controllers(sim);
-    if (is_custom_scenario_) {
-        broadcast_full_reload(sim);
-    }
+    uint64_t cur_hash = compute_world_sync_hash(sim.state());
     for (auto& c : clients_) {
         if (c.closing || !is_valid_socket(c.fd)) continue;
+        if (is_custom_scenario_ || !c.world_synced || c.synced_world_hash != cur_hash) {
+            c.full_reload_cd = 1.5f;
+            send_full_reload_to(c, sim);
+        }
         ByteWriter w;
         LobbyState ls = make_lobby_state(sim, c.is_spectator ? 0 : c.nation_id, c.peer_id, true, world_cfg,
                                          is_custom_scenario_, scenario_name_, host_name_, host_status_,
-                                         clients_, host_nation_, host_ready_, host_spectator_, allow_midgame_join_);
+                                         clients_, host_nation_, host_ready_, host_spectator_, allow_midgame_join_,
+                                         world_revision_);
         write_lobby(w, ls);
         queue_and_flush(c, build_frame(MsgType::S2C_StartGame, w.data()));
     }
@@ -828,7 +841,8 @@ void LanHost::send_mod_bundle_to(ClientSlot& c, const std::string& mod_id) {
         ByteWriter kw;
         kw.str(tr("Requested mod is no longer available on host", "Запрошенный мод недоступен на хосте"));
         queue_and_flush(c, build_frame(MsgType::S2C_Kicked, kw.data()));
-        shutdown_write(c.fd);
+        if (c.tx_buf.empty()) shutdown_write(c.fd);
+        c.shutdown_sent = c.tx_buf.empty();
         c.closing = true;
         c.close_timer = 0.5f;
         return;
@@ -839,7 +853,8 @@ void LanHost::send_mod_bundle_to(ClientSlot& c, const std::string& mod_id) {
         ByteWriter kw;
         kw.str(std::string(tr("Host failed packing mod: ", "Хост не смог упаковать мод: ")) + err);
         queue_and_flush(c, build_frame(MsgType::S2C_Kicked, kw.data()));
-        shutdown_write(c.fd);
+        if (c.tx_buf.empty()) shutdown_write(c.fd);
+        c.shutdown_sent = c.tx_buf.empty();
         c.closing = true;
         c.close_timer = 0.5f;
         return;
@@ -893,7 +908,8 @@ void LanHost::finalize_client_join(ClientSlot& c, Simulation& sim, bool game_sta
         LobbyState ls = make_lobby_state(sim, c.is_spectator ? 0 : c.nation_id,
                                          c.peer_id, true, world_cfg,
                                          is_custom_scenario_, scenario_name_, host_name_, host_status_,
-                                         clients_, host_nation_, host_ready_, host_spectator_, allow_midgame_join_);
+                                         clients_, host_nation_, host_ready_, host_spectator_, allow_midgame_join_,
+                                         world_revision_);
         write_lobby(w, ls);
         queue_and_flush(c, build_frame(MsgType::S2C_StartGame, w.data()));
         broadcast_lobby(sim, true, world_cfg);
@@ -902,10 +918,11 @@ void LanHost::finalize_client_join(ClientSlot& c, Simulation& sim, bool game_sta
         sim.state().push_history(HistoryCategory::Diplomacy, 0, jmsg);
         snapshot_dirty_ = true;
     } else {
+        c.world_synced = false;
+        c.synced_world_hash = 0;
+        c.full_reload_cd = 1.5f;
         broadcast_lobby(sim, false, world_cfg);
-        if (is_custom_scenario_) {
-            send_lobby_world_to(c, sim);
-        }
+        send_lobby_world_to(c, sim);
     }
 }
 
@@ -927,7 +944,8 @@ void LanHost::accept_new_clients(Simulation& sim, bool game_started, const World
             ByteWriter w;
             w.str(tr("Mid-game join is disabled by host", "Вход во время матча запрещён хостом"));
             queue_and_flush(reject, build_frame(MsgType::S2C_Kicked, w.data()));
-            shutdown_write(reject.fd);
+            if (reject.tx_buf.empty()) shutdown_write(reject.fd);
+            reject.shutdown_sent = reject.tx_buf.empty();
             reject.closing = true;
             reject.close_timer = 0.5f;
             clients_.push_back(std::move(reject));
@@ -961,8 +979,24 @@ void LanHost::tick(float dt, Simulation& sim, bool game_started, const WorldGenC
         if (c.closing) {
             bool dead = false;
             if (!c.tx_buf.empty()) flush_tx_buf(c.fd, c.tx_buf, dead);
+            if (!dead && c.tx_buf.empty() && !c.shutdown_sent) {
+                shutdown_write(c.fd);
+                c.shutdown_sent = true;
+            }
+            bool peer_closed = false;
+            uint8_t drain[4096];
+            for (;;) {
+                ptrdiff_t n = sock_recv(c.fd, drain, sizeof(drain));
+                if (n > 0) continue;
+                if (n == 0) { peer_closed = true; break; }
+                int e = last_sock_err();
+                if (is_interrupted(e)) continue;
+                if (is_would_block(e)) break;
+                peer_closed = true;
+                break;
+            }
             c.close_timer -= dt;
-            if (dead || c.tx_buf.empty() || c.close_timer <= 0.0f) {
+            if (dead || peer_closed || c.close_timer <= 0.0f) {
                 close_socket(c.fd);
                 c.fd = kInvalidSocket;
             }
@@ -1055,7 +1089,23 @@ void LanHost::tick(float dt, Simulation& sim, bool game_started, const WorldGenC
                 } else if (mt == MsgType::C2S_RequestFullState) {
                     if (game_started && c.full_reload_cd <= 0.0f) {
                         c.full_reload_cd = 2.0f;
+                        c.world_synced = false;
                         send_full_reload_to(c, sim);
+                    }
+                } else if (mt == MsgType::C2S_RequestLobbyWorld) {
+                    if (c.full_reload_cd <= 0.0f) {
+                        c.full_reload_cd = 0.8f;
+                        c.world_synced = false;
+                        c.synced_world_hash = 0;
+                        if (game_started) send_full_reload_to(c, sim);
+                        else send_lobby_world_to(c, sim);
+                    }
+                } else if (mt == MsgType::C2S_WorldSynced) {
+                    uint64_t h = r.u64();
+                    if (r.ok() && h == compute_world_sync_hash(sim.state())) {
+                        c.world_synced = true;
+                        c.synced_world_hash = h;
+                        lobby_dirty = true;
                     }
                 } else if (mt == MsgType::C2S_SelectNation) {
                     if (game_started) continue;
@@ -1519,6 +1569,12 @@ void LanClient::disconnect() {
     rtt_ms_ = -1;
     awaiting_ping_seq_ = 0;
     connect_elapsed_ = 0.0f;
+    syncing_map_ = false;
+    sync_elapsed_ = 0.0f;
+    sync_req_cd_ = 0.0f;
+    local_world_hash_ = 0;
+    expected_world_hash_ = 0;
+    map_rx_progress_ = 0.0f;
     incoming_mod_msgs_.clear();
     conn_status_ = ConnStatus::Idle;
 }
@@ -1548,6 +1604,19 @@ void LanClient::request_full_state() {
     if (!is_connected() || resync_req_cd_ > 0.0f) return;
     resync_req_cd_ = 2.0f;
     send_frame(MsgType::C2S_RequestFullState, {});
+}
+
+void LanClient::request_lobby_world() {
+    if (!is_connected() || sync_req_cd_ > 0.0f) return;
+    sync_req_cd_ = 2.0f;
+    send_frame(MsgType::C2S_RequestLobbyWorld, {});
+}
+
+void LanClient::send_world_synced(uint64_t hash) {
+    if (!is_connected()) return;
+    ByteWriter w;
+    w.u64(hash);
+    send_frame(MsgType::C2S_WorldSynced, w.data());
 }
 
 void LanClient::send_select_nation(NationId nid, const std::string& name, const Color4& color) {
@@ -1697,18 +1766,16 @@ bool LanClient::tick(float dt, Simulation& sim, bool& out_snapshot_applied, bool
     }
 
     if (resync_req_cd_ > 0.0f) resync_req_cd_ = std::max(0.0f, resync_req_cd_ - dt);
+    if (sync_req_cd_ > 0.0f) sync_req_cd_ = std::max(0.0f, sync_req_cd_ - dt);
     if (awaiting_ping_seq_ != 0) awaiting_ping_elapsed_ += dt;
 
     bool tx_dead = false;
     if (!tx_buf_.empty()) flush_tx_buf(fd_, tx_buf_, tx_dead);
-    if (tx_dead) {
-        close_with_error("Соединение с хостом разорвано");
-        return false;
-    }
 
     bool closed = false;
     bool got_data = false;
     recv_into_buf(fd_, rx_buf_, closed, got_data);
+    if (tx_dead) closed = true;
     if (got_data) idle_timer_ = 0.0f;
     else idle_timer_ += dt;
 
@@ -1744,6 +1811,27 @@ bool LanClient::tick(float dt, Simulation& sim, bool& out_snapshot_applied, bool
                     }
                 }
                 sim.state().rules = lobby_.rules;
+                expected_world_hash_ = lobby_.world_hash;
+                local_world_hash_ = compute_world_sync_hash(sim.state());
+                if (expected_world_hash_ != 0) {
+                    if (expected_world_hash_ != local_world_hash_) {
+                        if (!syncing_map_) {
+                            syncing_map_ = true;
+                            sync_elapsed_ = 0.0f;
+                            map_rx_progress_ = 0.0f;
+                        }
+                        if (mt == MsgType::S2C_LobbyState) {
+                            request_lobby_world();
+                        } else {
+                            request_full_state();
+                        }
+                    } else {
+                        syncing_map_ = false;
+                        sync_elapsed_ = 0.0f;
+                        map_rx_progress_ = 1.0f;
+                        send_world_synced(local_world_hash_);
+                    }
+                }
                 out_lobby_updated = true;
                 if (mt == MsgType::S2C_StartGame) start_received = true;
             }
@@ -1761,6 +1849,13 @@ bool LanClient::tick(float dt, Simulation& sim, bool& out_snapshot_applied, bool
                 assigned_peer_id_ = peer_id;
                 is_spectator_ = (assigned_nation_ == 0);
                 resync_req_cd_ = 0.0f;
+                local_world_hash_ = compute_world_sync_hash(sim.state());
+                send_world_synced(local_world_hash_);
+                map_rx_progress_ = 1.0f;
+                if (expected_world_hash_ == 0 || local_world_hash_ == expected_world_hash_) {
+                    syncing_map_ = false;
+                    sync_elapsed_ = 0.0f;
+                }
                 last_reload_was_lobby_ = (mt == MsgType::S2C_LobbyWorldData);
                 out_full_reload = true;
             }
@@ -1866,6 +1961,26 @@ bool LanClient::tick(float dt, Simulation& sim, bool& out_snapshot_applied, bool
         return false;
     }
     if (kicked) return false;
+    bool rx_world_frame = false;
+    if (rx_buf_.size() >= 5) {
+        uint32_t flen = 0;
+        for (int i = 0; i < 4; ++i) flen |= (static_cast<uint32_t>(rx_buf_[i]) << (i * 8));
+        auto ftype = static_cast<MsgType>(rx_buf_[4]);
+        if ((ftype == MsgType::S2C_LobbyWorldData || ftype == MsgType::S2C_FullWorldReload) &&
+            flen > 1 && flen <= kMaxFrameBytes) {
+            rx_world_frame = true;
+            syncing_map_ = true;
+            map_rx_progress_ = clamp_val(static_cast<float>(rx_buf_.size() - 5) /
+                                         static_cast<float>(flen - 1), 0.0f, 0.99f);
+        }
+    }
+    if (syncing_map_) {
+        sync_elapsed_ += dt;
+        if (!rx_world_frame && sync_req_cd_ <= 0.0f && expected_world_hash_ != 0 &&
+            expected_world_hash_ != local_world_hash_) {
+            request_lobby_world();
+        }
+    }
     return start_received;
 }
 

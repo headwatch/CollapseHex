@@ -70,9 +70,11 @@ void DiplomacyState::init_for_nations(const std::vector<Nation>& nations) {
     pairs.clear();
     proposals.clear();
     obligations.clear();
+    war_alerts.clear();
     recent_events.clear();
     next_proposal_id = 1;
     next_obligation_id = 1;
+    next_war_alert_id = 1;
     for (size_t i = 0; i < nations.size(); ++i) {
         for (size_t j = i + 1; j < nations.size(); ++j) {
             DiploPair dp;
@@ -303,6 +305,10 @@ bool DiplomacyState::declare_war(GameState& state, NationId attacker, NationId t
     std::string msg = nation_name_safe(state, attacker) + " объявила войну " + nation_name_safe(state, target);
     push_event(msg);
     state.push_history(HistoryCategory::War, attacker, msg);
+    war_alerts.push_back({next_war_alert_id++, attacker, target, 45.0f, 45.0f});
+    if (war_alerts.size() > 16) {
+        war_alerts.erase(war_alerts.begin());
+    }
     return true;
 }
 
@@ -1173,6 +1179,21 @@ void DiplomacyState::tick(GameState& state, float dt) {
     for (auto [att, def] : expired_ultimatums) {
         declare_war(state, att, def);
     }
+
+    // Tick and prune war declaration alerts
+    for (auto& wa : war_alerts) {
+        wa.time_remaining = std::max(0.0f, wa.time_remaining - dt);
+    }
+    war_alerts.erase(
+        std::remove_if(war_alerts.begin(), war_alerts.end(),
+                       [&](const WarAlert& wa) {
+                           if (wa.time_remaining <= 0.0f) return true;
+                           const Nation* na = state.find_nation(wa.aggressor);
+                           const Nation* nd = state.find_nation(wa.defender);
+                           if (!na || !nd || !na->alive || !nd->alive) return true;
+                           return !are_at_war(wa.aggressor, wa.defender);
+                       }),
+        war_alerts.end());
 
     // Tick active resource delivery obligations (auto-fulfill once channel + funds exist, else breach!)
     std::vector<ResourceObligation> breached;

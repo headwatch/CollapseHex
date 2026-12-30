@@ -343,4 +343,27 @@ void draw_editor_icon(UiGlassRenderer& ui, EditorIcon icon, const Rect& box,
     }
 }
 
+void draw_war_alert_icon(UiGlassRenderer& ui, const Rect& box, const Color4& color, float alpha) {
+    float s = std::min(box.w, box.h);
+    float ox = box.x + (box.w - s) * 0.5f;
+    float oy = box.y + (box.h - s) * 0.5f;
+    auto pt = [&](float nx, float ny) -> Vec2 { return {ox + nx * s, oy + ny * s}; };
+    Color4 c = color.with_alpha(alpha);
+    Color4 cs = color.with_alpha(alpha * 0.85f);
+    float sw = std::max(1.2f, s * 0.095f);
+
+    // Crossed blades
+    ui.draw_capsule_aa(pt(0.22f, 0.78f), pt(0.76f, 0.22f), sw, c);
+    ui.draw_capsule_aa(pt(0.78f, 0.78f), pt(0.24f, 0.22f), sw, c);
+    // Blade tips
+    ui.draw_triangle_aa(pt(0.76f, 0.22f), pt(0.86f, 0.14f), pt(0.68f, 0.18f), c);
+    ui.draw_triangle_aa(pt(0.24f, 0.22f), pt(0.14f, 0.14f), pt(0.32f, 0.18f), c);
+    // Crossguards
+    ui.draw_capsule_aa(pt(0.23f, 0.57f), pt(0.43f, 0.77f), sw * 0.85f, cs);
+    ui.draw_capsule_aa(pt(0.77f, 0.57f), pt(0.57f, 0.77f), sw * 0.85f, cs);
+    // Pommels
+    ui.draw_circle(pt(0.18f, 0.82f), sw * 0.9f, c);
+    ui.draw_circle(pt(0.82f, 0.82f), sw * 0.9f, c);
+}
+
 } // namespace ch

@@ -35,6 +35,9 @@ struct WorldRenderInput {
     bool in_lobby = false;
     bool in_editor = false;
     bool show_miniatures = true;
+    uint8_t recruit_overlay_mode = 0; // 0 = off, 1 = light, 2 = heavy
+    std::vector<TileId> nuke_preview_tiles;
+    Color4 nuke_preview_color{0.98f, 0.45f, 0.09f, 1.0f};
     std::vector<TileId> editor_brush_preview;
     const TextureStore* textures = nullptr;
     const mods::ModUiTheme* theme = nullptr;
@@ -43,6 +46,13 @@ struct WorldRenderInput {
 
 struct DivBadgeHit {
     DivisionId div_id = 0;
+    TileId tile = kInvalidTile;
+    Rect rect;
+    bool friendly = false;
+};
+
+struct ShipBadgeHit {
+    NavalUnitId ship_id = 0;
     TileId tile = kInvalidTile;
     Rect rect;
     bool friendly = false;
@@ -81,10 +91,12 @@ public:
 
     GLuint blurred_scene_tex() const { return blur_b_.color_tex; }
     const std::vector<DivBadgeHit>& last_div_hits() const { return last_div_hits_; }
+    const std::vector<ShipBadgeHit>& last_ship_hits() const { return last_ship_hits_; }
     const std::vector<ClusterBadgeHit>& last_cluster_hits() const { return last_cluster_hits_; }
 
 private:
     std::vector<DivBadgeHit> last_div_hits_;
+    std::vector<ShipBadgeHit> last_ship_hits_;
     std::vector<ClusterBadgeHit> last_cluster_hits_;
     struct StaticVert {
         float sx, sy, sz;

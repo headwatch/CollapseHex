@@ -626,6 +626,110 @@ void write_full_state(ByteWriter& w, const GameState& st) {
         w.str(v.substr(0, 512));
         ++kv_written;
     }
+
+    // Schema v15+: sparse per-tile recruitment pool/queues & war declaration alerts
+    std::vector<TileId> rec_tiles;
+    for (const auto& t : st.tiles) {
+        if (t.recruit_pool < kTileRecruitPoolMax - 0.01f ||
+            t.recruit_queue_light > 0 || t.recruit_queue_heavy > 0 || t.recruit_active_type != 0) {
+            rec_tiles.push_back(t.id);
+        }
+    }
+    w.u32(static_cast<uint32_t>(rec_tiles.size()));
+    for (TileId tid : rec_tiles) {
+        const auto& t = st.tiles[static_cast<size_t>(tid)];
+        w.i32(tid);
+        w.f32(t.recruit_pool);
+        w.u8(t.recruit_queue_light);
+        w.u8(t.recruit_queue_heavy);
+        w.u8(t.recruit_active_type);
+        w.f32(t.recruit_timer);
+    }
+    w.u32(st.diplomacy.next_war_alert_id);
+    uint8_t wa_cnt = static_cast<uint8_t>(std::min<size_t>(st.diplomacy.war_alerts.size(), 32));
+    w.u8(wa_cnt);
+    for (uint8_t i = 0; i < wa_cnt; ++i) {
+        const auto& wa = st.diplomacy.war_alerts[i];
+        w.u32(wa.id);
+        w.u16(wa.aggressor);
+        w.u16(wa.defender);
+        w.f32(wa.time_remaining);
+        w.f32(wa.total_time);
+    }
+}
+
+uint64_t compute_world_sync_hash(const GameState& st) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            h ^= (v >> (i * 8)) & 0xFFULL;
+            h *= 1099511628211ULL;
+        }
+    };
+    auto mix_str = [&](const std::string& s) {
+        mix_u64(static_cast<uint64_t>(s.size()));
+        for (unsigned char c : s) {
+            h ^= static_cast<uint64_t>(c);
+            h *= 1099511628211ULL;
+        }
+    };
+    mix_u64(static_cast<uint64_t>(st.freq_n));
+    mix_u64(st.seed);
+    mix_u64(static_cast<uint64_t>(st.tiles.size()));
+    mix_u64(st.scenario_meta.is_scenario ? 1ULL : 0ULL);
+    mix_str(st.scenario_meta.name);
+    for (const auto& t : st.tiles) {
+        mix_u64(static_cast<uint64_t>(static_cast<uint32_t>(t.id)));
+        mix_u64(static_cast<uint64_t>(t.biome));
+        mix_u64(static_cast<uint64_t>(t.deposit));
+        mix_u64(t.is_coastal ? 1ULL : 0ULL);
+        mix_u64(static_cast<uint64_t>(t.owner));
+        mix_u64(static_cast<uint64_t>(static_cast<int32_t>(t.elevation * 1000.0f)));
+        for (int s = 0; s < kMaxBuildingSlots; ++s) {
+            const auto& sl = t.slots[s];
+            mix_u64(static_cast<uint64_t>(sl.type));
+            mix_u64(sl.operational ? 1ULL : 0ULL);
+            mix_u64(static_cast<uint64_t>(sl.warhead_count));
+            mix_u64(static_cast<uint64_t>(sl.slot_owner));
+        }
+    }
+    mix_u64(static_cast<uint64_t>(st.nations.size()));
+    for (const auto& n : st.nations) {
+        mix_u64(static_cast<uint64_t>(n.id));
+        mix_u64(n.playable ? 1ULL : 0ULL);
+        mix_u64(n.alive ? 1ULL : 0ULL);
+        mix_u64(static_cast<uint64_t>(static_cast<uint32_t>(n.capital_tile)));
+        mix_u64(static_cast<uint64_t>(static_cast<int32_t>(n.start_metal * 10.0f)));
+        mix_u64(static_cast<uint64_t>(static_cast<int32_t>(n.start_energy * 10.0f)));
+        mix_u64(static_cast<uint64_t>(n.ai_personality));
+    }
+    mix_u64(static_cast<uint64_t>(st.divisions.size()));
+    for (const auto& d : st.divisions) {
+        mix_u64(static_cast<uint64_t>(d.owner));
+        mix_u64(static_cast<uint64_t>(static_cast<uint32_t>(d.tile)));
+        mix_u64(static_cast<uint64_t>(static_cast<int32_t>(d.light_count * 10.0f)));
+        mix_u64(static_cast<uint64_t>(static_cast<int32_t>(d.heavy_count * 10.0f)));
+    }
+    mix_u64(static_cast<uint64_t>(st.air_units.size()));
+    for (const auto& a : st.air_units) {
+        mix_u64(static_cast<uint64_t>(a.owner));
+        mix_u64(static_cast<uint64_t>(a.type));
+        mix_u64(static_cast<uint64_t>(static_cast<uint32_t>(a.home_tile)));
+    }
+    mix_u64(static_cast<uint64_t>(st.naval_units.size()));
+    for (const auto& s : st.naval_units) {
+        mix_u64(static_cast<uint64_t>(s.owner));
+        mix_u64(static_cast<uint64_t>(s.type));
+        mix_u64(static_cast<uint64_t>(static_cast<uint32_t>(s.current_tile)));
+    }
+    mix_u64(static_cast<uint64_t>(st.diplomacy.pairs.size()));
+    for (const auto& p : st.diplomacy.pairs) {
+        mix_u64(static_cast<uint64_t>(p.a));
+        mix_u64(static_cast<uint64_t>(p.b));
+        mix_u64(static_cast<uint64_t>(p.status));
+        mix_u64(static_cast<uint64_t>(static_cast<int32_t>(p.nap_timer)));
+    }
+    return h;
 }
 
 bool read_full_state(ByteReader& r, GameState& st, uint32_t schema_version) {
@@ -1326,6 +1430,40 @@ bool read_full_state(ByteReader& r, GameState& st, uint32_t schema_version) {
             if (!k.empty()) tmp.shared_mod_storage[k.substr(0, 64)] = v.substr(0, 512);
         }
         if (kv_cnt > 0) ++tmp.shared_storage_rev;
+    }
+
+    if (schema_version >= 15 && r.remaining() > 0) {
+        uint32_t rec_cnt = r.u32();
+        if (!r.ok() || rec_cnt > tc) return false;
+        for (uint32_t i = 0; i < rec_cnt; ++i) {
+            TileId tid = r.i32();
+            float pool = clamp_val(r.f32(), 0.0f, kTileRecruitPoolMax);
+            uint8_t ql = r.u8();
+            uint8_t qh = r.u8();
+            uint8_t at = r.u8();
+            float rtm = std::max(0.0f, r.f32());
+            if (!r.ok()) return false;
+            if (tid >= 0 && tid < static_cast<TileId>(tmp.tiles.size())) {
+                auto& t = tmp.tiles[static_cast<size_t>(tid)];
+                t.recruit_pool = pool;
+                t.recruit_queue_light = std::min<uint8_t>(ql, 16);
+                t.recruit_queue_heavy = std::min<uint8_t>(qh, 16);
+                t.recruit_active_type = (at <= 2) ? at : 0;
+                t.recruit_timer = rtm;
+            }
+        }
+        tmp.diplomacy.next_war_alert_id = std::max<uint32_t>(1, r.u32());
+        uint8_t wa_cnt = r.u8();
+        if (!r.ok() || wa_cnt > 32) return false;
+        tmp.diplomacy.war_alerts.resize(wa_cnt);
+        for (uint8_t i = 0; i < wa_cnt; ++i) {
+            auto& wa = tmp.diplomacy.war_alerts[i];
+            wa.id = r.u32();
+            wa.aggressor = r.u16();
+            wa.defender = r.u16();
+            wa.time_remaining = std::max(0.0f, r.f32());
+            wa.total_time = std::max(1.0f, r.f32());
+        }
     }
 
     for (auto& sh : tmp.naval_units) {

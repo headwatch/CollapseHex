@@ -44,4 +44,7 @@ void draw_editor_icon(UiGlassRenderer& ui, EditorIcon icon, const Rect& box,
 // Minimal antialiased monochrome trash-can icon for building demolish buttons.
 void draw_trash_icon(UiGlassRenderer& ui, const Rect& box, const Color4& color, float alpha = 1.0f);
 
+// Antialiased crossed-swords war declaration alert icon.
+void draw_war_alert_icon(UiGlassRenderer& ui, const Rect& box, const Color4& color, float alpha = 1.0f);
+
 } // namespace ch

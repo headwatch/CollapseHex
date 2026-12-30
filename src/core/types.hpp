@@ -309,8 +309,8 @@ constexpr std::array<BuildingDef, kBuildingTypeCount> kBuildingDefs = {{
     {BuildingType::Mine,            "Mine",          "MN",  "Extracts raw ore (much higher on highlands)",                             48.0f,  4.5f,  1.8f, false, false},
     {BuildingType::Factory,         "Factory",       "FC",  "Refines raw ore into Metal",                                              72.0f,  5.5f,  3.6f, false, false},
     {BuildingType::Reactor,         "Reactor",       "RC",  "Generates Energy (+16/s)",                                                65.0f,  4.8f,  0.0f, false, false},
-    {BuildingType::MilitaryFactory, "Mil. Factory",  "MF",  "Produces heavy divisions",                                                125.0f, 7.0f,  4.8f, false, false},
-    {BuildingType::Barracks,        "Barracks",      "BK",  "Produces light divisions",                                                68.0f,  5.0f,  2.2f, false, false},
+    {BuildingType::MilitaryFactory, "Mil. Factory",  "MF",  "Opens heavy recruitment field (radius 2)",                                125.0f, 7.0f,  4.8f, false, false},
+    {BuildingType::Barracks,        "Barracks",      "BK",  "Opens light recruitment field (radius 2)",                                68.0f,  5.0f,  2.2f, false, false},
     {BuildingType::Wall,            "Wall",          "WL",  "Slows ALL movement and enemy capture",                                    55.0f,  4.8f,  0.8f, false, false},
     {BuildingType::Airport,         "Airport",       "AP",  "Up to 5 aircraft: fighter, cargo, transport",                             145.0f, 8.0f,  4.5f, false, false},
     {BuildingType::Seaport,         "Seaport",       "SP",  "Up to 5 ships (coastal): combat, cargo, land",                            135.0f, 7.5f,  4.0f, true,  false},
@@ -345,8 +345,8 @@ inline const char* building_desc_tr(BuildingType t) {
         case BuildingType::Mine:            return tr("Extracts raw ore (much higher on highlands)", "Добывает сырьё (на горах значительно больше)");
         case BuildingType::Factory:         return tr("Refines raw ore into Metal", "Перерабатывает сырьё в Металл");
         case BuildingType::Reactor:         return tr("Generates Energy (+16/s)", "Производит Энергию (+16/с)");
-        case BuildingType::MilitaryFactory: return tr("Produces heavy divisions", "Производит тяжёлые дивизии");
-        case BuildingType::Barracks:        return tr("Produces light divisions", "Производит лёгкие дивизии");
+        case BuildingType::MilitaryFactory: return tr("Opens heavy recruitment field (radius 2)", "Открывает набор тяжёлых войск (радиус 2)");
+        case BuildingType::Barracks:        return tr("Opens light recruitment field (radius 2)", "Открывает набор лёгких войск (радиус 2)");
         case BuildingType::Wall:            return tr("Slows ALL movement and enemy capture", "Замедляет вход/выход ВСЕХ и захват врагом");
         case BuildingType::Airport:         return tr("Up to 5 aircraft: fighter, cargo, transport", "До 5 самолётов: бой, груз и десант");
         case BuildingType::Seaport:         return tr("Up to 5 ships (coastal): combat, cargo, land", "До 5 кораблей (побережье): бой, груз, десант");
@@ -426,6 +426,11 @@ constexpr float kLightDivBuildTime = 7.0f;
 constexpr float kHeavyDivBatch = 10.0f;
 constexpr float kHeavyDivMetalCost = 92.0f;
 constexpr float kHeavyDivBuildTime = 10.5f;
+
+constexpr int kRecruitFieldRadius = 2;
+constexpr float kTileRecruitPoolMax = 32.0f;      // 2 full batches per hex; shared by light & heavy
+constexpr float kTileRecruitBatchDrain = 16.0f;   // equal drain for both light & heavy batches
+constexpr float kTileRecruitRegenPerSec = 0.70f;  // equal regen for both light & heavy
 
 constexpr float kLightEnergyUpkeep = 0.095f;
 constexpr float kHeavyEnergyUpkeep = 0.24f;

@@ -39,7 +39,9 @@ enum class MsgType : uint8_t {
     S2C_ModManifestList = 17,
     S2C_ModChunk = 18,
     C2S_ModNetMsg = 19,
-    S2C_ModNetMsg = 20
+    S2C_ModNetMsg = 20,
+    C2S_RequestLobbyWorld = 21,
+    C2S_WorldSynced = 22
 };
 
 struct LobbyParticipant {
@@ -49,6 +51,7 @@ struct LobbyParticipant {
     bool is_host = false;
     bool is_ready = false;
     bool is_spectator = false;
+    bool is_syncing_map = false;
 };
 
 struct LobbyNationInfo {
@@ -73,6 +76,8 @@ struct LobbyState {
     std::string host_status = "Настраивает игру";
     NationId assigned_nation = 1;
     uint32_t assigned_peer_id = 0;
+    uint64_t world_hash = 0;
+    uint32_t world_revision = 0;
     std::vector<LobbyNationInfo> nations;
     std::vector<LobbyParticipant> participants;
 };
@@ -108,7 +113,7 @@ inline void write_command(ByteWriter& w, const GameCommand& c) {
 
 inline bool read_command(ByteReader& r, GameCommand& c) {
     uint8_t raw_type = r.u8();
-    if (!r.ok() || raw_type < 1 || raw_type > 32) return false;
+    if (!r.ok() || raw_type < 1 || raw_type > 33) return false;
     c.type = static_cast<CommandType>(raw_type);
     c.tile = r.i32();
     c.target_tile = r.i32();
@@ -205,8 +210,10 @@ inline void write_lobby(ByteWriter& w, const LobbyState& ls) {
         w.u32(p.peer_id);
         w.str(p.name);
         w.u16(p.nation_id);
-        w.u8((p.is_host ? 1 : 0) | (p.is_ready ? 2 : 0) | (p.is_spectator ? 4 : 0));
+        w.u8((p.is_host ? 1 : 0) | (p.is_ready ? 2 : 0) | (p.is_spectator ? 4 : 0) | (p.is_syncing_map ? 8 : 0));
     }
+    w.u64(ls.world_hash);
+    w.u32(ls.world_revision);
 }
 
 inline bool read_lobby(ByteReader& r, LobbyState& ls) {
@@ -268,6 +275,14 @@ inline bool read_lobby(ByteReader& r, LobbyState& ls) {
         ls.participants[i].is_host = (pf & 1) != 0;
         ls.participants[i].is_ready = (pf & 2) != 0;
         ls.participants[i].is_spectator = (pf & 4) != 0;
+        ls.participants[i].is_syncing_map = (pf & 8) != 0;
+    }
+    if (r.remaining() >= 12) {
+        ls.world_hash = r.u64();
+        ls.world_revision = r.u32();
+    } else {
+        ls.world_hash = 0;
+        ls.world_revision = 0;
     }
     return r.ok();
 }
@@ -642,6 +657,37 @@ inline void write_snapshot(ByteWriter& w, const GameState& st) {
         w.str(k.substr(0, 64));
         w.str(v.substr(0, 512));
         ++kv_written;
+    }
+
+    // Schema v15 snapshot tail: sparse per-tile recruitment pool/queues & war alerts
+    std::vector<TileId> rec_tiles;
+    for (const auto& t : st.tiles) {
+        if (t.recruit_pool < kTileRecruitPoolMax - 0.01f ||
+            t.recruit_queue_light > 0 || t.recruit_queue_heavy > 0 || t.recruit_active_type != 0) {
+            rec_tiles.push_back(t.id);
+        }
+    }
+    uint32_t rec_cnt = static_cast<uint32_t>(std::min<size_t>(rec_tiles.size(), 4000));
+    w.u32(rec_cnt);
+    for (uint32_t i = 0; i < rec_cnt; ++i) {
+        const auto& t = st.tiles[static_cast<size_t>(rec_tiles[i])];
+        w.i32(t.id);
+        w.f32(t.recruit_pool);
+        w.u8(t.recruit_queue_light);
+        w.u8(t.recruit_queue_heavy);
+        w.u8(t.recruit_active_type);
+        w.f32(t.recruit_timer);
+    }
+    w.u32(st.diplomacy.next_war_alert_id);
+    uint8_t wa_cnt = static_cast<uint8_t>(std::min<size_t>(st.diplomacy.war_alerts.size(), 32));
+    w.u8(wa_cnt);
+    for (uint8_t i = 0; i < wa_cnt; ++i) {
+        const auto& wa = st.diplomacy.war_alerts[i];
+        w.u32(wa.id);
+        w.u16(wa.aggressor);
+        w.u16(wa.defender);
+        w.f32(wa.time_remaining);
+        w.f32(wa.total_time);
     }
 }
 
@@ -1070,6 +1116,46 @@ inline bool read_snapshot(ByteReader& r, GameState& st) {
             if (!k.empty()) st.shared_mod_storage[k.substr(0, 64)] = v.substr(0, 512);
         }
         st.shared_storage_rev = rev;
+    }
+    if (r.remaining() > 0) {
+        for (auto& t : st.tiles) {
+            t.recruit_pool = kTileRecruitPoolMax;
+            t.recruit_queue_light = 0;
+            t.recruit_queue_heavy = 0;
+            t.recruit_active_type = 0;
+            t.recruit_timer = 0.0f;
+        }
+        uint32_t rec_cnt = r.u32();
+        if (!r.ok() || rec_cnt > 4000) return false;
+        for (uint32_t i = 0; i < rec_cnt; ++i) {
+            TileId tid = r.i32();
+            float pool = clamp_val(r.f32(), 0.0f, kTileRecruitPoolMax);
+            uint8_t ql = r.u8();
+            uint8_t qh = r.u8();
+            uint8_t at = r.u8();
+            float rtm = std::max(0.0f, r.f32());
+            if (!r.ok()) return false;
+            if (tid >= 0 && tid < static_cast<TileId>(st.tiles.size())) {
+                auto& t = st.tiles[static_cast<size_t>(tid)];
+                t.recruit_pool = pool;
+                t.recruit_queue_light = std::min<uint8_t>(ql, 16);
+                t.recruit_queue_heavy = std::min<uint8_t>(qh, 16);
+                t.recruit_active_type = (at <= 2) ? at : 0;
+                t.recruit_timer = rtm;
+            }
+        }
+        st.diplomacy.next_war_alert_id = std::max<uint32_t>(1, r.u32());
+        uint8_t wa_cnt = r.u8();
+        if (!r.ok() || wa_cnt > 32) return false;
+        st.diplomacy.war_alerts.resize(wa_cnt);
+        for (uint8_t i = 0; i < wa_cnt; ++i) {
+            auto& wa = st.diplomacy.war_alerts[i];
+            wa.id = r.u32();
+            wa.aggressor = r.u16();
+            wa.defender = r.u16();
+            wa.time_remaining = std::max(0.0f, r.f32());
+            wa.total_time = std::max(1.0f, r.f32());
+        }
     }
     st.sanitize_divisions();
     return r.ok();

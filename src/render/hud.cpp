@@ -268,6 +268,96 @@ bool HudRenderer::render(const GameState& state, HudState& hud,
             else if (hud.targeting == TargetingMode::NavalMove)
                 msg = tr("FLEET: RMB water/coast | Esc cancel", "ФЛОТ: ПКМ по воде/побережью | Esc отмена");
             font.draw_text_centered(msg, banner.x + banner.w * 0.5f, banner.y + 19, 11, Color4::from_hex(0x9A3412), true);
+        } else if (hud.recruit_mode != RecruitMode::None && !hud.is_spectator) {
+            bool is_heavy = (hud.recruit_mode == RecruitMode::Heavy);
+            Color4 accent = is_heavy ? Color4::from_hex(0xD97706) : Color4::from_hex(0x0284C7);
+            int ready_hexes = 0;
+            int field_hexes = 0;
+            for (const auto& t : state.tiles) {
+                if (t.biome == Biome::Water || t.owner != hud.player_nation) continue;
+                if (count_recruit_buildings_in_range(state, t.id, hud.player_nation, is_heavy) > 0) {
+                    ++field_hexes;
+                    if (check_recruit_on_tile(state, t.id, hud.player_nation, is_heavy) == RecruitBlockReason::Ok) {
+                        ++ready_hexes;
+                    }
+                }
+            }
+            Rect tb{std::max(16.0f, view_w * 0.5f - 290.0f), 62.0f, std::min(580.0f, view_w - 32.0f), 62.0f};
+            blocked_rects_.push_back(tb);
+            ui.draw_glass_panel(tb, 14.0f, {0.97f, 0.99f, 1.0f, 0.92f}, accent.with_alpha(0.75f), 0.16f);
+            float lbtn_w = 112.0f;
+            char lbl_l[48], lbl_h[48];
+            std::snprintf(lbl_l, sizeof(lbl_l), tr("Light (%.0fM)", "Лёгкие (%.0fМ)"), state.effective_metal_cost(kLightDivMetalCost));
+            std::snprintf(lbl_h, sizeof(lbl_h), tr("Heavy (%.0fM)", "Тяжёлые (%.0fМ)"), state.effective_metal_cost(kHeavyDivMetalCost));
+            if (ui.draw_button(font, {tb.x + 12.0f, tb.y + 8.0f, lbtn_w, 24.0f}, lbl_l, mouse, clicked,
+                               !is_heavy, true, Color4::from_hex(0x0284C7), 10)) {
+                out_action.set_recruit_mode = 2;
+            }
+            if (ui.draw_button(font, {tb.x + 130.0f, tb.y + 8.0f, lbtn_w, 24.0f}, lbl_h, mouse, clicked,
+                               is_heavy, true, Color4::from_hex(0xD97706), 10)) {
+                out_action.set_recruit_mode = 3;
+            }
+            char cbuf[64];
+            std::snprintf(cbuf, sizeof(cbuf), tr("Ready: %d / %d hexes", "Доступно: %d / %d гексов"), ready_hexes, field_hexes);
+            font.draw_text(cbuf, tb.x + 256.0f, tb.y + 13.0f, 10, Color4::from_hex(0x0F172A), true);
+            if (ui.draw_button(font, {tb.x + tb.w - 86.0f, tb.y + 8.0f, 74.0f, 24.0f}, tr("Exit [R]", "Выход [R]"),
+                               mouse, clicked, false, true, Color4::from_hex(0x64748B), 9)) {
+                out_action.set_recruit_mode = 1;
+            }
+            font.draw_text(tr("LMB glowing hex: recruit batch (-16 manpower, shared pool) | Q: switch | RMB/Esc: exit",
+                              "ЛКМ по светлому гексу: нанять (-16 сил, общий пул) • Q: тип • ПКМ/Esc: выход"),
+                           tb.x + 12.0f, tb.y + 39.0f, 9, Color4::from_hex(0x475569));
+
+            if (!hits_ui(mouse) && hud.hovered_tile_last >= 0 &&
+                hud.hovered_tile_last < static_cast<TileId>(state.tiles.size())) {
+                const auto& ht = state.tiles[static_cast<size_t>(hud.hovered_tile_last)];
+                if (ht.biome != Biome::Water && ht.owner == hud.player_nation) {
+                    int bcnt = 0;
+                    RecruitBlockReason br = check_recruit_on_tile(state, ht.id, hud.player_nation, is_heavy, &bcnt);
+                    hud.has_tooltip = true;
+                    hud.tooltip_anchor = {mouse.x - 6.0f, mouse.y - 6.0f, 12.0f, 12.0f};
+                    char tt[64];
+                    std::snprintf(tt, sizeof(tt), tr("Hex #%d — Recruit %s", "Гекс #%d — Набор (%s)"),
+                                  ht.id, is_heavy ? tr("Heavy", "Тяж.") : tr("Light", "Лёгк."));
+                    hud.tooltip_title = tt;
+                    char tc[96];
+                    float spd = recruit_speed_mult(bcnt);
+                    std::snprintf(tc, sizeof(tc), tr("Pool: %.0f/%.0f | Buildings: %d (x%.2f)",
+                                                     "Пул сил: %.0f/%.0f • Зданий: %d (x%.2f)"),
+                                  std::floor(ht.recruit_pool), kTileRecruitPoolMax, bcnt, spd);
+                    hud.tooltip_cost = tc;
+                    float cost = state.effective_metal_cost(is_heavy ? kHeavyDivMetalCost : kLightDivMetalCost);
+                    char td[96];
+                    std::snprintf(td, sizeof(td), tr("Cost: %.0fM + 16 manpower (shared light/heavy pool)",
+                                                     "Цена: %.0fМ + 16 сил (общий пул лёгк./тяж.)"), cost);
+                    hud.tooltip_desc = td;
+                    switch (br) {
+                        case RecruitBlockReason::Ok: hud.tooltip_reason.clear(); break;
+                        case RecruitBlockReason::NoBuildingInRange:
+                            hud.tooltip_reason = is_heavy ? tr("No Mil. Factory within radius 2", "Нет Воен. завода в радиусе 2")
+                                                          : tr("No Barracks within radius 2", "Нет Казармы в радиусе 2");
+                            break;
+                        case RecruitBlockReason::LowManpower:
+                            hud.tooltip_reason = tr("Hex manpower depleted (<16) — regenerating", "Пул сил исчерпан (<16) — восполняется");
+                            break;
+                        case RecruitBlockReason::Stabilizing:
+                            hud.tooltip_reason = tr("Hex is stabilizing", "Гекс на КД стабилизации");
+                            break;
+                        case RecruitBlockReason::LowMetal:
+                            hud.tooltip_reason = tr("Not enough Metal in this region", "Недостаточно Металла в регионе");
+                            break;
+                        case RecruitBlockReason::QueueFull:
+                            hud.tooltip_reason = tr("Hex recruitment queue is full", "Очередь набора переполнена");
+                            break;
+                        case RecruitBlockReason::Disabled:
+                            hud.tooltip_reason = tr("Disabled by session rules", "Отключено настройками сессии");
+                            break;
+                        default:
+                            hud.tooltip_reason = tr("Cannot recruit here", "Недоступно");
+                            break;
+                    }
+                }
+            }
         }
 
         if (state.game_over) {
@@ -839,10 +929,17 @@ void HudRenderer::draw_lobby(const GameState& state, HudState& hud, WorldGenConf
                     font.draw_text(title, pr.x + 23, pr.y + 4, 10, Color4::from_hex(0x0F172A), true);
                     font.draw_text(nlbl, pr.x + 23, pr.y + 18, 9, Color4::from_hex(0x475569));
 
-                    const char* badge = p.is_spectator ? tr("[SPEC]", "[НАБЛ.]") : (p.is_ready ? tr("[READY]", "[ГОТОВ]") : tr("[WAIT]", "[ОЖИДАНИЕ]"));
-                    Color4 bc = p.is_spectator ? Color4::from_hex(0xB45309)
-                              : (p.is_ready ? Color4::from_hex(0x059669) : Color4::from_hex(0x64748B));
-                    font.draw_text_right(badge, pr.x + pr.w - 8, pr.y + 8, 9, bc, true);
+                    if (p.is_syncing_map) {
+                        float ang = static_cast<float>(SDL_GetTicks()) * 0.006f;
+                        ui.draw_arc_aa({pr.x + pr.w - 60.0f, pr.y + 14.0f}, 5.5f, 1.8f, 0.0f, kTwoPi, Color4::from_hex(0xCBD5E1, 0.8f));
+                        ui.draw_arc_aa({pr.x + pr.w - 60.0f, pr.y + 14.0f}, 5.5f, 1.8f, ang, ang + kPi * 1.2f, Color4::from_hex(0x0284C7));
+                        font.draw_text_right(tr("Sync...", "Загр..."), pr.x + pr.w - 8, pr.y + 8, 9, Color4::from_hex(0x0284C7), true);
+                    } else {
+                        const char* badge = p.is_spectator ? tr("[SPEC]", "[НАБЛ.]") : (p.is_ready ? tr("[READY]", "[ГОТОВ]") : tr("[WAIT]", "[ОЖИДАНИЕ]"));
+                        Color4 bc = p.is_spectator ? Color4::from_hex(0xB45309)
+                                  : (p.is_ready ? Color4::from_hex(0x059669) : Color4::from_hex(0x64748B));
+                        font.draw_text_right(badge, pr.x + pr.w - 8, pr.y + 8, 9, bc, true);
+                    }
 
                     if (hud.lobby_tab == LobbyTab::HostLan && !p.is_host) {
                         float bw3 = (pr.w - 20.0f) / 3.0f;
@@ -1395,6 +1492,78 @@ void HudRenderer::draw_incoming_proposals(const GameState& state, HudState& hud,
     if (hud.is_spectator || hud.player_nation == kNeutralNation) return;
     float y = 62.0f;
     int shown = 0;
+
+    // War declaration alerts (against player OR against player's ally with Join War action)
+    for (auto it = state.diplomacy.war_alerts.rbegin(); it != state.diplomacy.war_alerts.rend(); ++it) {
+        if (shown >= 3) break;
+        const auto& wa = *it;
+        if (hud.dismissed_war_alerts.count(wa.id) > 0) continue;
+        bool against_me = (wa.defender == hud.player_nation);
+        bool against_ally = (!against_me && wa.aggressor != hud.player_nation &&
+                             state.diplomacy.are_allied(hud.player_nation, wa.defender) &&
+                             !state.diplomacy.are_at_war(hud.player_nation, wa.aggressor));
+        if (!against_me && !against_ally) continue;
+        ++shown;
+
+        const Nation* agg = state.find_nation(wa.aggressor);
+        const Nation* def = state.find_nation(wa.defender);
+        std::string agg_name = agg ? agg->name : ("#" + std::to_string(wa.aggressor));
+        std::string def_name = def ? def->name : ("#" + std::to_string(wa.defender));
+        Color4 agg_col = agg ? agg->color : Color4::from_hex(0xDC2626);
+
+        Rect card{view_w - 332.0f, y, 318.0f, 88.0f};
+        blocked_rects_.push_back(card);
+        ui.draw_glass_panel(card, 14.0f, {1.0f, 0.94f, 0.94f, 0.92f}, Color4::from_hex(0xDC2626, 0.82f), 0.16f);
+
+        // Distinctive red war emblem with vector crossed swords
+        ui.draw_circle({card.x + 22.0f, card.y + 24.0f}, 14.0f, Color4::from_hex(0xDC2626), {1.0f, 1.0f, 1.0f, 0.95f});
+        draw_war_alert_icon(ui, {card.x + 12.0f, card.y + 14.0f, 20.0f, 20.0f}, kIconMonoLight);
+
+        ui.draw_circle({card.x + 48.0f, card.y + 16.0f}, 5.0f, agg_col, {1.0f, 1.0f, 1.0f, 0.9f});
+        font.draw_text(against_me ? tr("WAR DECLARED!", "ОБЪЯВЛЕНА ВОЙНА!")
+                                  : tr("ALLY UNDER ATTACK!", "АТАКА НА СОЮЗНИКА!"),
+                       card.x + 58.0f, card.y + 8.0f, 10, Color4::from_hex(0x991B1B), true);
+        std::string body = against_me
+                         ? (agg_name + tr(" declared war on you!", " объявила вам войну!"))
+                         : (agg_name + tr(" vs ally ", " против союзника ") + def_name);
+        font.draw_text(body, card.x + 44.0f, card.y + 24.0f, 10, Color4::from_hex(0x0F172A), true);
+
+        ui.draw_progress_bar({card.x + 12.0f, card.y + 44.0f, card.w - 24.0f, 4.0f},
+                             clamp_val(wa.time_remaining / std::max(1.0f, wa.total_time), 0.0f, 1.0f),
+                             Color4::from_hex(0xDC2626));
+
+        if (against_ally) {
+            if (ui.draw_button(font, {card.x + 12.0f, card.y + 55.0f, 162.0f, 24.0f},
+                               tr("Join War (Support)", "Вступить в войну"), mouse, clicked, true, true,
+                               Color4::from_hex(0xDC2626), 10)) {
+                act.has_command = true;
+                act.cmd.type = CommandType::DeclareWar;
+                act.cmd.target_nation = wa.aggressor;
+                act.cmd.third_nation = wa.defender;
+                hud.dismissed_war_alerts.insert(wa.id);
+            }
+            if (ui.draw_button(font, {card.x + 182.0f, card.y + 55.0f, 124.0f, 24.0f},
+                               tr("Dismiss", "Скрыть"), mouse, clicked, false, true,
+                               Color4::from_hex(0x64748B), 10)) {
+                hud.dismissed_war_alerts.insert(wa.id);
+            }
+        } else {
+            if (ui.draw_button(font, {card.x + 12.0f, card.y + 55.0f, 142.0f, 24.0f},
+                               tr("Diplomacy", "Дипломатия"), mouse, clicked, false, true,
+                               Color4::from_hex(0x2563EB), 10)) {
+                act.open_diplo_nation = true;
+                act.open_diplo_nation_id = wa.aggressor;
+                hud.dismissed_war_alerts.insert(wa.id);
+            }
+            if (ui.draw_button(font, {card.x + 162.0f, card.y + 55.0f, 144.0f, 24.0f},
+                               tr("OK", "Понятно"), mouse, clicked, true, true,
+                               Color4::from_hex(0x475569), 10)) {
+                hud.dismissed_war_alerts.insert(wa.id);
+            }
+        }
+        y += 96.0f;
+    }
+
     for (const auto& pr : state.diplomacy.proposals) {
         if (pr.to != hud.player_nation) continue;
         if (shown >= 3) break;
@@ -1643,8 +1812,6 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
             if (has_my_slot || state.is_water_adjacent_to_nation(sel_tile->id, hud.player_nation)) {
                 sel_is_coastal_water = true;
                 local_z = state.find_adjacent_owned_zone(sel_tile->id, hud.player_nation);
-            } else {
-                sel_tile = nullptr;
             }
         }
     }
@@ -1792,28 +1959,28 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
                              penalized ? Color4::from_hex(0xDC2626) : Color4::from_hex(0x10B981));
         Rect pen_hit{lx + 2, iy + 41, left_w - 10, 30};
         if (penalized) {
-            int atk_pct = static_cast<int>(std::round(100.0f * stack_attack_efficiency(stack_val, pm) / stack_val));
+            int atk_pct = static_cast<int>(std::round(stack_attack_efficiency_mult(stack_val, pm) * 100.0f));
             int dmg_add = static_cast<int>(std::round((stack_defense_vulnerability(stack_val, pm) - 1.0f) * 100.0f));
-            float upk_m = stack_upkeep_energy_mult(stack_val, pm);
+            int cap_pct = static_cast<int>(std::round(stack_capture_speed_mult(stack_val, pm) * 100.0f));
             int spd_pct = static_cast<int>(std::round(stack_move_speed_mult(stack_val, pm) * 100.0f));
             char pbuf[128];
             std::snprintf(pbuf, sizeof(pbuf),
-                          tr("PENALTY: Atk %d%% | Dmg +%d%% | Upk ×%.1f | Spd %d%%",
-                             "ШТРАФ: Атк %d%% • Потери +%d%% • Э ×%.1f • Скор %d%%"),
-                          atk_pct, dmg_add, upk_m, spd_pct);
+                          tr("OVERSTACK: Atk %d%% | Dmg +%d%% | Cap %d%% | Spd %d%%",
+                             "ПЕРЕГРУЗ: Атк %d%% • Потери +%d%% • Захв %d%% • Скор %d%%"),
+                          atk_pct, dmg_add, cap_pct, spd_pct);
             font.draw_text(pbuf, lx + 4, iy + 55, 9, Color4::from_hex(0xDC2626), true);
             if (pen_hit.contains(mouse)) {
                 hud.has_tooltip = true; hud.tooltip_anchor = sbar;
-                hud.tooltip_title = tr("Hex Overstack Penalty (>60)", "Штраф скопления на гексе (>60)");
+                hud.tooltip_title = tr("Hex Overstack Debuff (>60, capped)", "Дебаф скопления на гексе (>60, с потолком)");
                 char cb[128];
-                std::snprintf(cb, sizeof(cb), tr("Hex size: %.0f / 60 | Multiplier: ×%.1f", "Размер на гексе: %.0f / 60 • Множ.: ×%.1f"),
-                              stack_val, pm);
+                std::snprintf(cb, sizeof(cb), tr("Hex size: %.0f / 60 | No extra Energy upkeep", "Размер на гексе: %.0f / 60 • Без доп. Энергии"),
+                              stack_val);
                 hud.tooltip_cost = cb;
                 char dbuf[192];
                 std::snprintf(dbuf, sizeof(dbuf),
-                              tr("Attack %d%%, incoming damage +%d%%, upkeep & move Energy ×%.1f, move speed %d%%. Split forces across adjacent hexes!",
-                                 "Атака %d%%, получаемые потери +%d%%, содержание и энергия хода ×%.1f, скорость %d%%. Разделите силы по соседним гексам!"),
-                              atk_pct, dmg_add, upk_m, spd_pct);
+                              tr("Attack %d%%, incoming damage +%d%%, capture speed %d%%, move speed %d%% (capped). Energy upkeep is unaffected.",
+                                 "Атака %d%%, получаемые потери +%d%%, захват %d%%, скорость %d%% (с потолком). Расход Энергии не увеличивается."),
+                              atk_pct, dmg_add, cap_pct, spd_pct);
                 hud.tooltip_desc = dbuf;
                 hud.tooltip_reason.clear();
             }
@@ -1920,6 +2087,14 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
         const NavalUnit* sel_ship = sel_ships.front();
         draw_naval_unit_icon(ui, sel_ship->type, {lx + 4, iy + 2, 32, 26}, kIconMonoDark);
         font.draw_text(naval_unit_name(sel_ship->type), lx + 42, iy + 4, 13, Color4::from_hex(0x0F172A), true);
+        if (sel_ship->current_tile >= 0) {
+            char wb[40];
+            std::snprintf(wb, sizeof(wb), tr("Water #%d (Hex)", "Вода #%d (Гекс)"), sel_ship->current_tile);
+            if (ui.draw_button(font, {lx + left_w - 208, iy + 2, 118, 22}, wb, mouse, clicked, false, true, Color4::from_hex(0x475569), 9)) {
+                hud.selected_tile = sel_ship->current_tile;
+                hud.inspect_tile_override = true;
+            }
+        }
         bool s_armed = (hud.disband_confirm_armed && hud.disband_confirm_timer > 0.0f);
         Rect sdbtn{lx + left_w - 86, iy + 2, 82, 22};
         if (ui.draw_button(font, sdbtn,
@@ -2060,6 +2235,14 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
         char hdr[96];
         std::snprintf(hdr, sizeof(hdr), "Выбрано кораблей: %zu", sel_ships.size());
         font.draw_text(hdr, lx + 4, iy + 2, 13, Color4::from_hex(0x0F172A), true);
+        if (sel_ships.front()->current_tile >= 0) {
+            char wb[40];
+            std::snprintf(wb, sizeof(wb), tr("Water #%d (Hex)", "Вода #%d (Гекс)"), sel_ships.front()->current_tile);
+            if (ui.draw_button(font, {lx + left_w - 208, iy, 118, 22}, wb, mouse, clicked, false, true, Color4::from_hex(0x475569), 9)) {
+                hud.selected_tile = sel_ships.front()->current_tile;
+                hud.inspect_tile_override = true;
+            }
+        }
         bool m_armed = (hud.disband_confirm_armed && hud.disband_confirm_timer > 0.0f);
         Rect mdbtn{lx + left_w - 86, iy, 82, 22};
         if (ui.draw_button(font, mdbtn,
@@ -2111,6 +2294,7 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
     } else if (sel_tile) {
         int tile_my_divs = 0;
         int tile_all_divs = 0;
+        int tile_my_ships = 0;
         float tile_my_eff = 0.0f;
         for (const auto& d : state.divisions) {
             if (!d.embarked && d.tile == sel_tile->id && !d.is_empty()) {
@@ -2121,7 +2305,23 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
                 }
             }
         }
+        if (sel_tile->biome == Biome::Water) {
+            for (const auto& sh : state.naval_units) {
+                if (sh.hp > 0.0f && sh.owner == hud.player_nation && sh.current_tile == sel_tile->id) {
+                    ++tile_my_ships;
+                }
+            }
+        }
         float right_edge = lx + left_w - 2.0f;
+        if (tile_my_ships > 0) {
+            char fpb[36];
+            std::snprintf(fpb, sizeof(fpb), tr("Fleet (%d)", "Флот (%d)"), tile_my_ships);
+            Rect fb{right_edge - 82.0f, iy - 2.0f, 82.0f, 20.0f};
+            if (ui.draw_button(font, fb, fpb, mouse, clicked, false, true, Color4::from_hex(0x0284C7), 9)) {
+                act.select_tile_ships = true;
+            }
+            right_edge -= 88.0f;
+        }
         if (tile_all_divs > 0) {
             Rect lb{right_edge - 50.0f, iy - 2.0f, 50.0f, 20.0f};
             char lbuf[24];
@@ -2145,19 +2345,19 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
                 act.select_tile_divisions = true;
             }
             if (over && db.contains(mouse)) {
-                int atk_pct = static_cast<int>(std::round(100.0f * stack_attack_efficiency(tile_my_eff, pm) / tile_my_eff));
+                int atk_pct = static_cast<int>(std::round(stack_attack_efficiency_mult(tile_my_eff, pm) * 100.0f));
                 int dmg_add = static_cast<int>(std::round((stack_defense_vulnerability(tile_my_eff, pm) - 1.0f) * 100.0f));
-                float upk_m = stack_upkeep_energy_mult(tile_my_eff, pm);
+                int cap_pct = static_cast<int>(std::round(stack_capture_speed_mult(tile_my_eff, pm) * 100.0f));
                 int spd_pct = static_cast<int>(std::round(stack_move_speed_mult(tile_my_eff, pm) * 100.0f));
                 hud.has_tooltip = true; hud.tooltip_anchor = db;
-                hud.tooltip_title = tr("Hex Overstack Penalty (>60)", "Штраф скопления на гексе (>60)");
+                hud.tooltip_title = tr("Hex Overstack Debuff (>60, capped)", "Дебаф скопления на гексе (>60, с потолком)");
                 char cb[96];
                 std::snprintf(cb, sizeof(cb), tr("Hex force size: %.0f / 60", "Сила на гексе: %.0f / 60"), tile_my_eff);
                 hud.tooltip_cost = cb;
                 char dbuf[160];
-                std::snprintf(dbuf, sizeof(dbuf), tr("Atk %d%% | Dmg +%d%% | Upk ×%.1f | Spd %d%%",
-                                                     "Атк %d%% • Потери +%d%% • Э ×%.1f • Скор %d%%"),
-                              atk_pct, dmg_add, upk_m, spd_pct);
+                std::snprintf(dbuf, sizeof(dbuf), tr("Atk %d%% | Dmg +%d%% | Cap %d%% | Spd %d%% (no E pen.)",
+                                                     "Атк %d%% • Потери +%d%% • Захв %d%% • Скор %d%% (без Э)"),
+                              atk_pct, dmg_add, cap_pct, spd_pct);
                 hud.tooltip_desc = dbuf;
                 hud.tooltip_reason.clear();
             }
@@ -2190,13 +2390,15 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
                 dep_str = std::string(" | ") + deposit_richness_short(sel_tile->deposit);
             }
             std::string own_part;
-            if (!sel_is_coastal_water && sel_tile->owner != hud.player_nation) {
+            if (sel_tile->biome != Biome::Water && sel_tile->owner != hud.player_nation) {
                 const auto* nat = state.find_nation(sel_tile->owner);
                 own_part = std::string(" | ") + (nat ? nat->name : std::string(tr("Neut.", "Нейтр.")));
             }
             char hbuf[160];
             if (sel_is_coastal_water) {
                 std::snprintf(hbuf, sizeof(hbuf), tr("#%d | Water (coast)", "#%d | Вода (у берега)"), sel_tile->id);
+            } else if (sel_tile->biome == Biome::Water) {
+                std::snprintf(hbuf, sizeof(hbuf), tr("#%d | Ocean", "#%d | Океан"), sel_tile->id);
             } else {
                 std::snprintf(hbuf, sizeof(hbuf), "#%d | %s%s%s%s",
                               sel_tile->id, biome_name(sel_tile->biome),
@@ -2247,21 +2449,42 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
             } else if (sel_tile->owner == hud.player_nation && sl.operational &&
                        (sl.type == BuildingType::Barracks || sl.type == BuildingType::MilitaryFactory)) {
                 bool is_bar = (sl.type == BuildingType::Barracks);
+                bool is_heavy = !is_bar;
+                int bcnt = 0;
+                RecruitBlockReason br = check_recruit_on_tile(state, sel_tile->id, hud.player_nation, is_heavy, &bcnt);
+                bool can_rec = (br == RecruitBlockReason::Ok);
                 float dcost = state.effective_metal_cost(is_bar ? kLightDivMetalCost : kHeavyDivMetalCost);
                 char blbl[32];
-                std::snprintf(blbl, sizeof(blbl), is_bar ? tr("+Lt %.0fM", "+Лёгк %.0fМ") : tr("+Hv %.0fM", "+Тяж %.0fМ"), dcost);
-                if (ui.draw_button(font, {sr.x + 6, sr.y + 46, sr.w - 12, 21}, blbl,
-                                   mouse, clicked, true,
-                                   local_z && local_z->metal >= dcost,
-                                   Color4::from_hex(0x2563EB), 9)) {
+                std::snprintf(blbl, sizeof(blbl), is_bar ? tr("+16L %.0fM", "+16Л %.0fМ") : tr("+10H %.0fM", "+10Т %.0fМ"), dcost);
+                Rect rbtn{sr.x + 6, sr.y + 42, sr.w - 12, 20};
+                if (ui.draw_button(font, rbtn, blbl, mouse, clicked, can_rec, can_rec,
+                                   is_heavy ? Color4::from_hex(0xD97706) : Color4::from_hex(0x2563EB), 8)) {
                     act.has_command = true;
-                    act.cmd.type = CommandType::ProduceDivision;
+                    act.cmd.type = CommandType::RecruitDivision;
                     act.cmd.tile = sel_tile->id;
-                    act.cmd.slot = s;
+                    act.cmd.sub_type = is_heavy ? 1 : 0;
                 }
-                char qb[24];
-                std::snprintf(qb, sizeof(qb), tr("Queue: %d", "Очер: %d"), sl.queue_count);
-                font.draw_text(qb, sr.x + 8, sr.y + 71, 9, Color4::from_hex(0x475569));
+                if (rbtn.contains(mouse)) {
+                    hud.has_tooltip = true; hud.tooltip_anchor = rbtn;
+                    hud.tooltip_title = is_heavy ? tr("Recruit Heavy Here", "Нанять тяжёлых здесь") : tr("Recruit Light Here", "Нанять лёгких здесь");
+                    char cb[96];
+                    std::snprintf(cb, sizeof(cb), tr("Pool: %.0f/%.0f | Speed: x%.2f (%d)", "Пул: %.0f/%.0f • Скор.: x%.2f (%d)"),
+                                  std::floor(sel_tile->recruit_pool), kTileRecruitPoolMax, recruit_speed_mult(bcnt), bcnt);
+                    hud.tooltip_cost = cb;
+                    hud.tooltip_desc = tr("Drains 16 manpower from this hex's shared pool. Use [R] for radius-2 field!",
+                                          "Тратит 16 сил из общего пула гекса. Жмите [R] для поля радиуса 2!");
+                    hud.tooltip_reason = can_rec ? "" : (br == RecruitBlockReason::LowManpower ? tr("Need 16 manpower", "Нужно 16 сил") : tr("Low Metal or busy", "Мало Металла или занято"));
+                }
+                if (ui.draw_button(font, {sr.x + 6, sr.y + 64, sr.w - 12, 18}, tr("Field [R]", "Поле [R]"),
+                                   mouse, clicked,
+                                   hud.recruit_mode == (is_heavy ? RecruitMode::Heavy : RecruitMode::Light),
+                                   true, Color4::from_hex(0x0EA5E9), 8)) {
+                    act.set_recruit_mode = is_heavy ? 3 : 2;
+                }
+                char qb[40];
+                std::snprintf(qb, sizeof(qb), tr("Pool %.0f/%.0f", "Пул %.0f/%.0f"),
+                              std::floor(sel_tile->recruit_pool), kTileRecruitPoolMax);
+                font.draw_text(qb, sr.x + 8, sr.y + 83, 8, Color4::from_hex(0x475569));
             } else if (sel_tile->owner == hud.player_nation && sl.operational && sl.type == BuildingType::MissileSilo) {
                 float wcost = state.effective_metal_cost(kWarheadMetalCost);
                 char wb[48];
@@ -2866,17 +3089,21 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
         if (pr.to == hud.player_nation) ++incoming_cnt;
     }
 
+    float hw = (right_w - 6.0f) * 0.5f;
     float bh = 32.0f;
     char dlabel[48];
-    if (incoming_cnt > 0) std::snprintf(dlabel, sizeof(dlabel), tr("Diplomacy [F2] (%d)", "Дипломатия [F2] (%d)"), incoming_cnt);
-    else std::snprintf(dlabel, sizeof(dlabel), "%s", tr("Diplomacy [F2]", "Дипломатия [F2]"));
-    if (ui.draw_button(font, {rx, iy + 2, right_w, bh}, dlabel, mouse, clicked,
+    if (incoming_cnt > 0) std::snprintf(dlabel, sizeof(dlabel), tr("Diplo [F2] (%d)", "Дипл. [F2] (%d)"), incoming_cnt);
+    else std::snprintf(dlabel, sizeof(dlabel), "%s", tr("Diplo [F2]", "Дипл. [F2]"));
+    if (ui.draw_button(font, {rx, iy + 2, hw, bh}, dlabel, mouse, clicked,
                        hud.show_diplomacy || incoming_cnt > 0, true,
-                       incoming_cnt > 0 ? Color4::from_hex(0xF59E0B) : Color4::from_hex(0x2563EB), 11)) {
+                       incoming_cnt > 0 ? Color4::from_hex(0xF59E0B) : Color4::from_hex(0x2563EB), 10)) {
         act.toggle_diplomacy = true;
     }
+    if (ui.draw_button(font, {rx + hw + 6, iy + 2, hw, bh}, tr("Recruit [R]", "Набор [R]"), mouse, clicked,
+                       hud.recruit_mode != RecruitMode::None, true, Color4::from_hex(0x0284C7), 10)) {
+        act.toggle_recruit_mode = true;
+    }
 
-    float hw = (right_w - 6.0f) * 0.5f;
     if (ui.draw_button(font, {rx, iy + 40, hw, bh}, tr("Stats [F1]", "Стат. [F1]"), mouse, clicked, hud.show_stats, true, Color4::from_hex(0x0EA5E9), 10)) {
         act.toggle_stats = true;
     }

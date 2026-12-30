@@ -11,6 +11,72 @@
 
 namespace ch {
 
+namespace {
+
+bool enqueue_tile_recruit(GameState& state, TileId tid, NationId issuer, bool is_heavy) {
+    if (check_recruit_on_tile(state, tid, issuer, is_heavy) != RecruitBlockReason::Ok) return false;
+    TileState& tile = state.tiles[static_cast<size_t>(tid)];
+    auto* z = state.find_zone(tile.zone_id);
+    if (!z) return false;
+    float cost = state.effective_metal_cost(is_heavy ? kHeavyDivMetalCost : kLightDivMetalCost);
+    if (z->metal < cost) return false;
+    z->metal -= cost;
+    tile.recruit_pool = std::max(0.0f, tile.recruit_pool - kTileRecruitBatchDrain);
+    if (is_heavy) tile.recruit_queue_heavy = static_cast<uint8_t>(tile.recruit_queue_heavy + 1);
+    else tile.recruit_queue_light = static_cast<uint8_t>(tile.recruit_queue_light + 1);
+    if (tile.recruit_active_type == 0) {
+        tile.recruit_active_type = is_heavy ? 2 : 1;
+        tile.recruit_timer = 0.0f;
+    }
+    return true;
+}
+
+TileId pick_best_recruit_tile_in_range(const GameState& state, TileId origin_tile, NationId owner, bool is_heavy,
+                                       bool allow_busy_queue = false) {
+    if (origin_tile < 0 || origin_tile >= static_cast<TileId>(state.tiles.size())) return kInvalidTile;
+    const TileState& origin = state.tiles[static_cast<size_t>(origin_tile)];
+    struct Node { TileId id; int dist; };
+    Node queue[64];
+    int head = 0, tail = 0;
+    TileId visited[64];
+    int vis_count = 0;
+    queue[tail++] = {origin_tile, 0};
+    visited[vis_count++] = origin_tile;
+
+    TileId best = kInvalidTile;
+    float best_score = -1e9f;
+    while (head < tail) {
+        Node cur = queue[head++];
+        const TileState& ct = state.tiles[static_cast<size_t>(cur.id)];
+        if (ct.biome != Biome::Water && ct.owner == owner && ct.zone_id == origin.zone_id) {
+            int qtot = static_cast<int>(ct.recruit_queue_light) + static_cast<int>(ct.recruit_queue_heavy);
+            if ((allow_busy_queue || qtot == 0) &&
+                check_recruit_on_tile(state, ct.id, owner, is_heavy) == RecruitBlockReason::Ok) {
+                float score = ct.recruit_pool * 2.0f - static_cast<float>(qtot) * 20.0f -
+                              static_cast<float>(cur.dist) * 0.5f;
+                if (score > best_score) {
+                    best_score = score;
+                    best = ct.id;
+                }
+            }
+        }
+        if (cur.dist >= kRecruitFieldRadius) continue;
+        for (TileId nb : ct.neighbors) {
+            if (nb < 0 || nb >= static_cast<TileId>(state.tiles.size())) continue;
+            bool seen = false;
+            for (int i = 0; i < vis_count; ++i) {
+                if (visited[i] == nb) { seen = true; break; }
+            }
+            if (seen || vis_count >= 64 || tail >= 64) continue;
+            visited[vis_count++] = nb;
+            queue[tail++] = {nb, cur.dist + 1};
+        }
+    }
+    return best;
+}
+
+} // namespace
+
 void Simulation::init_from_world(const GeneratedWorld& world, NationId human_nation_id) {
     state_ = GameState{};
     state_.freq_n = world.mesh.freq_n;
@@ -592,22 +658,16 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             if (tile.owner != issuer) return false;
             auto& slot = tile.slots[cmd.slot];
             if (!slot.operational) return false;
-            float cost = 0.0f;
-            if (slot.type == BuildingType::Barracks) {
-                if (state_.rules.is_mechanic_disabled(MechanicFlag::DisableLightDivisions)) return false;
-                cost = state_.effective_metal_cost(kLightDivMetalCost);
-            } else if (slot.type == BuildingType::MilitaryFactory) {
-                if (state_.rules.is_mechanic_disabled(MechanicFlag::DisableHeavyDivisions)) return false;
-                cost = state_.effective_metal_cost(kHeavyDivMetalCost);
-            } else {
-                return false;
-            }
+            bool is_heavy = false;
+            if (slot.type == BuildingType::Barracks) is_heavy = false;
+            else if (slot.type == BuildingType::MilitaryFactory) is_heavy = true;
+            else return false;
+            return enqueue_tile_recruit(state_, cmd.tile, issuer, is_heavy);
+        }
 
-            auto* z = state_.find_zone(tile.zone_id);
-            if (!z || z->metal < cost) return false;
-            z->metal -= cost;
-            slot.queue_count += 1;
-            return true;
+        case CommandType::RecruitDivision: {
+            if (cmd.sub_type > 1) return false;
+            return enqueue_tile_recruit(state_, cmd.tile, issuer, cmd.sub_type == 1);
         }
 
         case CommandType::BuildAirUnit: {
@@ -1088,8 +1148,7 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             if (cmd.slot < 0 || cmd.slot >= kMaxBuildingSlots) return false;
             TileState& tile = state_.tiles[cmd.tile];
             if (tile.owner != issuer) return false;
-            NationId tgt_owner = state_.tiles[cmd.target_tile].owner;
-            if (tgt_owner != kNeutralNation && !state_.diplomacy.are_at_war(issuer, tgt_owner)) {
+            if (!can_launch_nuke_at(state_, issuer, cmd.target_tile)) {
                 return false;
             }
             auto& slot = tile.slots[cmd.slot];
@@ -1123,9 +1182,37 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
 
         case CommandType::DeclareWar: {
             if (state_.rules.is_mechanic_disabled(MechanicFlag::DisableDiplomacy)) return false;
+            const bool joining_ally_war =
+                (cmd.third_nation != kNeutralNation && cmd.third_nation != issuer &&
+                 cmd.third_nation != cmd.target_nation &&
+                 state_.diplomacy.are_allied(issuer, cmd.third_nation) &&
+                 state_.diplomacy.are_at_war(cmd.target_nation, cmd.third_nation));
+            if (joining_ally_war) {
+                if (auto* dp = state_.diplomacy.get_pair(issuer, cmd.target_nation)) {
+                    dp->nap_timer = 0.0f;
+                }
+            }
             const ZoneId prev_zone_gen = state_.next_zone_id;
             bool ok = state_.diplomacy.declare_war(state_, issuer, cmd.target_nation);
             if (ok) {
+                if (joining_ally_war) {
+                    if (auto* att = state_.find_nation(issuer)) {
+                        att->infamy = std::max(0.0f, att->infamy - 6.0f);
+                    }
+                    state_.diplomacy.adjust_relation(issuer, cmd.third_nation, 15.0f);
+                    if (auto* ap = state_.diplomacy.get_pair(issuer, cmd.third_nation)) {
+                        ap->trust = clamp_val(ap->trust + 8.0f, 0.0f, 35.0f);
+                    }
+                    const Nation* inat = state_.find_nation(issuer);
+                    const Nation* dnat = state_.find_nation(cmd.third_nation);
+                    const Nation* tnat = state_.find_nation(cmd.target_nation);
+                    if (inat && dnat && tnat) {
+                        std::string msg = inat->name + tr(" joined the war to support ally ", " вступила в войну за союзника ") +
+                                          dnat->name + tr(" against ", " против ") + tnat->name;
+                        state_.diplomacy.push_event(msg);
+                        state_.push_history(HistoryCategory::War, issuer, msg);
+                    }
+                }
                 if (state_.next_zone_id != prev_zone_gen) {
                     tick_economy(0.0f);
                     aggregate_nation_stats();
@@ -1464,6 +1551,56 @@ void Simulation::tick_construction_and_production(float dt) {
         if (const auto* z = state_.find_zone(tile.zone_id)) {
             eff = z->energy_efficiency;
         }
+
+        // Regenerate shared per-hex manpower pool equally for both light and heavy recruitment
+        float regen_mult = (tile.stabilization_timer > 0.0f) ? 0.25f : 1.0f;
+        tile.recruit_pool = std::min(kTileRecruitPoolMax, tile.recruit_pool + kTileRecruitRegenPerSec * regen_mult * dt);
+
+        // Advance per-hex recruitment queue using radius-2 covering buildings with capped diminishing speed
+        auto advance_active_queue = [&]() {
+            if (tile.recruit_active_type == 1 && tile.recruit_queue_light == 0) {
+                tile.recruit_active_type = (tile.recruit_queue_heavy > 0) ? 2 : 0;
+                tile.recruit_timer = 0.0f;
+            } else if (tile.recruit_active_type == 2 && tile.recruit_queue_heavy == 0) {
+                tile.recruit_active_type = (tile.recruit_queue_light > 0) ? 1 : 0;
+                tile.recruit_timer = 0.0f;
+            } else if (tile.recruit_active_type == 0) {
+                if (tile.recruit_queue_light > 0) { tile.recruit_active_type = 1; tile.recruit_timer = 0.0f; }
+                else if (tile.recruit_queue_heavy > 0) { tile.recruit_active_type = 2; tile.recruit_timer = 0.0f; }
+            }
+        };
+        advance_active_queue();
+        if (tile.recruit_active_type != 0) {
+            bool is_heavy = (tile.recruit_active_type == 2);
+            int b_cnt = count_recruit_buildings_in_range(state_, tile.id, tile.owner, is_heavy);
+            if (b_cnt <= 0) {
+                if (is_heavy) tile.recruit_queue_heavy = 0;
+                else tile.recruit_queue_light = 0;
+                tile.recruit_active_type = 0;
+                tile.recruit_timer = 0.0f;
+                advance_active_queue();
+            } else {
+                float build_time = is_heavy ? kHeavyDivBuildTime : kLightDivBuildTime;
+                tile.recruit_timer += dt * eff * recruit_speed_mult(b_cnt);
+                if (tile.recruit_timer >= build_time) {
+                    tile.recruit_timer -= build_time;
+                    Division d;
+                    d.id = state_.next_div_id++;
+                    d.owner = tile.owner;
+                    d.tile = tile.id;
+                    if (is_heavy) {
+                        d.heavy_count = kHeavyDivBatch;
+                        tile.recruit_queue_heavy = static_cast<uint8_t>(std::max(0, static_cast<int>(tile.recruit_queue_heavy) - 1));
+                    } else {
+                        d.light_count = kLightDivBatch;
+                        tile.recruit_queue_light = static_cast<uint8_t>(std::max(0, static_cast<int>(tile.recruit_queue_light) - 1));
+                    }
+                    state_.divisions.push_back(d);
+                    advance_active_queue();
+                }
+            }
+        }
+
         for (int slot_idx = 0; slot_idx < kMaxBuildingSlots; ++slot_idx) {
             auto& s = tile.slots[slot_idx];
             if (s.nuke_cooldown > 0.0f) s.nuke_cooldown = std::max(0.0f, s.nuke_cooldown - dt);
@@ -1519,18 +1656,36 @@ void Simulation::tick_construction_and_production(float dt) {
                     if (s.type == BuildingType::Barracks &&
                         !state_.rules.is_mechanic_disabled(MechanicFlag::DisableLightDivisions)) {
                         float cost = state_.effective_metal_cost(kLightDivMetalCost);
-                        if ((s.auto_limit == 0 || count_my_divs_here() < s.auto_limit) &&
-                            z->metal - cost >= s.auto_metal_reserve) {
-                            z->metal -= cost;
-                            s.queue_count += 1;
+                        if (z->metal - cost >= s.auto_metal_reserve) {
+                            int q_here = static_cast<int>(tile.recruit_queue_light) + static_cast<int>(tile.recruit_queue_heavy);
+                            if (s.auto_limit > 0) {
+                                if (count_my_divs_here() < s.auto_limit && q_here == 0) {
+                                    enqueue_tile_recruit(state_, tile.id, tile.owner, false);
+                                }
+                            } else {
+                                TileId pick = (q_here == 0 &&
+                                               check_recruit_on_tile(state_, tile.id, tile.owner, false) == RecruitBlockReason::Ok)
+                                            ? tile.id
+                                            : pick_best_recruit_tile_in_range(state_, tile.id, tile.owner, false);
+                                if (pick != kInvalidTile) enqueue_tile_recruit(state_, pick, tile.owner, false);
+                            }
                         }
                     } else if (s.type == BuildingType::MilitaryFactory &&
                                !state_.rules.is_mechanic_disabled(MechanicFlag::DisableHeavyDivisions)) {
                         float cost = state_.effective_metal_cost(kHeavyDivMetalCost);
-                        if ((s.auto_limit == 0 || count_my_divs_here() < s.auto_limit) &&
-                            z->metal - cost >= s.auto_metal_reserve) {
-                            z->metal -= cost;
-                            s.queue_count += 1;
+                        if (z->metal - cost >= s.auto_metal_reserve) {
+                            int q_here = static_cast<int>(tile.recruit_queue_light) + static_cast<int>(tile.recruit_queue_heavy);
+                            if (s.auto_limit > 0) {
+                                if (count_my_divs_here() < s.auto_limit && q_here == 0) {
+                                    enqueue_tile_recruit(state_, tile.id, tile.owner, true);
+                                }
+                            } else {
+                                TileId pick = (q_here == 0 &&
+                                               check_recruit_on_tile(state_, tile.id, tile.owner, true) == RecruitBlockReason::Ok)
+                                            ? tile.id
+                                            : pick_best_recruit_tile_in_range(state_, tile.id, tile.owner, true);
+                                if (pick != kInvalidTile) enqueue_tile_recruit(state_, pick, tile.owner, true);
+                            }
                         }
                     } else if (s.type == BuildingType::MissileSilo) {
                         float wcost = state_.effective_metal_cost(kWarheadMetalCost);

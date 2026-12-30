@@ -1,4 +1,5 @@
 #include "ai/ai_controller.hpp"
+#include "simulation/combat.hpp"
 #include "simulation/pathfinding.hpp"
 
 #include <algorithm>
@@ -363,20 +364,70 @@ void AiController::evaluate_military_production(Simulation& sim, NationId nid, c
 
             if (slot.type == BuildingType::Barracks &&
                 !st.rules.is_mechanic_disabled(MechanicFlag::DisableLightDivisions) &&
-                slot.queue_count == 0 && total_divs_in_zone < max_desired && z.metal >= light_cost + 10.0f) {
-                GameCommand cmd;
-                cmd.type = CommandType::ProduceDivision;
-                cmd.tile = tid;
-                cmd.slot = s;
-                if (sim.apply_command(cmd, nid)) ++action_counter_;
+                total_divs_in_zone < max_desired && z.metal >= light_cost + 10.0f) {
+                TileId best_rt = kInvalidTile;
+                float best_pool = -1.0f;
+                struct Node { TileId id; int dist; };
+                Node q[64]; int qh = 0, qt = 0; TileId vis[64]; int vc = 0;
+                q[qt++] = {tid, 0}; vis[vc++] = tid;
+                while (qh < qt) {
+                    Node cur = q[qh++];
+                    const TileState& ct = st.tiles[static_cast<size_t>(cur.id)];
+                    if (ct.biome != Biome::Water && ct.owner == nid && ct.zone_id == z.id &&
+                        ct.recruit_queue_light == 0 && ct.recruit_queue_heavy == 0 &&
+                        check_recruit_on_tile(st, ct.id, nid, false) == RecruitBlockReason::Ok &&
+                        ct.recruit_pool > best_pool) {
+                        best_pool = ct.recruit_pool;
+                        best_rt = ct.id;
+                    }
+                    if (cur.dist >= kRecruitFieldRadius) continue;
+                    for (TileId nb : ct.neighbors) {
+                        if (nb < 0 || nb >= static_cast<TileId>(st.tiles.size())) continue;
+                        bool seen = false;
+                        for (int k = 0; k < vc; ++k) if (vis[k] == nb) { seen = true; break; }
+                        if (!seen && vc < 64 && qt < 64) { vis[vc++] = nb; q[qt++] = {nb, cur.dist + 1}; }
+                    }
+                }
+                if (best_rt != kInvalidTile) {
+                    GameCommand cmd;
+                    cmd.type = CommandType::RecruitDivision;
+                    cmd.tile = best_rt;
+                    cmd.sub_type = 0;
+                    if (sim.apply_command(cmd, nid)) { ++action_counter_; ++total_divs_in_zone; }
+                }
             } else if (slot.type == BuildingType::MilitaryFactory &&
                        !st.rules.is_mechanic_disabled(MechanicFlag::DisableHeavyDivisions) &&
-                       slot.queue_count == 0 && z.metal >= heavy_cost + 20.0f) {
-                GameCommand cmd;
-                cmd.type = CommandType::ProduceDivision;
-                cmd.tile = tid;
-                cmd.slot = s;
-                if (sim.apply_command(cmd, nid)) ++action_counter_;
+                       z.metal >= heavy_cost + 20.0f) {
+                TileId best_rt = kInvalidTile;
+                float best_pool = -1.0f;
+                struct Node { TileId id; int dist; };
+                Node q[64]; int qh = 0, qt = 0; TileId vis[64]; int vc = 0;
+                q[qt++] = {tid, 0}; vis[vc++] = tid;
+                while (qh < qt) {
+                    Node cur = q[qh++];
+                    const TileState& ct = st.tiles[static_cast<size_t>(cur.id)];
+                    if (ct.biome != Biome::Water && ct.owner == nid && ct.zone_id == z.id &&
+                        ct.recruit_queue_light == 0 && ct.recruit_queue_heavy == 0 &&
+                        check_recruit_on_tile(st, ct.id, nid, true) == RecruitBlockReason::Ok &&
+                        ct.recruit_pool > best_pool) {
+                        best_pool = ct.recruit_pool;
+                        best_rt = ct.id;
+                    }
+                    if (cur.dist >= kRecruitFieldRadius) continue;
+                    for (TileId nb : ct.neighbors) {
+                        if (nb < 0 || nb >= static_cast<TileId>(st.tiles.size())) continue;
+                        bool seen = false;
+                        for (int k = 0; k < vc; ++k) if (vis[k] == nb) { seen = true; break; }
+                        if (!seen && vc < 64 && qt < 64) { vis[vc++] = nb; q[qt++] = {nb, cur.dist + 1}; }
+                    }
+                }
+                if (best_rt != kInvalidTile) {
+                    GameCommand cmd;
+                    cmd.type = CommandType::RecruitDivision;
+                    cmd.tile = best_rt;
+                    cmd.sub_type = 1;
+                    if (sim.apply_command(cmd, nid)) ++action_counter_;
+                }
             } else if (slot.type == BuildingType::Airport && st.count_air_at_slot(tid, s) < kHangarCapacity) {
                 int cargo = 0, fighters = 0, trans = 0;
                 for (const auto& a : st.air_units) {
@@ -902,6 +953,7 @@ void AiController::evaluate_air_naval_nukes(Simulation& sim, NationId nid, const
             int best_score = 0;
             for (const auto& et : st.tiles) {
                 if (et.owner == kNeutralNation || !st.diplomacy.are_at_war(nid, et.owner)) continue;
+                if (!can_launch_nuke_at(st, nid, et.id)) continue;
                 int score = 0;
                 for (const auto& es : et.slots) {
                     if (es.type != BuildingType::None) score += 10;

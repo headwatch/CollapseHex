@@ -7,43 +7,169 @@
 
 namespace ch {
 
+float stack_attack_efficiency_mult(float total_hex_size, float pen_mult) {
+    float pm = clamp_val(pen_mult, 0.0f, 2.5f);
+    if (total_hex_size <= kSoftStackCap || pm <= 0.001f) return 1.0f;
+    float over = (total_hex_size - kSoftStackCap) / kSoftStackCap;
+    float max_drop = clamp_val(0.68f * pm, 0.0f, 0.80f);
+    float s = over / (over + 1.4f);
+    return clamp_val(1.0f - max_drop * s, 0.20f, 1.0f);
+}
+
 float stack_attack_efficiency(float total_hex_size, float pen_mult) {
     if (total_hex_size <= 0.0f) return 0.0f;
-    float pm = clamp_val(pen_mult, 0.0f, 2.5f);
-    if (total_hex_size <= kSoftStackCap || pm <= 0.001f) return total_hex_size;
-    float excess = total_hex_size / kSoftStackCap;
-    if (pm <= 1.0f) {
-        float penalized = kSoftStackCap * std::pow(excess, 0.50f);
-        return total_hex_size + (penalized - total_hex_size) * pm;
-    }
-    return kSoftStackCap * std::pow(excess, std::max(0.10f, 0.50f / pm));
+    return total_hex_size * stack_attack_efficiency_mult(total_hex_size, pen_mult);
 }
 
 float stack_defense_vulnerability(float total_hex_size, float pen_mult) {
     float pm = clamp_val(pen_mult, 0.0f, 2.5f);
     if (total_hex_size <= kSoftStackCap || pm <= 0.001f) return 1.0f;
     float over = (total_hex_size - kSoftStackCap) / kSoftStackCap;
-    return 1.0f + 0.35f * pm * std::pow(over, 0.85f);
+    float max_add = clamp_val(1.00f * pm, 0.0f, 1.60f);
+    float s = over / (over + 1.5f);
+    return 1.0f + max_add * s;
 }
 
-float stack_move_energy_mult(float div_size, float pen_mult) {
-    float pm = clamp_val(pen_mult, 0.0f, 2.5f);
-    if (div_size <= kSoftStackCap || pm <= 0.001f) return 1.0f;
-    return 1.0f + (std::pow(div_size / kSoftStackCap, 1.42f) - 1.0f) * pm;
+float stack_move_energy_mult(float /*div_size*/, float /*pen_mult*/) {
+    return 1.0f;
 }
 
 float stack_move_speed_mult(float total_hex_size, float pen_mult) {
     float pm = clamp_val(pen_mult, 0.0f, 2.5f);
     if (total_hex_size <= kSoftStackCap || pm <= 0.001f) return 1.0f;
     float over = (total_hex_size - kSoftStackCap) / kSoftStackCap;
-    return clamp_val(1.0f / (1.0f + 0.25f * pm * std::pow(over, 0.80f)), 0.50f, 1.0f);
+    float max_slow = clamp_val(0.50f * pm, 0.0f, 0.60f);
+    float s = over / (over + 1.6f);
+    return clamp_val(1.0f - max_slow * s, 0.40f, 1.0f);
 }
 
-float stack_upkeep_energy_mult(float total_hex_size, float pen_mult) {
+float stack_capture_speed_mult(float total_hex_size, float pen_mult) {
     float pm = clamp_val(pen_mult, 0.0f, 2.5f);
     if (total_hex_size <= kSoftStackCap || pm <= 0.001f) return 1.0f;
     float over = (total_hex_size - kSoftStackCap) / kSoftStackCap;
-    return 1.0f + 0.35f * pm * std::pow(over, 1.15f);
+    float max_slow = clamp_val(0.55f * pm, 0.0f, 0.65f);
+    float s = over / (over + 1.8f);
+    return clamp_val(1.0f - max_slow * s, 0.35f, 1.0f);
+}
+
+float stack_upkeep_energy_mult(float /*total_hex_size*/, float /*pen_mult*/) {
+    return 1.0f;
+}
+
+int count_recruit_buildings_in_range(const GameState& state, TileId tile, NationId owner, bool heavy) {
+    if (owner == kNeutralNation || tile < 0 || tile >= static_cast<TileId>(state.tiles.size())) return 0;
+    const TileState& origin = state.tiles[static_cast<size_t>(tile)];
+    if (origin.biome == Biome::Water || origin.owner != owner) return 0;
+
+    const BuildingType want = heavy ? BuildingType::MilitaryFactory : BuildingType::Barracks;
+    const ZoneId want_zone = origin.zone_id;
+    int total_count = 0;
+
+    struct Node { TileId id; int dist; };
+    Node queue[64];
+    int head = 0, tail = 0;
+    TileId visited[64];
+    int vis_count = 0;
+
+    queue[tail++] = {tile, 0};
+    visited[vis_count++] = tile;
+
+    while (head < tail) {
+        Node cur = queue[head++];
+        const TileState& ct = state.tiles[static_cast<size_t>(cur.id)];
+        if (ct.biome != Biome::Water && ct.owner == owner && ct.zone_id == want_zone) {
+            total_count += ct.count_operational(want);
+        }
+        if (cur.dist >= kRecruitFieldRadius) continue;
+        for (TileId nb : ct.neighbors) {
+            if (nb < 0 || nb >= static_cast<TileId>(state.tiles.size())) continue;
+            bool seen = false;
+            for (int i = 0; i < vis_count; ++i) {
+                if (visited[i] == nb) { seen = true; break; }
+            }
+            if (seen || vis_count >= 64 || tail >= 64) continue;
+            visited[vis_count++] = nb;
+            queue[tail++] = {nb, cur.dist + 1};
+        }
+    }
+    return total_count;
+}
+
+float recruit_speed_mult(int covering_buildings) {
+    if (covering_buildings <= 0) return 0.0f;
+    if (covering_buildings == 1) return 1.0f;
+    float extra = static_cast<float>(covering_buildings - 1);
+    return 1.0f + 0.35f * (extra / (extra + 2.0f));
+}
+
+RecruitBlockReason check_recruit_on_tile(const GameState& state, TileId tile, NationId owner, bool heavy,
+                                         int* out_buildings) {
+    if (out_buildings) *out_buildings = 0;
+    if (owner == kNeutralNation || tile < 0 || tile >= static_cast<TileId>(state.tiles.size())) {
+        return RecruitBlockReason::InvalidTile;
+    }
+    const TileState& ts = state.tiles[static_cast<size_t>(tile)];
+    if (ts.biome == Biome::Water || ts.owner != owner) return RecruitBlockReason::InvalidTile;
+    if (ts.stabilization_timer > 0.01f) return RecruitBlockReason::Stabilizing;
+    if (heavy && state.rules.is_mechanic_disabled(MechanicFlag::DisableHeavyDivisions)) {
+        return RecruitBlockReason::Disabled;
+    }
+    if (!heavy && state.rules.is_mechanic_disabled(MechanicFlag::DisableLightDivisions)) {
+        return RecruitBlockReason::Disabled;
+    }
+    int bcnt = count_recruit_buildings_in_range(state, tile, owner, heavy);
+    if (out_buildings) *out_buildings = bcnt;
+    if (bcnt <= 0) return RecruitBlockReason::NoBuildingInRange;
+    if (ts.recruit_pool < kTileRecruitBatchDrain - 0.001f) return RecruitBlockReason::LowManpower;
+    if (static_cast<int>(ts.recruit_queue_light) + static_cast<int>(ts.recruit_queue_heavy) >= 8) {
+        return RecruitBlockReason::QueueFull;
+    }
+    const SupplyZone* z = state.find_zone(ts.zone_id);
+    float cost = state.effective_metal_cost(heavy ? kHeavyDivMetalCost : kLightDivMetalCost);
+    if (!z || z->metal < cost) return RecruitBlockReason::LowMetal;
+    return RecruitBlockReason::Ok;
+}
+
+bool can_launch_nuke_at(const GameState& state, NationId attacker, TileId target_tile,
+                        NationId* out_protected_nation) {
+    if (out_protected_nation) *out_protected_nation = kNeutralNation;
+    if (attacker == kNeutralNation || target_tile < 0 ||
+        target_tile >= static_cast<TileId>(state.tiles.size())) {
+        return false;
+    }
+
+    auto check_water_slots_safe = [&](const TileState& t) -> bool {
+        if (t.biome != Biome::Water) return true;
+        for (const auto& sl : t.slots) {
+            if (sl.type != BuildingType::None && sl.slot_owner != kNeutralNation &&
+                sl.slot_owner != attacker && !state.diplomacy.are_at_war(attacker, sl.slot_owner)) {
+                if (out_protected_nation) *out_protected_nation = sl.slot_owner;
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const TileState& center = state.tiles[static_cast<size_t>(target_tile)];
+    // Center tile cannot be attacker's own tile or any non-war nation's tile.
+    if (center.owner != kNeutralNation && !state.diplomacy.are_at_war(attacker, center.owner)) {
+        if (out_protected_nation) *out_protected_nation = center.owner;
+        return false;
+    }
+    if (!check_water_slots_safe(center)) return false;
+
+    // Blast-radius neighbors allow attacker's own frontline hexes but block any non-war third nation / ally.
+    for (TileId nb : center.neighbors) {
+        if (nb < 0 || nb >= static_cast<TileId>(state.tiles.size())) continue;
+        const TileState& nt = state.tiles[static_cast<size_t>(nb)];
+        if (nt.owner != kNeutralNation && nt.owner != attacker &&
+            !state.diplomacy.are_at_war(attacker, nt.owner)) {
+            if (out_protected_nation) *out_protected_nation = nt.owner;
+            return false;
+        }
+        if (!check_water_slots_safe(nt)) return false;
+    }
+    return true;
 }
 
 float tile_stack_size(const GameState& state, TileId tile, NationId owner) {
@@ -507,8 +633,8 @@ bool update_combat_and_capture(GameState& state, float dt) {
         float wm = clamp_val(state.rules.wall_defense_mult, 0.25f, 2.5f);
         float wall_mult = 1.0f + (walls * kWallCaptureBonus + custom_wall) * wm;
         float light_ratio = total_eff > 0.01f ? clamp_val(total_light / total_eff, 0.0f, 1.0f) : 0.5f;
-        float combined_power = stack_attack_efficiency(total_eff, state.rules.doomstack_penalty_mult) * (0.85f + 0.25f * light_ratio);
-        float speed_factor = clamp_val(0.60f + combined_power / 65.0f, 0.60f, 1.85f);
+        float base_cap_speed = clamp_val(0.60f + (std::min(total_eff, kSoftStackCap) / 65.0f) * (0.85f + 0.25f * light_ratio), 0.60f, 1.75f);
+        float speed_factor = base_cap_speed * stack_capture_speed_mult(total_eff, state.rules.doomstack_penalty_mult);
         float duration = (tile.owner == kNeutralNation ? kBaseCaptureDuration * 0.70f : kBaseCaptureDuration) * wall_mult;
         float delta_prog = (dt * speed_factor * clamp_val(state.rules.capture_speed_mult, 0.25f, 3.0f)) / std::max(0.5f, duration);
 
@@ -597,6 +723,11 @@ bool update_combat_and_capture(GameState& state, float dt) {
                 s.prod_timer = 0.0f;
                 s.auto_produce = false;
             }
+            tile.recruit_queue_light = 0;
+            tile.recruit_queue_heavy = 0;
+            tile.recruit_active_type = 0;
+            tile.recruit_timer = 0.0f;
+            tile.recruit_pool = std::min(tile.recruit_pool, kTileRecruitPoolMax * 0.5f);
 
             // Immediately sever enemy logistics bridges and rebase/destroy units tied to the captured hex
             if (old_owner != kNeutralNation && old_owner != occ) {
