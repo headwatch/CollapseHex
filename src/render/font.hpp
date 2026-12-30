@@ -17,6 +17,7 @@ public:
 
     bool init();
     void shutdown();
+    void set_mod_fonts(const std::string& reg_path, const std::string& bold_path);
 
     void begin_frame(float view_w, float view_h);
     Vec2 measure_text(const std::string& text, int px_size, bool bold = false);
@@ -47,6 +48,8 @@ private:
     TTF_Font* get_font(int px_size, bool bold);
     const CachedTex* get_or_rasterize(const std::string& text, int px_size, bool bold);
 
+    std::string default_regular_path_;
+    std::string default_bold_path_;
     std::string regular_path_;
     std::string bold_path_;
     std::unordered_map<int, TTF_Font*> fonts_;

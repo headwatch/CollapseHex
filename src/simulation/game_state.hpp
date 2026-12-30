@@ -4,6 +4,7 @@
 #include "core/types.hpp"
 #include "map_gen/world_gen.hpp"
 #include "simulation/diplomacy.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -262,6 +263,8 @@ struct Nation {
     NationId id = 0;
     std::string name;
     Color4 color;
+    std::string texture_id;    // optional mod texture ID projected onto nation's tiles
+    uint8_t texture_mode = 0;  // 0 = per_zone (default), 1 = whole_nation
     ControllerType controller = ControllerType::AI;
     uint32_t controller_peer_id = kPeerAi;
     bool disconnected_human = false;
@@ -759,9 +762,39 @@ struct GameState {
         return building_desc_tr(bt);
     }
 
-    void push_sound_cue(const std::string& cue) {
-        if (cue.empty() || pending_sound_cues.size() >= 32) return;
-        pending_sound_cues.push_back(cue);
+    void push_sound_cue(const std::string& cue, float gain = 1.0f) {
+        if (cue.empty()) return;
+        if (pending_sound_cues.size() < 32) pending_sound_cues.push_back(cue);
+        SoundEvent ev;
+        ev.seq = next_sound_seq++;
+        ev.cue = cue;
+        ev.gain = clamp_val(gain, 0.0f, 2.0f);
+        recent_sound_events.push_back(std::move(ev));
+        if (recent_sound_events.size() > 16) {
+            recent_sound_events.erase(recent_sound_events.begin(),
+                                      recent_sound_events.begin() + static_cast<ptrdiff_t>(recent_sound_events.size() - 16));
+        }
+    }
+
+    void start_loop_sound(const std::string& cue, float gain = 1.0f) {
+        if (cue.empty()) return;
+        float g = clamp_val(gain, 0.0f, 2.0f);
+        for (auto& ls : active_loop_sounds) {
+            if (ls.cue == cue) { ls.gain = g; return; }
+        }
+        if (active_loop_sounds.size() >= 16) active_loop_sounds.erase(active_loop_sounds.begin());
+        active_loop_sounds.push_back({cue, g});
+    }
+
+    void stop_sound_cue(const std::string& cue) {
+        if (cue.empty()) {
+            active_loop_sounds.clear();
+            return;
+        }
+        active_loop_sounds.erase(
+            std::remove_if(active_loop_sounds.begin(), active_loop_sounds.end(),
+                           [&](const ActiveLoopSound& ls) { return ls.cue == cue; }),
+            active_loop_sounds.end());
     }
 
     void push_custom_vfx(const std::string& fx_id, const Vec3& from, const Vec3& to) {
@@ -786,7 +819,42 @@ struct GameState {
         custom_vfx.push_back(std::move(inst));
     }
 
+    struct SoundEvent {
+        uint32_t seq = 0;
+        std::string cue;
+        float gain = 1.0f;
+    };
+    struct ActiveLoopSound {
+        std::string cue;
+        float gain = 1.0f;
+    };
+    struct ModTileOverlay {
+        Color4 tint{0.0f, 0.0f, 0.0f, 0.0f};
+        std::string label;
+    };
+    struct ModMapLine {
+        TileId from = kInvalidTile;
+        TileId to = kInvalidTile;
+        Color4 color{0.2f, 0.7f, 1.0f, 0.9f};
+        float height = 1.0f;
+        bool dashed = true;
+    };
+    struct PendingNukeEvent {
+        TileId target = kInvalidTile;
+        NationId attacker = 0;
+    };
+
     std::vector<VfxEvent> vfx_events;
+    uint32_t next_sound_seq = 1;
+    std::vector<SoundEvent> recent_sound_events;
+    std::vector<ActiveLoopSound> active_loop_sounds;
+    uint32_t nation_tex_revision = 0;
+    std::unordered_map<std::string, std::string> shared_mod_storage;
+    uint32_t shared_storage_rev = 0;
+    std::unordered_map<TileId, ModTileOverlay> mod_tile_overlays;
+    std::vector<ModMapLine> mod_map_lines;
+    std::vector<PendingNukeEvent> pending_nuke_events;
+
     float next_stats_sample_time = 0.0f;
     std::vector<StatsSample> stats_history;
     std::vector<HistoryEvent> action_history;

@@ -1,5 +1,5 @@
 CXX := g++
-CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -MMD -MP -Isrc
+CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -MMD -MP -Isrc -Ithird_party/stb
 
 SDL_CFLAGS := $(shell pkg-config --cflags sdl2 SDL2_ttf epoxy gl)
 SDL_LIBS := $(shell pkg-config --libs sdl2 SDL2_ttf epoxy gl) -lpthread
@@ -61,6 +61,7 @@ RENDER_SRCS := \
 	src/render/gl_utils.cpp \
 	src/render/camera.cpp \
 	src/render/font.cpp \
+	src/render/texture_store.cpp \
 	src/render/world_renderer.cpp \
 	src/render/ui_glass.cpp \
 	src/render/vector_icons.cpp \
@@ -72,6 +73,7 @@ RENDER_SRCS := \
 
 HEADLESS_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/headless/%.o,$(HEADLESS_SRCS))
 LUA_OBJS := $(patsubst third_party/lua/%.c,$(BUILD_DIR)/lua/%.o,$(LUA_SRCS))
+STB_VORBIS_OBJ := $(BUILD_DIR)/stb/stb_vorbis.o
 RENDER_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/render/%.o,$(RENDER_SRCS))
 TEST_OBJ := $(BUILD_DIR)/tests/test_suite.o
 
@@ -89,11 +91,11 @@ test: $(TEST_BIN)
 run: $(APP_BIN)
 	./$(APP_BIN)
 
-$(APP_BIN): $(HEADLESS_OBJS) $(LUA_OBJS) $(RENDER_OBJS)
+$(APP_BIN): $(HEADLESS_OBJS) $(LUA_OBJS) $(STB_VORBIS_OBJ) $(RENDER_OBJS)
 	@mkdir -p $(dir $@)
 	$(CXX) $^ -o $@ $(SDL_LIBS)
 
-$(TEST_BIN): $(HEADLESS_OBJS) $(LUA_OBJS) $(TEST_OBJ)
+$(TEST_BIN): $(HEADLESS_OBJS) $(LUA_OBJS) $(STB_VORBIS_OBJ) $(TEST_OBJ)
 	@mkdir -p $(dir $@)
 	$(CXX) $^ -o $@ -lpthread
 
@@ -102,6 +104,10 @@ $(BUILD_DIR)/headless/%.o: src/%.cpp
 	$(CXX) $(CXXFLAGS) -Ithird_party/lua -c $< -o $@
 
 $(BUILD_DIR)/lua/%.o: third_party/lua/%.c
+	@mkdir -p $(dir $@)
+	gcc -std=c99 -O2 -w -c $< -o $@
+
+$(STB_VORBIS_OBJ): third_party/stb/stb_vorbis.c
 	@mkdir -p $(dir $@)
 	gcc -std=c99 -O2 -w -c $< -o $@
 

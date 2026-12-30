@@ -717,17 +717,19 @@ end
 
 local function setup_ui()
   ch.ui.create_panel("console", {
-    title = "Dev Console (F9 / `)",
+    title = "Dev Console (F9 / ~)",
     x = 18, y = 78, w = 520, h = 340,
-    hotkey = "F9",
-    visible = false
+    hotkey = "grave",
+    visible = false,
+    auto_focus_input = true,
+    close_on_hotkey_while_focused = true
   })
   ch.ui.clear_widgets("console")
   ch.ui.add_button("console", "b_help", "Help", "on_btn_help", false)
   ch.ui.add_button("console", "b_info", "Info", "on_btn_info", true)
   ch.ui.add_button("console", "b_clear", "Clear", "on_btn_clear", true)
   ch.ui.add_input("console", "cmd", "Enter command (help, give, spawn, planets, tp...)", "on_cmd")
-  ch.input.bind_key("`", "on_toggle_key")
+  ch.input.bind_key("F9", "on_toggle_key")
 end
 
 function on_load()

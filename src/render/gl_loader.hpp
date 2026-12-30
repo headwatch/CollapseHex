@@ -33,6 +33,9 @@ typedef ptrdiff_t GLintptr;
 #ifndef GL_ARRAY_BUFFER
 #define GL_ARRAY_BUFFER 0x8892
 #endif
+#ifndef GL_ELEMENT_ARRAY_BUFFER
+#define GL_ELEMENT_ARRAY_BUFFER 0x8893
+#endif
 #ifndef GL_STREAM_DRAW
 #define GL_STREAM_DRAW 0x88E0
 #endif
@@ -102,6 +105,7 @@ typedef ptrdiff_t GLintptr;
     X(void,   glGenFramebuffers,        (GLsizei n, GLuint* framebuffers)) \
     X(void,   glGenRenderbuffers,       (GLsizei n, GLuint* renderbuffers)) \
     X(void,   glGenVertexArrays,        (GLsizei n, GLuint* arrays)) \
+    X(void,   glGenerateMipmap,         (GLenum target)) \
     X(void,   glGetProgramInfoLog,      (GLuint program, GLsizei bufSize, GLsizei* length, GLchar* infoLog)) \
     X(void,   glGetProgramiv,           (GLuint program, GLenum pname, GLint* params)) \
     X(void,   glGetShaderInfoLog,       (GLuint shader, GLsizei bufSize, GLsizei* length, GLchar* infoLog)) \
@@ -150,6 +154,7 @@ CH_GL_FUNCTIONS(CH_DECL_GL_FN)
 #define glGenFramebuffers         ::ch::gl_fn::p_glGenFramebuffers
 #define glGenRenderbuffers        ::ch::gl_fn::p_glGenRenderbuffers
 #define glGenVertexArrays         ::ch::gl_fn::p_glGenVertexArrays
+#define glGenerateMipmap          ::ch::gl_fn::p_glGenerateMipmap
 #define glGetProgramInfoLog       ::ch::gl_fn::p_glGetProgramInfoLog
 #define glGetProgramiv            ::ch::gl_fn::p_glGetProgramiv
 #define glGetShaderInfoLog        ::ch::gl_fn::p_glGetShaderInfoLog

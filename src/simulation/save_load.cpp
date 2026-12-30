@@ -598,6 +598,34 @@ void write_full_state(ByteWriter& w, const GameState& st) {
         w.u8(ob.from_ultimatum ? 1 : 0);
         w.str(ob.label);
     }
+
+    // Schema v14+: nation textures, active looping audio cues, and shared mod storage
+    uint16_t tex_cnt = 0;
+    for (const auto& n : st.nations) {
+        if (!n.texture_id.empty() || n.texture_mode != 0) ++tex_cnt;
+    }
+    w.u16(tex_cnt);
+    for (const auto& n : st.nations) {
+        if (n.texture_id.empty() && n.texture_mode == 0) continue;
+        w.u16(n.id);
+        w.str(n.texture_id.substr(0, 64));
+        w.u8(n.texture_mode == 1 ? 1 : 0);
+    }
+    uint8_t ls_cnt = static_cast<uint8_t>(std::min<size_t>(st.active_loop_sounds.size(), 16));
+    w.u8(ls_cnt);
+    for (uint8_t i = 0; i < ls_cnt; ++i) {
+        w.str(st.active_loop_sounds[i].cue.substr(0, 64));
+        w.f32(clamp_val(st.active_loop_sounds[i].gain, 0.0f, 2.0f));
+    }
+    uint16_t kv_cnt = static_cast<uint16_t>(std::min<size_t>(st.shared_mod_storage.size(), 64));
+    w.u16(kv_cnt);
+    uint16_t kv_written = 0;
+    for (const auto& [k, v] : st.shared_mod_storage) {
+        if (kv_written >= kv_cnt) break;
+        w.str(k.substr(0, 64));
+        w.str(v.substr(0, 512));
+        ++kv_written;
+    }
 }
 
 bool read_full_state(ByteReader& r, GameState& st, uint32_t schema_version) {
@@ -1261,6 +1289,43 @@ bool read_full_state(ByteReader& r, GameState& st, uint32_t schema_version) {
             }
             if (cnt == 1 && only) only->local_index = 1;
         }
+    }
+
+    if (schema_version >= 14 && r.remaining() > 0) {
+        uint16_t tex_cnt = r.u16();
+        if (!r.ok() || tex_cnt > 256) return false;
+        for (uint16_t i = 0; i < tex_cnt; ++i) {
+            NationId nid = r.u16();
+            std::string tid = r.str();
+            uint8_t mode = r.u8();
+            if (!r.ok()) return false;
+            if (auto* n = tmp.find_nation(nid)) {
+                n->texture_id = tid.substr(0, 64);
+                n->texture_mode = (mode == 1) ? 1 : 0;
+            }
+        }
+        if (tex_cnt > 0) ++tmp.nation_tex_revision;
+
+        uint8_t ls_cnt = r.u8();
+        if (!r.ok() || ls_cnt > 16) return false;
+        tmp.active_loop_sounds.clear();
+        for (uint8_t i = 0; i < ls_cnt; ++i) {
+            std::string cue = r.str();
+            float gain = clamp_val(r.f32(), 0.0f, 2.0f);
+            if (!r.ok()) return false;
+            if (!cue.empty()) tmp.active_loop_sounds.push_back({cue.substr(0, 64), gain});
+        }
+
+        uint16_t kv_cnt = r.u16();
+        if (!r.ok() || kv_cnt > 64) return false;
+        tmp.shared_mod_storage.clear();
+        for (uint16_t i = 0; i < kv_cnt; ++i) {
+            std::string k = r.str();
+            std::string v = r.str();
+            if (!r.ok()) return false;
+            if (!k.empty()) tmp.shared_mod_storage[k.substr(0, 64)] = v.substr(0, 512);
+        }
+        if (kv_cnt > 0) ++tmp.shared_storage_rev;
     }
 
     for (auto& sh : tmp.naval_units) {

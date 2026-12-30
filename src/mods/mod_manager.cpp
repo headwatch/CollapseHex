@@ -1,9 +1,17 @@
 #include "mods/mod_manager.hpp"
 #include "core/crypto.hpp"
+#include "core/i18n.hpp"
 #include "map_gen/world_gen.hpp"
 #include "simulation/combat.hpp"
 #include "simulation/game_state.hpp"
 #include "simulation/logistics.hpp"
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_STDIO
+#define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_BMP
+#include "stb_image.h"
 
 extern "C" {
 #include "lauxlib.h"
@@ -18,6 +26,8 @@ extern "C" {
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <queue>
+#include <set>
 
 namespace ch::mods {
 
@@ -209,22 +219,113 @@ bool parse_mod_json(const std::string& json_text,
         }
     }
 
+    if (const auto* deps = root.find("dependencies"); deps && deps->is_array()) {
+        for (const auto& item : deps->arr_val) {
+            ModDependency dep;
+            if (item.is_string()) {
+                dep.id = item.str_val;
+            } else if (item.is_object()) {
+                dep.id = item.get_string("id");
+                dep.min_version = item.get_string("min_version", "");
+            }
+            if (is_safe_mod_id(dep.id)) loaded.desc.dependencies.push_back(std::move(dep));
+        }
+        desc.dependencies = loaded.desc.dependencies;
+    }
+
     if (const auto* snd = root.find("sounds"); snd && snd->is_object()) {
         if (!snd->obj_val.empty()) desc.caps |= ModCap_Audio;
         for (const auto& kv : snd->obj_val) {
             if (!kv.second.is_string()) continue;
             std::string rel = kv.second.str_val;
-            if (!is_safe_rel_path(rel) || to_lower(fs::path(rel).extension().string()) != ".wav") continue;
+            std::string ext = to_lower(fs::path(rel).extension().string());
+            if (!is_safe_rel_path(rel) || (ext != ".wav" && ext != ".ogg")) continue;
             ModSoundEntry se;
             se.cue = kv.first.substr(0, 48);
             se.rel_path = rel;
-            se.abs_path = (fs::path(mod_dir) / rel).generic_string();
+            se.abs_path = mod_dir.empty() ? rel : (fs::path(mod_dir) / rel).generic_string();
             loaded.sounds.push_back(std::move(se));
         }
     }
 
-    if (const auto* ui = root.find("ui"); ui && ui->is_object()) {
+    if (const auto* tex = root.find("textures"); tex && tex->is_object()) {
+        if (!tex->obj_val.empty()) desc.caps |= ModCap_Textures;
+        for (const auto& kv : tex->obj_val) {
+            std::string rel;
+            bool rep = false;
+            if (kv.second.is_string()) {
+                rel = kv.second.str_val;
+            } else if (kv.second.is_object()) {
+                rel = kv.second.get_string("path");
+                rep = kv.second.get_bool("repeat", false);
+            }
+            std::string ext = to_lower(fs::path(rel).extension().string());
+            if (!is_safe_rel_path(rel) || (ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".bmp")) continue;
+            ModTextureEntry te;
+            te.id = kv.first.substr(0, 48);
+            te.rel_path = rel;
+            te.abs_path = mod_dir.empty() ? rel : (fs::path(mod_dir) / rel).generic_string();
+            te.repeat = rep;
+            loaded.textures.push_back(std::move(te));
+        }
+    }
+
+    if (const auto* tp = root.find("texture_pack"); tp && tp->is_object()) {
+        desc.caps |= ModCap_Textures;
+        if (const auto* bio = tp->find("biomes"); bio && bio->is_object()) {
+            for (const auto& kv : bio->obj_val) {
+                if (kv.second.is_string()) loaded.texture_pack.biomes[to_lower(kv.first)] = kv.second.str_val.substr(0, 48);
+            }
+        }
+        if (const auto* bld = tp->find("buildings"); bld && bld->is_object()) {
+            for (const auto& kv : bld->obj_val) {
+                if (kv.second.is_string()) loaded.texture_pack.buildings[to_lower(kv.first)] = kv.second.str_val.substr(0, 48);
+            }
+        }
+        loaded.texture_pack.menu_bg = tp->get_string("menu_bg", "").substr(0, 48);
+        loaded.texture_pack.menu_logo = tp->get_string("menu_logo", "").substr(0, 48);
+    }
+
+    if (const auto* loc = root.find("locales"); loc && loc->is_object()) {
+        auto read_loc_tbl = [&](const std::string& lang_key, std::unordered_map<std::string, std::string>& dst) {
+            const auto* node = loc->find(lang_key);
+            if (!node) return;
+            if (node->is_object()) {
+                for (const auto& kv : node->obj_val) {
+                    if (kv.second.is_string() && dst.size() < 256) {
+                        dst[kv.first.substr(0, 128)] = kv.second.str_val.substr(0, 192);
+                    }
+                }
+            } else if (node->is_string() && !mod_dir.empty() && is_safe_rel_path(node->str_val) &&
+                       to_lower(fs::path(node->str_val).extension().string()) == ".json") {
+                std::vector<uint8_t> bytes;
+                if (read_file_bytes(fs::path(mod_dir) / node->str_val, bytes, 256u * 1024u)) {
+                    json::JsonValue lroot;
+                    std::string jerr;
+                    if (json::parse(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()), lroot, &jerr) &&
+                        lroot.is_object()) {
+                        for (const auto& kv : lroot.obj_val) {
+                            if (kv.second.is_string() && dst.size() < 512) {
+                                dst[kv.first.substr(0, 128)] = kv.second.str_val.substr(0, 192);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        read_loc_tbl("en", loaded.locale_en);
+        read_loc_tbl("ru", loaded.locale_ru);
+        if (!loaded.locale_en.empty() || !loaded.locale_ru.empty()) desc.caps |= ModCap_UI;
+    }
+
+    const auto* ui = root.find("ui");
+    if (!ui || !ui->is_object()) ui = root.find("theme");
+    if (ui && ui->is_object()) {
         bool any_ui = false;
+        if (ui->find("dark_mode") && ui->find("dark_mode")->is_bool()) {
+            loaded.ui.dark_mode = ui->get_bool("dark_mode", false);
+            any_ui = true;
+        }
         std::string acc = ui->get_string("accent", "");
         if (!acc.empty() && parse_hex_color(acc, loaded.ui.accent)) {
             loaded.ui.has_accent = true;
@@ -235,6 +336,36 @@ bool parse_mod_json(const std::string& json_text,
             loaded.ui.has_panel_tint = true;
             any_ui = true;
         }
+        std::string pbd = ui->get_string("panel_border", "");
+        if (!pbd.empty() && parse_hex_color(pbd, loaded.ui.panel_border)) {
+            loaded.ui.has_panel_border = true;
+            any_ui = true;
+        }
+        std::string tpri = ui->get_string("text_primary", "");
+        if (!tpri.empty() && parse_hex_color(tpri, loaded.ui.text_primary)) {
+            loaded.ui.has_text_primary = true;
+            any_ui = true;
+        }
+        std::string stop = ui->get_string("sky_top", "");
+        std::string sbot = ui->get_string("sky_bottom", "");
+        std::string shalo = ui->get_string("halo", "");
+        if (!stop.empty() && parse_hex_color(stop, loaded.ui.sky_top)) { loaded.ui.has_sky = true; any_ui = true; }
+        if (!sbot.empty() && parse_hex_color(sbot, loaded.ui.sky_bottom)) { loaded.ui.has_sky = true; any_ui = true; }
+        if (!shalo.empty() && parse_hex_color(shalo, loaded.ui.halo_col)) { loaded.ui.has_sky = true; any_ui = true; }
+        std::string freg = ui->get_string("font_regular", "");
+        if (!freg.empty() && is_safe_rel_path(freg) && to_lower(fs::path(freg).extension().string()) == ".ttf" && !mod_dir.empty()) {
+            loaded.ui.font_regular_abs = (fs::path(mod_dir) / freg).generic_string();
+            any_ui = true;
+        }
+        std::string fbold = ui->get_string("font_bold", "");
+        if (!fbold.empty() && is_safe_rel_path(fbold) && to_lower(fs::path(fbold).extension().string()) == ".ttf" && !mod_dir.empty()) {
+            loaded.ui.font_bold_abs = (fs::path(mod_dir) / fbold).generic_string();
+            any_ui = true;
+        }
+        std::string mt = ui->get_string("menu_title", "");
+        if (!mt.empty()) { loaded.ui.menu_title = mt.substr(0, 48); any_ui = true; }
+        std::string ms = ui->get_string("menu_subtitle", "");
+        if (!ms.empty()) { loaded.ui.menu_subtitle = ms.substr(0, 80); any_ui = true; }
         std::string banner = ui->get_string("menu_banner", "");
         if (!banner.empty()) {
             loaded.ui.menu_banner = banner.substr(0, 120);
@@ -378,17 +509,64 @@ int l_get_nation(lua_State* L) {
         lua_pushnil(L);
         return 1;
     }
+    char hcol[16];
+    std::snprintf(hcol, sizeof(hcol), "#%02X%02X%02X",
+                  clamp_val(static_cast<int>(std::lround(n->color.r * 255.0f)), 0, 255),
+                  clamp_val(static_cast<int>(std::lround(n->color.g * 255.0f)), 0, 255),
+                  clamp_val(static_cast<int>(std::lround(n->color.b * 255.0f)), 0, 255));
     lua_newtable(L);
     lua_pushinteger(L, n->id); lua_setfield(L, -2, "id");
     lua_pushstring(L, n->name.c_str()); lua_setfield(L, -2, "name");
+    lua_pushstring(L, hcol); lua_setfield(L, -2, "color");
+    lua_pushnumber(L, n->color.r); lua_setfield(L, -2, "r");
+    lua_pushnumber(L, n->color.g); lua_setfield(L, -2, "g");
+    lua_pushnumber(L, n->color.b); lua_setfield(L, -2, "b");
+    if (n->texture_id.empty()) lua_pushnil(L);
+    else lua_pushstring(L, n->texture_id.c_str());
+    lua_setfield(L, -2, "texture");
+    lua_pushstring(L, n->texture_mode == 1 ? "whole_nation" : "per_zone"); lua_setfield(L, -2, "texture_mode");
     lua_pushboolean(L, n->alive ? 1 : 0); lua_setfield(L, -2, "alive");
+    lua_pushinteger(L, n->capital_tile); lua_setfield(L, -2, "capital_tile");
     lua_pushinteger(L, n->tile_count); lua_setfield(L, -2, "tiles");
+    lua_pushinteger(L, n->zone_count); lua_setfield(L, -2, "zone_count");
+    lua_pushinteger(L, n->division_count); lua_setfield(L, -2, "division_count");
     lua_pushnumber(L, n->total_metal); lua_setfield(L, -2, "metal");
     lua_pushnumber(L, n->total_energy); lua_setfield(L, -2, "energy");
     lua_pushnumber(L, n->total_metal_rate); lua_setfield(L, -2, "metal_rate");
     lua_pushnumber(L, n->total_energy_prod); lua_setfield(L, -2, "energy_prod");
     lua_pushnumber(L, n->total_energy_upkeep); lua_setfield(L, -2, "energy_upkeep");
     lua_pushnumber(L, n->infamy); lua_setfield(L, -2, "infamy");
+    return 1;
+}
+
+int l_set_nation_texture(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    if (!st) return 0;
+    NationId id = static_cast<NationId>(luaL_checkinteger(L, 1));
+    Nation* n = st->find_nation(id);
+    if (!n) return 0;
+    std::string tex;
+    if (lua_isstring(L, 2)) tex = std::string(lua_tostring(L, 2)).substr(0, 48);
+    uint8_t mode = n->texture_mode;
+    if (lua_isstring(L, 3)) {
+        std::string ms = to_lower(lua_tostring(L, 3));
+        mode = (ms == "whole" || ms == "whole_nation") ? 1 : 0;
+    }
+    if (n->texture_id != tex || n->texture_mode != mode) {
+        n->texture_id = std::move(tex);
+        n->texture_mode = mode;
+        st->nation_tex_revision++;
+    }
+    return 0;
+}
+
+int l_get_nation_texture(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    if (!st) { lua_pushnil(L); return 1; }
+    NationId id = static_cast<NationId>(luaL_checkinteger(L, 1));
+    const Nation* n = st->find_nation(id);
+    if (!n || n->texture_id.empty()) lua_pushnil(L);
+    else lua_pushstring(L, n->texture_id.c_str());
     return 1;
 }
 
@@ -429,9 +607,177 @@ int l_are_at_war(lua_State* L) {
 int l_play_sound(lua_State* L) {
     GameState* st = get_state_from_lua(L);
     const char* cue = luaL_checkstring(L, 1);
-    if (st && cue && cue[0] != '\0') {
-        st->push_sound_cue(cue);
+    if (!st || !cue || cue[0] == '\0') return 0;
+    float gain = 1.0f;
+    bool loop = false;
+    if (lua_istable(L, 2)) {
+        lua_getfield(L, 2, "gain");
+        if (lua_isnumber(L, -1)) gain = static_cast<float>(lua_tonumber(L, -1));
+        lua_pop(L, 1);
+        lua_getfield(L, 2, "loop");
+        if (lua_isboolean(L, -1)) loop = (lua_toboolean(L, -1) != 0);
+        lua_pop(L, 1);
+    } else if (lua_isnumber(L, 2)) {
+        gain = static_cast<float>(lua_tonumber(L, 2));
     }
+    if (loop) st->start_loop_sound(cue, gain);
+    else st->push_sound_cue(cue, gain);
+    return 0;
+}
+
+int l_stop_sound(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    if (!st) return 0;
+    const char* cue = luaL_optstring(L, 1, "");
+    st->stop_sound_cue(cue ? cue : "");
+    return 0;
+}
+
+int l_real_time(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    lua_pushnumber(L, mgr ? static_cast<lua_Number>(mgr->ctx_real_time()) : 0.0);
+    return 1;
+}
+
+int l_map_set_tile_tint(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    if (!st) return 0;
+    TileId tid = static_cast<TileId>(luaL_checkinteger(L, 1));
+    if (tid < 0 || tid >= static_cast<TileId>(st->tiles.size())) return 0;
+    if (lua_isnil(L, 2)) {
+        auto it = st->mod_tile_overlays.find(tid);
+        if (it != st->mod_tile_overlays.end()) {
+            it->second.tint = {0, 0, 0, 0};
+            if (it->second.label.empty()) st->mod_tile_overlays.erase(it);
+        }
+        return 0;
+    }
+    Color4 c{1, 1, 0, 0.35f};
+    if (lua_isstring(L, 2)) parse_hex_color(lua_tostring(L, 2), c);
+    if (lua_isnumber(L, 3)) c.a = clamp_val(static_cast<float>(lua_tonumber(L, 3)), 0.0f, 1.0f);
+    if (st->mod_tile_overlays.size() < 2048 || st->mod_tile_overlays.count(tid)) {
+        st->mod_tile_overlays[tid].tint = c;
+    }
+    return 0;
+}
+
+int l_map_set_tile_label(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    if (!st) return 0;
+    TileId tid = static_cast<TileId>(luaL_checkinteger(L, 1));
+    if (tid < 0 || tid >= static_cast<TileId>(st->tiles.size())) return 0;
+    if (lua_isnil(L, 2) || (lua_isstring(L, 2) && lua_tostring(L, 2)[0] == '\0')) {
+        auto it = st->mod_tile_overlays.find(tid);
+        if (it != st->mod_tile_overlays.end()) {
+            it->second.label.clear();
+            if (it->second.tint.a <= 0.001f) st->mod_tile_overlays.erase(it);
+        }
+        return 0;
+    }
+    if (st->mod_tile_overlays.size() < 2048 || st->mod_tile_overlays.count(tid)) {
+        st->mod_tile_overlays[tid].label = std::string(luaL_checkstring(L, 2)).substr(0, 48);
+    }
+    return 0;
+}
+
+int l_map_add_line(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    if (!st || st->mod_map_lines.size() >= 128) return 0;
+    TileId a = static_cast<TileId>(luaL_checkinteger(L, 1));
+    TileId b = static_cast<TileId>(luaL_checkinteger(L, 2));
+    if (a < 0 || a >= static_cast<TileId>(st->tiles.size()) ||
+        b < 0 || b >= static_cast<TileId>(st->tiles.size())) return 0;
+    GameState::ModMapLine ln;
+    ln.from = a;
+    ln.to = b;
+    ln.color = Color4::from_hex(0x38BDF8, 0.9f);
+    if (lua_isstring(L, 3)) parse_hex_color(lua_tostring(L, 3), ln.color);
+    if (lua_isnumber(L, 4)) ln.height = clamp_val(static_cast<float>(lua_tonumber(L, 4)), 0.2f, 6.0f);
+    if (lua_isboolean(L, 5)) ln.dashed = (lua_toboolean(L, 5) != 0);
+    st->mod_map_lines.push_back(ln);
+    return 0;
+}
+
+int l_map_clear_overlays(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    if (st) {
+        st->mod_tile_overlays.clear();
+        st->mod_map_lines.clear();
+    }
+    return 0;
+}
+
+int l_storage_set_shared(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    if (!st || st->shared_mod_storage.size() >= 64) return 0;
+    std::string key = get_mod_id_from_lua(L) + ":" + std::string(luaL_checkstring(L, 1)).substr(0, 48);
+    std::string val = std::string(luaL_checkstring(L, 2)).substr(0, 256);
+    st->shared_mod_storage[key] = val;
+    st->shared_storage_rev++;
+    return 0;
+}
+
+int l_storage_get_shared(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    if (!st) { lua_pushnil(L); return 1; }
+    std::string key = get_mod_id_from_lua(L) + ":" + std::string(luaL_checkstring(L, 1)).substr(0, 48);
+    auto it = st->shared_mod_storage.find(key);
+    if (it == st->shared_mod_storage.end()) lua_pushnil(L);
+    else lua_pushstring(L, it->second.c_str());
+    return 1;
+}
+
+int l_net_is_host(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    lua_pushboolean(L, (mgr && mgr->ctx_is_host()) ? 1 : 0);
+    return 1;
+}
+
+int l_net_is_client(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    lua_pushboolean(L, (mgr && mgr->ctx_is_client()) ? 1 : 0);
+    return 1;
+}
+
+int l_net_local_peer_id(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    lua_pushinteger(L, mgr ? mgr->ctx_local_peer_id() : 1);
+    return 1;
+}
+
+int l_net_broadcast(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    if (!mgr) return 0;
+    ModNetOutbound m;
+    m.broadcast = true;
+    m.mod_id = get_mod_id_from_lua(L);
+    m.tag = std::string(luaL_checkstring(L, 1)).substr(0, 48);
+    m.payload = std::string(luaL_optstring(L, 2, "")).substr(0, 2048);
+    mgr->queue_net_outbound(std::move(m));
+    return 0;
+}
+
+int l_net_send_to_host(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    if (!mgr) return 0;
+    ModNetOutbound m;
+    m.to_host = true;
+    m.mod_id = get_mod_id_from_lua(L);
+    m.tag = std::string(luaL_checkstring(L, 1)).substr(0, 48);
+    m.payload = std::string(luaL_optstring(L, 2, "")).substr(0, 2048);
+    mgr->queue_net_outbound(std::move(m));
+    return 0;
+}
+
+int l_net_send_to_peer(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    if (!mgr) return 0;
+    ModNetOutbound m;
+    m.target_peer = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    m.mod_id = get_mod_id_from_lua(L);
+    m.tag = std::string(luaL_checkstring(L, 2)).substr(0, 48);
+    m.payload = std::string(luaL_optstring(L, 3, "")).substr(0, 2048);
+    mgr->queue_net_outbound(std::move(m));
     return 0;
 }
 
@@ -1127,10 +1473,27 @@ int l_ui_create_panel(lua_State* L) {
     lua_getfield(L, 2, "y"); if (lua_isnumber(L, -1)) p->rect.y = static_cast<float>(lua_tonumber(L, -1)); lua_pop(L, 1);
     lua_getfield(L, 2, "w"); if (lua_isnumber(L, -1)) p->rect.w = clamp_val(static_cast<float>(lua_tonumber(L, -1)), 220.0f, 820.0f); lua_pop(L, 1);
     lua_getfield(L, 2, "h"); if (lua_isnumber(L, -1)) p->rect.h = clamp_val(static_cast<float>(lua_tonumber(L, -1)), 140.0f, 640.0f); lua_pop(L, 1);
-    lua_getfield(L, 2, "hotkey"); if (lua_isstring(L, -1)) p->hotkey = std::string(lua_tostring(L, -1)).substr(0, 16); lua_pop(L, 1);
+    lua_getfield(L, 2, "hotkey"); if (lua_isstring(L, -1)) p->hotkey = normalize_mod_key(lua_tostring(L, -1)); lua_pop(L, 1);
     lua_getfield(L, 2, "visible"); if (lua_isboolean(L, -1)) p->visible = (lua_toboolean(L, -1) != 0); lua_pop(L, 1);
+    lua_getfield(L, 2, "auto_focus_input"); if (lua_isboolean(L, -1)) p->auto_focus_input = (lua_toboolean(L, -1) != 0); lua_pop(L, 1);
+    lua_getfield(L, 2, "close_on_hotkey_while_focused"); if (lua_isboolean(L, -1)) p->close_on_hotkey_while_focused = (lua_toboolean(L, -1) != 0); lua_pop(L, 1);
     lua_pushboolean(L, 1);
     return 1;
+}
+
+int l_ui_add_image(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    auto* p = mgr ? mgr->find_panel(luaL_checkstring(L, 1)) : nullptr;
+    if (!p || p->widgets.size() >= 32) return 0;
+    ModUiWidget w;
+    w.kind = ModWidgetKind::Image;
+    w.id = luaL_checkstring(L, 2);
+    w.texture_id = std::string(luaL_checkstring(L, 3)).substr(0, 48);
+    w.img_w = static_cast<float>(luaL_optnumber(L, 4, 160.0));
+    w.img_h = static_cast<float>(luaL_optnumber(L, 5, 96.0));
+    w.same_row = (lua_toboolean(L, 6) != 0);
+    p->widgets.push_back(std::move(w));
+    return 0;
 }
 
 int l_ui_set_visible(lua_State* L) {
@@ -1237,7 +1600,7 @@ int l_ui_clear_log(lua_State* L) {
 int l_input_bind_key(lua_State* L) {
     ModManager* mgr = get_mgr_from_lua(L);
     if (!mgr) return 0;
-    std::string key = to_lower(luaL_checkstring(L, 1));
+    std::string key = normalize_mod_key(luaL_checkstring(L, 1));
     std::string cb = luaL_checkstring(L, 2);
     std::string mod_id = get_mod_id_from_lua(L);
     for (auto& kb : mgr->key_bindings_mut()) {
@@ -1375,12 +1738,16 @@ void register_ch_api(lua_State* L, ModManager* mgr, std::vector<ModToast>* toast
 
     static const luaL_Reg kChFuncs[] = {
         {"sim_time", l_sim_time},
+        {"real_time", l_real_time},
         {"tile_count", l_tile_count},
         {"nation_count", l_nation_count},
         {"get_nation", l_get_nation},
+        {"set_nation_texture", l_set_nation_texture},
+        {"get_nation_texture", l_get_nation_texture},
         {"get_tile", l_get_tile},
         {"are_at_war", l_are_at_war},
         {"play_sound", l_play_sound},
+        {"stop_sound", l_stop_sound},
         {"spawn_effect", l_spawn_effect},
         {"spawn_beam", l_spawn_beam},
         {"push_history", l_push_history},
@@ -1443,6 +1810,7 @@ void register_ch_api(lua_State* L, ModManager* mgr, std::vector<ModToast>* toast
         {"add_label", l_ui_add_label},
         {"add_button", l_ui_add_button},
         {"add_input", l_ui_add_input},
+        {"add_image", l_ui_add_image},
         {"add_log", l_ui_add_log},
         {"clear_log", l_ui_clear_log},
         {nullptr, nullptr}
@@ -1450,6 +1818,30 @@ void register_ch_api(lua_State* L, ModManager* mgr, std::vector<ModToast>* toast
     lua_newtable(L);
     luaL_setfuncs(L, kUiFuncs, 0);
     lua_setfield(L, -2, "ui");
+
+    static const luaL_Reg kMapFuncs[] = {
+        {"set_tile_tint", l_map_set_tile_tint},
+        {"set_tile_label", l_map_set_tile_label},
+        {"add_line", l_map_add_line},
+        {"clear_overlays", l_map_clear_overlays},
+        {nullptr, nullptr}
+    };
+    lua_newtable(L);
+    luaL_setfuncs(L, kMapFuncs, 0);
+    lua_setfield(L, -2, "map");
+
+    static const luaL_Reg kNetFuncs[] = {
+        {"is_host", l_net_is_host},
+        {"is_client", l_net_is_client},
+        {"local_peer_id", l_net_local_peer_id},
+        {"broadcast", l_net_broadcast},
+        {"send_to_host", l_net_send_to_host},
+        {"send_to_peer", l_net_send_to_peer},
+        {nullptr, nullptr}
+    };
+    lua_newtable(L);
+    luaL_setfuncs(L, kNetFuncs, 0);
+    lua_setfield(L, -2, "net");
 
     static const luaL_Reg kInputFuncs[] = {
         {"bind_key", l_input_bind_key},
@@ -1474,6 +1866,8 @@ void register_ch_api(lua_State* L, ModManager* mgr, std::vector<ModToast>* toast
     static const luaL_Reg kStorageFuncs[] = {
         {"set", l_storage_set},
         {"get", l_storage_get},
+        {"set_shared", l_storage_set_shared},
+        {"get_shared", l_storage_get_shared},
         {nullptr, nullptr}
     };
     lua_newtable(L);
@@ -1521,7 +1915,40 @@ bool is_safe_rel_path(const std::string& rel) {
 
 bool is_allowed_extension(const std::string& rel) {
     std::string ext = to_lower(fs::path(rel).extension().string());
-    return ext == ".json" || ext == ".lua" || ext == ".wav" || ext == ".txt" || ext == ".md";
+    return ext == ".json" || ext == ".lua" || ext == ".wav" || ext == ".ogg" ||
+           ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" ||
+           ext == ".ttf" || ext == ".txt" || ext == ".md";
+}
+
+std::string normalize_mod_key(const std::string& raw) {
+    std::string s;
+    for (unsigned char c : raw) {
+        if (c != ' ' && c != '\t') s.push_back(static_cast<char>(std::tolower(c)));
+    }
+    if (s == "`" || s == "~" || s == "grave" || s == "backquote" || s == "\xd1\x91" || s == "\xd0\x81") {
+        return "grave";
+    }
+    return s;
+}
+
+bool validate_image_file_safe(const std::string& path, int* out_w, int* out_h, std::string* out_err) {
+    std::vector<uint8_t> bytes;
+    if (!read_file_bytes(fs::path(path), bytes, kMaxModSingleFileBytes) || bytes.empty()) {
+        if (out_err) *out_err = "Image missing, empty, or exceeds 8 MB limit";
+        return false;
+    }
+    int w = 0, h = 0, comp = 0;
+    if (!stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp)) {
+        if (out_err) *out_err = "Unsupported or corrupted image file";
+        return false;
+    }
+    if (w <= 0 || h <= 0 || w > 2048 || h > 2048) {
+        if (out_err) *out_err = "Image dimensions exceed safe 2048x2048 limit";
+        return false;
+    }
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    return true;
 }
 
 bool inspect_mod_directory(const std::string& dir_path, ModDescriptor& out_desc,
@@ -1767,13 +2194,43 @@ void ModManager::unload_all() {
     all_unit_types_.clear();
     all_effects_.clear();
     all_sounds_.clear();
+    all_textures_.clear();
+    merged_texture_pack_ = ModTexturePack{};
+    merged_locale_en_.clear();
+    merged_locale_ru_.clear();
+    clear_mod_locale_overrides();
     all_planets_.clear();
     panels_.clear();
     key_bindings_.clear();
     console_cmds_.clear();
+    net_outbound_.clear();
     merged_ui_ = ModUiTheme{};
     merged_net_ = ModNetDefaults{};
     tick_accum_ = 0.0f;
+}
+
+static bool semver_ge(const std::string& have, const std::string& need) {
+    if (need.empty()) return true;
+    auto parse = [](const std::string& v) {
+        std::array<int, 3> out{0, 0, 0};
+        size_t pos = 0;
+        for (int i = 0; i < 3 && pos < v.size(); ++i) {
+            size_t dot = v.find('.', pos);
+            std::string part = (dot == std::string::npos) ? v.substr(pos) : v.substr(pos, dot - pos);
+            out[static_cast<size_t>(i)] = std::max(0, std::atoi(part.c_str()));
+            if (dot == std::string::npos) break;
+            pos = dot + 1;
+        }
+        return out;
+    };
+    auto a = parse(have);
+    auto b = parse(need);
+    for (int i = 0; i < 3; ++i) {
+        if (a[static_cast<size_t>(i)] != b[static_cast<size_t>(i)]) {
+            return a[static_cast<size_t>(i)] > b[static_cast<size_t>(i)];
+        }
+    }
+    return true;
 }
 
 void ModManager::scan_and_load(const std::string& mods_dir,
@@ -1817,7 +2274,69 @@ void ModManager::scan_and_load(const std::string& mods_dir,
         parsed_by_id.emplace(desc.id, std::move(mod));
     }
 
+    // Validate dependencies and topologically sort enabled mods so parents always load before children.
+    std::set<std::string> enabled_set;
+    std::vector<std::string> valid_enabled;
     for (const auto& id : enabled_ids) {
+        if (parsed_by_id.count(id) && enabled_set.insert(id).second) valid_enabled.push_back(id);
+    }
+    std::set<std::string> bad_mods;
+    bool changed_bad = true;
+    while (changed_bad) {
+        changed_bad = false;
+        for (const auto& id : valid_enabled) {
+            if (bad_mods.count(id)) continue;
+            const auto& m = parsed_by_id.at(id);
+            for (const auto& dep : m.desc.dependencies) {
+                if (!enabled_set.count(dep.id) || bad_mods.count(dep.id)) {
+                    errors_.push_back(id + ": missing required dependency '" + dep.id + "'");
+                    bad_mods.insert(id);
+                    changed_bad = true;
+                    break;
+                }
+                if (!dep.min_version.empty() && !semver_ge(parsed_by_id.at(dep.id).desc.version, dep.min_version)) {
+                    errors_.push_back(id + ": dependency '" + dep.id + "' requires version >= " + dep.min_version);
+                    bad_mods.insert(id);
+                    changed_bad = true;
+                    break;
+                }
+            }
+        }
+    }
+    std::map<std::string, int> indeg;
+    std::map<std::string, std::vector<std::string>> children;
+    for (const auto& id : valid_enabled) {
+        if (bad_mods.count(id)) continue;
+        indeg[id] = 0;
+    }
+    for (const auto& [id, _] : indeg) {
+        for (const auto& dep : parsed_by_id.at(id).desc.dependencies) {
+            if (indeg.count(dep.id)) {
+                children[dep.id].push_back(id);
+                indeg[id]++;
+            }
+        }
+    }
+    std::queue<std::string> ready;
+    for (const auto& id : valid_enabled) {
+        if (indeg.count(id) && indeg[id] == 0) ready.push(id);
+    }
+    std::vector<std::string> load_order;
+    while (!ready.empty()) {
+        std::string cur = ready.front();
+        ready.pop();
+        load_order.push_back(cur);
+        for (const auto& ch : children[cur]) {
+            if (--indeg[ch] == 0) ready.push(ch);
+        }
+    }
+    if (load_order.size() < indeg.size()) {
+        for (const auto& [id, d] : indeg) {
+            if (d > 0) errors_.push_back(id + ": circular mod dependency detected");
+        }
+    }
+
+    for (const auto& id : load_order) {
         auto it = parsed_by_id.find(id);
         if (it == parsed_by_id.end()) continue;
         LoadedMod mod = std::move(it->second);
@@ -1839,9 +2358,26 @@ void ModManager::scan_and_load(const std::string& mods_dir,
         for (const auto& fx : mod.effects) all_effects_.push_back(fx);
         // Merge sounds
         for (const auto& s : mod.sounds) all_sounds_.push_back(s);
+        // Merge validated textures & texture pack mappings
+        for (const auto& tx : mod.textures) {
+            std::string terr;
+            if (!validate_image_file_safe(tx.abs_path, nullptr, nullptr, &terr)) {
+                errors_.push_back(mod.desc.id + ": texture '" + tx.id + "' rejected: " + terr);
+                continue;
+            }
+            all_textures_.push_back(tx);
+        }
+        for (const auto& kv : mod.texture_pack.biomes) merged_texture_pack_.biomes[kv.first] = kv.second;
+        for (const auto& kv : mod.texture_pack.buildings) merged_texture_pack_.buildings[kv.first] = kv.second;
+        if (!mod.texture_pack.menu_bg.empty()) merged_texture_pack_.menu_bg = mod.texture_pack.menu_bg;
+        if (!mod.texture_pack.menu_logo.empty()) merged_texture_pack_.menu_logo = mod.texture_pack.menu_logo;
+        // Merge locales
+        for (const auto& kv : mod.locale_en) merged_locale_en_[kv.first] = kv.second;
+        for (const auto& kv : mod.locale_ru) merged_locale_ru_[kv.first] = kv.second;
         // Merge planets
         for (const auto& p : mod.planets) all_planets_.push_back(p);
         // Merge UI theme
+        if (mod.ui.dark_mode) merged_ui_.dark_mode = true;
         if (mod.ui.has_accent) {
             merged_ui_.has_accent = true;
             merged_ui_.accent = mod.ui.accent;
@@ -1850,6 +2386,24 @@ void ModManager::scan_and_load(const std::string& mods_dir,
             merged_ui_.has_panel_tint = true;
             merged_ui_.panel_tint = mod.ui.panel_tint;
         }
+        if (mod.ui.has_panel_border) {
+            merged_ui_.has_panel_border = true;
+            merged_ui_.panel_border = mod.ui.panel_border;
+        }
+        if (mod.ui.has_text_primary) {
+            merged_ui_.has_text_primary = true;
+            merged_ui_.text_primary = mod.ui.text_primary;
+        }
+        if (mod.ui.has_sky) {
+            merged_ui_.has_sky = true;
+            merged_ui_.sky_top = mod.ui.sky_top;
+            merged_ui_.sky_bottom = mod.ui.sky_bottom;
+            merged_ui_.halo_col = mod.ui.halo_col;
+        }
+        if (!mod.ui.font_regular_abs.empty()) merged_ui_.font_regular_abs = mod.ui.font_regular_abs;
+        if (!mod.ui.font_bold_abs.empty()) merged_ui_.font_bold_abs = mod.ui.font_bold_abs;
+        if (!mod.ui.menu_title.empty()) merged_ui_.menu_title = mod.ui.menu_title;
+        if (!mod.ui.menu_subtitle.empty()) merged_ui_.menu_subtitle = mod.ui.menu_subtitle;
         if (!mod.ui.menu_banner.empty()) merged_ui_.menu_banner = mod.ui.menu_banner;
         if (!mod.ui.window_title_suffix.empty()) merged_ui_.window_title_suffix = mod.ui.window_title_suffix;
         // Merge network defaults
@@ -1871,6 +2425,9 @@ void ModManager::scan_and_load(const std::string& mods_dir,
         }
         loaded_.push_back(std::move(mod));
     }
+
+    if (!merged_locale_en_.empty()) set_mod_locale_overrides(Language::En, merged_locale_en_);
+    if (!merged_locale_ru_.empty()) set_mod_locale_overrides(Language::Ru, merged_locale_ru_);
 
     if (optional_state) {
         apply_to_game_state(*optional_state);
@@ -2136,10 +2693,10 @@ bool ModManager::call_mod_func(const std::string& mod_id, const std::string& fun
 }
 
 bool ModManager::dispatch_key(GameState& st, const std::string& key_name) {
-    std::string low = to_lower(key_name);
+    std::string low = normalize_mod_key(key_name);
     bool handled = false;
     for (auto& p : panels_) {
-        if (!p.hotkey.empty() && to_lower(p.hotkey) == low) {
+        if (!p.hotkey.empty() && normalize_mod_key(p.hotkey) == low) {
             p.visible = !p.visible;
             handled = true;
         }
@@ -2151,6 +2708,43 @@ bool ModManager::dispatch_key(GameState& st, const std::string& key_name) {
         }
     }
     return handled;
+}
+
+void ModManager::queue_net_outbound(ModNetOutbound msg) {
+    if (net_outbound_.size() >= 64) return;
+    net_outbound_.push_back(std::move(msg));
+}
+
+std::vector<ModNetOutbound> ModManager::drain_net_outbound() {
+    std::vector<ModNetOutbound> out;
+    out.swap(net_outbound_);
+    return out;
+}
+
+void ModManager::hook_on_ui_tick(GameState& st, float real_dt) {
+    if (vms_.empty()) return;
+    call_hook("on_ui_tick", st, 1, [real_dt](lua_State* L) {
+        lua_pushnumber(L, static_cast<lua_Number>(real_dt));
+    });
+}
+
+void ModManager::hook_on_mode_change(GameState& st, const std::string& mode) {
+    if (vms_.empty()) return;
+    call_hook("on_mode_change", st, 1, [&mode](lua_State* L) {
+        lua_pushstring(L, mode.c_str());
+    });
+}
+
+void ModManager::hook_on_net_message(GameState& st, uint32_t sender_peer_id, bool sender_is_host,
+                                     const std::string& mod_id, const std::string& tag,
+                                     const std::string& payload) {
+    if (vms_.empty()) return;
+    call_mod_func(mod_id, "on_net_message", st, 4, [&](lua_State* L) {
+        lua_pushinteger(L, sender_peer_id);
+        lua_pushboolean(L, sender_is_host ? 1 : 0);
+        lua_pushstring(L, tag.c_str());
+        lua_pushstring(L, payload.c_str());
+    });
 }
 
 bool ModManager::dispatch_ui_button(GameState& st, const std::string& panel_id, const std::string& widget_id) {
@@ -2170,6 +2764,15 @@ bool ModManager::dispatch_ui_submit(GameState& st, const std::string& panel_id,
     if (!p) return false;
     for (const auto& w : p->widgets) {
         if (w.id == widget_id && w.kind == ModWidgetKind::Input) {
+            if (!value.empty()) {
+                std::string entry = value.substr(0, 180);
+                if (console_history_.empty() || console_history_.back() != entry) {
+                    console_history_.push_back(std::move(entry));
+                    if (console_history_.size() > 160) {
+                        console_history_.erase(console_history_.begin());
+                    }
+                }
+            }
             return call_mod_func(p->mod_id, w.callback, st, 1, [&value](lua_State* L) {
                 lua_pushstring(L, value.c_str());
             });

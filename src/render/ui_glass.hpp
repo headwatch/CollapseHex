@@ -2,6 +2,7 @@
 
 #include "core/math.hpp"
 #include "core/text_input.hpp"
+#include "mods/mod_manager.hpp"
 #include "render/gl_utils.hpp"
 #include "render/font.hpp"
 #include <string>
@@ -37,6 +38,12 @@ public:
                           const Color4& border = {1.0f, 1.0f, 1.0f, 0.85f},
                           float shadow = 0.16f);
 
+    void draw_textured_rect(const Rect& r, GLuint tex, float radius = 0.0f,
+                            float alpha = 1.0f, const Color4& tint = {1.0f, 1.0f, 1.0f, 1.0f});
+
+    void set_theme_override(const mods::ModUiTheme* theme) { theme_override_ = theme; }
+    const mods::ModUiTheme* theme_override() const { return theme_override_; }
+
     void draw_solid_rect(const Rect& r, float radius, const Color4& fill,
                          const Color4& border = {1.0f, 1.0f, 1.0f, 0.0f});
 
@@ -69,9 +76,11 @@ public:
 private:
     gl::ShaderProgram prog_;
     gl::ShaderProgram vec_prog_;
+    gl::ShaderProgram tex_prog_;
     GLuint vao_ = 0;
     GLuint vbo_ = 0;
     GLuint blur_tex_ = 0;
+    const mods::ModUiTheme* theme_override_ = nullptr;
     float view_w_ = 1280.0f;
     float view_h_ = 720.0f;
     int fb_w_ = 1280;

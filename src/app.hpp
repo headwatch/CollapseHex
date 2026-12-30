@@ -75,6 +75,12 @@ private:
 
     bool running_ = true;
     float time_s_ = 0.0f;
+    double real_time_s_ = 0.0;
+    uint32_t last_sound_seq_ = 0;
+    bool suppress_next_textinput_ = false;
+    AppMode last_hook_mode_ = AppMode::Lobby;
+    std::unordered_map<std::string, float> synced_loop_gains_;
+    TextureStore textures_;
     bool lan_was_connecting_ = false;
 
     // Input state (Hearts of Iron controls)
@@ -109,6 +115,8 @@ private:
     DivisionId target_div_id_ = 0;
 
     void reload_mods();
+    void sync_mod_audio_and_net();
+    bool try_dispatch_mod_hotkey(SDL_Scancode sc);
     void apply_display_settings();
     void sync_paths_to_ui();
     bool resolve_active_text_field(std::string*& out_str, TextInputSpec& out_spec);

@@ -208,6 +208,7 @@ RENDER_SRCS=(
     src/render/gl_utils.cpp
     src/render/camera.cpp
     src/render/font.cpp
+    src/render/texture_store.cpp
     src/render/world_renderer.cpp
     src/render/ui_glass.cpp
     src/render/vector_icons.cpp
@@ -225,6 +226,7 @@ COMMON_FLAGS=(
     -DSDL_MAIN_HANDLED
     -Isrc
     -Ithird_party/lua
+    -Ithird_party/stb
     "-I${SDL2_PREFIX}/include"
     "-I${SDL2_PREFIX}/include/SDL2"
     "-I${SDL2_TTF_PREFIX}/include"
@@ -246,6 +248,10 @@ for src in "${LUA_SRCS[@]}"; do
     fi
 done
 for pid in "${pids[@]}"; do wait "${pid}"; done
+
+echo "[Win64] Compiling vendored stb_vorbis.c with zig cc..."
+STB_VORBIS_OBJ="${OBJ_DIR}/third_party_stb_stb_vorbis.o"
+"${ZIG_BIN}" cc -target x86_64-windows-gnu -std=c99 -O2 -w -c third_party/stb/stb_vorbis.c -o "${STB_VORBIS_OBJ}"
 
 echo "[Win64] Compiling C++ sources with zig c++..."
 ALL_SRCS=("${HEADLESS_SRCS[@]}" "${RENDER_SRCS[@]}" tests/test_suite.cpp)
@@ -286,7 +292,7 @@ fi
 
 echo "[Win64] Linking CollapseHex.exe..."
 "${ZIG_BIN}" c++ -target x86_64-windows-gnu -std=c++20 -O2 -mwindows \
-    "${HEADLESS_OBJS[@]}" "${LUA_OBJS[@]}" "${RENDER_OBJS[@]}" "${EXTRA_RES[@]}" \
+    "${HEADLESS_OBJS[@]}" "${LUA_OBJS[@]}" "${STB_VORBIS_OBJ}" "${RENDER_OBJS[@]}" "${EXTRA_RES[@]}" \
     -o "${DIST_DIR}/CollapseHex.exe" \
     "${SDL2_PREFIX}/lib/libSDL2.dll.a" "${SDL2_TTF_PREFIX}/lib/libSDL2_ttf.dll.a" \
     -lopengl32 -lws2_32 -lgdi32 -luser32 -lshell32 -lole32 -loleaut32 -limm32 -lwinmm -lversion -lsetupapi
@@ -298,7 +304,7 @@ fi
 
 echo "[Win64] Linking test_suite.exe..."
 "${ZIG_BIN}" c++ -target x86_64-windows-gnu -std=c++20 -O2 \
-    "${HEADLESS_OBJS[@]}" "${LUA_OBJS[@]}" "${TEST_OBJ}" \
+    "${HEADLESS_OBJS[@]}" "${LUA_OBJS[@]}" "${STB_VORBIS_OBJ}" "${TEST_OBJ}" \
     -o "${BUILD_ROOT}/test_suite.exe" \
     -lws2_32 -lshell32
 

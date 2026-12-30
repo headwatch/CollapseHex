@@ -13,6 +13,7 @@ UiGlassRenderer::~UiGlassRenderer() {
 bool UiGlassRenderer::init() {
     if (!prog_.build(shaders::kGlassVert, shaders::kGlassFrag, "LiquidGlass")) return false;
     if (!vec_prog_.build(shaders::kVectorVert, shaders::kVectorFrag, "VectorSDF")) return false;
+    if (!tex_prog_.build(shaders::kTexQuadVert, shaders::kTexQuadFrag, "TexQuad")) return false;
     glGenVertexArrays(1, &vao_);
     glGenBuffers(1, &vbo_);
     glBindVertexArray(vao_);
@@ -134,7 +135,41 @@ void UiGlassRenderer::draw_arc_aa(Vec2 center, float radius, float stroke, float
 
 void UiGlassRenderer::draw_glass_panel(const Rect& r, float radius, const Color4& tint,
                                        const Color4& border, float shadow) {
-    emit_quad(r, shadow > 0.0f ? 18.0f : 2.0f, radius, tint, border, 1.0f, shadow);
+    Color4 use_tint = tint;
+    Color4 use_border = border;
+    if (theme_override_) {
+        if (theme_override_->has_panel_tint) use_tint = theme_override_->panel_tint;
+        if (theme_override_->has_panel_border) use_border = theme_override_->panel_border;
+    }
+    emit_quad(r, shadow > 0.0f ? 18.0f : 2.0f, radius, use_tint, use_border, 1.0f, shadow);
+}
+
+void UiGlassRenderer::draw_textured_rect(const Rect& r, GLuint tex, float radius,
+                                         float alpha, const Color4& tint) {
+    if (tex == 0 || r.w <= 0.0f || r.h <= 0.0f || alpha <= 0.005f) return;
+    float verts[12] = {
+        r.x, r.y, r.x + r.w, r.y, r.x + r.w, r.y + r.h,
+        r.x, r.y, r.x + r.w, r.y + r.h, r.x, r.y + r.h
+    };
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDisable(GL_DEPTH_TEST);
+
+    tex_prog_.use();
+    tex_prog_.set_v2("u_viewport", view_w_, view_h_);
+    tex_prog_.set_v4("u_rect", r.x, r.y, r.w, r.h);
+    tex_prog_.set_f("u_radius", radius);
+    tex_prog_.set_f("u_alpha", alpha);
+    tex_prog_.set_v4("u_tint", tint.r, tint.g, tint.b, tint.a);
+    tex_prog_.set_i("u_tex", 0);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glBindVertexArray(vao_);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(verts), verts);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindVertexArray(0);
 }
 
 void UiGlassRenderer::draw_solid_rect(const Rect& r, float radius, const Color4& fill,

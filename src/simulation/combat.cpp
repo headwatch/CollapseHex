@@ -121,6 +121,7 @@ void detonate_nuke(GameState& state, NationId attacker, TileId target_tile) {
 
     // Critical damage + nuke explosion audio cue
     state.push_sound_cue("nuke_explode");
+    state.pending_nuke_events.push_back({target_tile, attacker});
     state.push_vfx(VfxType::NukeExplosion, center.center, center.center, Color4::from_hex(0xF97316), 2.4f);
     {
         std::string aname = state.find_nation(attacker) ? state.find_nation(attacker)->name : ("#" + std::to_string(attacker));

@@ -247,18 +247,38 @@ bool SettingsUiRenderer::draw_settings_modal(AppSettings& settings, SettingsUiSt
             for (int i = st.mods_scroll; i < static_cast<int>(avail.size()) && i < st.mods_scroll + max_show; ++i) {
                 const auto& m = avail[static_cast<size_t>(i)];
                 bool en = settings.is_mod_enabled(m.id);
-                Rect card{cx, cy, cw, 62.0f};
+                Rect card{cx, cy, cw, 66.0f};
                 ui.draw_solid_rect(card, 8.0f, en ? Color4::from_hex(0xEFF6FF, 0.95f) : Color4{0.95f, 0.96f, 0.98f, 0.82f},
                                    en ? Color4::from_hex(0x3B82F6, 0.7f) : Color4{0.12f, 0.16f, 0.22f, 0.14f});
                 font.draw_text(m.name + " v" + m.version, card.x + 12.0f, card.y + 7.0f, 13, ink, true);
                 std::string meta = "by " + m.author + " | " + mods::mod_caps_badges(m.caps) +
                                    " | " + std::to_string(std::max<uint32_t>(1, m.total_bytes / 1024)) + " KB";
                 font.draw_text(meta, card.x + 12.0f, card.y + 26.0f, 10, sub);
-                std::string sha_short = "SHA256: " + m.sha256.substr(0, 16) + "...";
-                font.draw_text(sha_short, card.x + 12.0f, card.y + 42.0f, 10, Color4::from_hex(0x94A3B8));
+                std::string sha_short = "SHA256: " + m.sha256.substr(0, 14) + "...";
+                font.draw_text(sha_short, card.x + 12.0f, card.y + 44.0f, 10, Color4::from_hex(0x94A3B8));
+                if (!m.dependencies.empty()) {
+                    float chip_x = card.x + 160.0f;
+                    for (const auto& dep : m.dependencies) {
+                        bool found = false;
+                        bool dep_on = settings.is_mod_enabled(dep.id);
+                        for (const auto& am : avail) {
+                            if (am.id == dep.id) { found = true; break; }
+                        }
+                        Color4 chip_bg = (found && dep_on) ? Color4::from_hex(0xDCFCE7, 0.95f)
+                                       : (found ? Color4::from_hex(0xFEF3C7, 0.95f) : Color4::from_hex(0xFEE2E2, 0.95f));
+                        Color4 chip_fg = (found && dep_on) ? Color4::from_hex(0x166534)
+                                       : (found ? Color4::from_hex(0x92400E) : Color4::from_hex(0x991B1B));
+                        std::string dlbl = "dep:" + dep.id.substr(0, 14);
+                        float dw = font.measure_text(dlbl, 9, true).x + 10.0f;
+                        if (chip_x + dw > card.x + card.w - 204.0f) break;
+                        ui.draw_solid_rect({chip_x, card.y + 42.0f, dw, 16.0f}, 5.0f, chip_bg, chip_fg.with_alpha(0.35f));
+                        font.draw_text_centered(dlbl, chip_x + dw * 0.5f, card.y + 50.0f, 9, chip_fg, true);
+                        chip_x += dw + 4.0f;
+                    }
+                }
 
                 bool armed = (st.uninstall_confirm_id == m.id && st.uninstall_confirm_timer > 0.0f);
-                if (ui.draw_button(font, {card.x + card.w - 196.0f, card.y + 16.0f, 82.0f, 28.0f},
+                if (ui.draw_button(font, {card.x + card.w - 196.0f, card.y + 18.0f, 82.0f, 28.0f},
                                    armed ? tr("Confirm?", "Точно?") : tr("Remove", "Удалить"),
                                    mouse, clicked, armed, true, Color4::from_hex(0xDC2626), 11)) {
                     if (armed) {
@@ -273,7 +293,7 @@ bool SettingsUiRenderer::draw_settings_modal(AppSettings& settings, SettingsUiSt
                     consumed = true;
                 }
 
-                if (ui.draw_button(font, {card.x + card.w - 106.0f, card.y + 16.0f, 94.0f, 28.0f},
+                if (ui.draw_button(font, {card.x + card.w - 106.0f, card.y + 18.0f, 94.0f, 28.0f},
                                    en ? tr("Enabled", "Включён") : tr("Enable", "Включить"),
                                    mouse, clicked, en, true, en ? Color4::from_hex(0x10B981) : Color4::from_hex(0x64748B), 11)) {
                     act.toggle_mod = true;
@@ -281,7 +301,7 @@ bool SettingsUiRenderer::draw_settings_modal(AppSettings& settings, SettingsUiSt
                     act.mod_new_enabled = !en;
                     consumed = true;
                 }
-                cy += 68.0f;
+                cy += 72.0f;
             }
             if (max_scroll > 0) {
                 if (ui.draw_button(font, {cx, cy, 70.0f, 22.0f}, tr("Prev", "Назад"), mouse, clicked, false, st.mods_scroll > 0, Color4::from_hex(0x64748B), 11)) {

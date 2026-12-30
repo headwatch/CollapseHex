@@ -79,6 +79,8 @@ bool FontRenderer::init() {
         return false;
     }
     if (bold_path_.empty()) bold_path_ = regular_path_;
+    default_regular_path_ = regular_path_;
+    default_bold_path_ = bold_path_;
 
     if (!prog_.build(shaders::kTextVert, shaders::kTextFrag, "Text")) return false;
 
@@ -107,6 +109,25 @@ void FontRenderer::shutdown() {
     fonts_.clear();
     if (vbo_) { glDeleteBuffers(1, &vbo_); vbo_ = 0; }
     if (vao_) { glDeleteVertexArrays(1, &vao_); vao_ = 0; }
+}
+
+void FontRenderer::set_mod_fonts(const std::string& reg_path, const std::string& bold_path) {
+    std::string next_reg = (!reg_path.empty() && file_exists(reg_path.c_str())) ? reg_path : default_regular_path_;
+    std::string next_bold = (!bold_path.empty() && file_exists(bold_path.c_str())) ? bold_path : default_bold_path_;
+    if (next_reg.empty()) next_reg = default_regular_path_;
+    if (next_bold.empty()) next_bold = next_reg;
+    if (next_reg == regular_path_ && next_bold == bold_path_) return;
+    regular_path_ = next_reg;
+    bold_path_ = next_bold;
+    for (auto& [_, tex] : cache_) {
+        if (tex.tex) glDeleteTextures(1, &tex.tex);
+    }
+    cache_.clear();
+    lru_.clear();
+    for (auto& [_, f] : fonts_) {
+        if (f) TTF_CloseFont(f);
+    }
+    fonts_.clear();
 }
 
 TTF_Font* FontRenderer::get_font(int px_size, bool bold) {

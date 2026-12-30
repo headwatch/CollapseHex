@@ -104,6 +104,48 @@ std::pair<std::string, uint16_t> parse_ip_port(const std::string& text) {
     return {ip, static_cast<uint16_t>(p)};
 }
 
+std::string building_tex_key(const GameState& state, BuildingType bt) {
+    switch (bt) {
+        case BuildingType::Mine: return "mine";
+        case BuildingType::Factory: return "factory";
+        case BuildingType::Reactor: return "reactor";
+        case BuildingType::MilitaryFactory: return "military_factory";
+        case BuildingType::Barracks: return "barracks";
+        case BuildingType::Wall: return "wall";
+        case BuildingType::Airport: return "airport";
+        case BuildingType::Seaport: return "seaport";
+        case BuildingType::MissileSilo: return "missile_silo";
+        case BuildingType::AntiAir: return "anti_air";
+        case BuildingType::StorageDepot: return "storage_depot";
+        case BuildingType::SeaMine: return "sea_mine";
+        default: break;
+    }
+    if (is_custom_building(bt)) {
+        int idx = custom_building_index(bt);
+        if (idx >= 0 && idx < mods::kMaxCustomBuildings) {
+            return state.custom_buildings[static_cast<size_t>(idx)].id;
+        }
+    }
+    return {};
+}
+
+void draw_building_icon_ext(UiGlassRenderer& ui, const GameState& state, const HudState& hud,
+                            BuildingType bt, const Rect& r, const Color4& color, float alpha = 1.0f) {
+    if (hud.textures && hud.tex_pack && !hud.tex_pack->buildings.empty() && bt != BuildingType::None) {
+        std::string key = building_tex_key(state, bt);
+        if (!key.empty()) {
+            auto it = hud.tex_pack->buildings.find(key);
+            if (it != hud.tex_pack->buildings.end()) {
+                if (const auto* tex = hud.textures->get(it->second); tex && tex->id != 0) {
+                    ui.draw_textured_rect(r, tex->id, 4.0f, alpha);
+                    return;
+                }
+            }
+        }
+    }
+    draw_building_icon(ui, bt, r, color, alpha);
+}
+
 } // namespace
 
 bool HudRenderer::render(const GameState& state, HudState& hud,
@@ -113,6 +155,7 @@ bool HudRenderer::render(const GameState& state, HudState& hud,
                          const net::LanHost& lan_host, const net::LanClient& lan_client,
                          float zoom_val, HudAction& out_action) {
     blocked_rects_.clear();
+    hud.mod_panel_log_rects.clear();
     hud.has_tooltip = false;
     lmb_held_ = lmb_held;
 
@@ -266,11 +309,18 @@ void HudRenderer::draw_lobby(const GameState& state, HudState& hud, WorldGenConf
                              float view_w, float view_h, Vec2 mouse, bool clicked, bool lmb_held,
                              const net::LanHost& lan_host, const net::LanClient& lan_client,
                              HudAction& act) {
+    if (hud.textures && hud.tex_pack && !hud.tex_pack->menu_bg.empty()) {
+        if (const auto* bg_tex = hud.textures->get(hud.tex_pack->menu_bg); bg_tex && bg_tex->id != 0) {
+            ui.draw_textured_rect({0.0f, 0.0f, view_w, view_h}, bg_tex->id, 0.0f, 0.72f);
+        }
+    }
+
     // ---- LEFT PANEL: Session, Nations, Customization (flush to window edge) ----
     Color4 panel_bg = hud.has_ui_panel_tint
                     ? Color4{hud.ui_panel_tint.r, hud.ui_panel_tint.g, hud.ui_panel_tint.b, clamp_val(hud.hud_opacity * 0.85f, 0.5f, 0.96f)}
                     : Color4{0.96f, 0.985f, 1.0f, clamp_val(hud.hud_opacity * 0.82f, 0.5f, 0.95f)};
     Color4 ui_acc = hud.has_ui_accent ? hud.ui_accent : Color4::from_hex(0x2563EB);
+    Color4 title_col = (hud.theme && hud.theme->has_text_primary) ? hud.theme->text_primary : Color4::from_hex(0x0F172A);
     Rect panel{0.0f, 0.0f, 360.0f, view_h};
     blocked_rects_.push_back(panel);
     ui.draw_glass_panel(panel, 0.0f, panel_bg, {1.0f, 1.0f, 1.0f, 0.92f}, 0.0f);
@@ -279,7 +329,15 @@ void HudRenderer::draw_lobby(const GameState& state, HudState& hud, WorldGenConf
     float w = panel.w - 36.0f;
     float y = panel.y + 14.0f;
 
-    font.draw_text("CollapseHex", x, y, 22, Color4::from_hex(0x0F172A), true);
+    float title_x = x;
+    if (hud.textures && hud.tex_pack && !hud.tex_pack->menu_logo.empty()) {
+        if (const auto* logo_tex = hud.textures->get(hud.tex_pack->menu_logo); logo_tex && logo_tex->id != 0) {
+            ui.draw_textured_rect({x, y - 1.0f, 26.0f, 26.0f}, logo_tex->id, 6.0f, 1.0f);
+            title_x = x + 32.0f;
+        }
+    }
+    const std::string& menu_title = (hud.theme && !hud.theme->menu_title.empty()) ? hud.theme->menu_title : std::string("CollapseHex");
+    font.draw_text(menu_title, title_x, y, 22, title_col, true);
     if (ui.draw_button(font, {x + w - 92, y + 2, 92, 22}, tr("Settings", "Настройки"),
                        mouse, clicked, false, true, Color4::from_hex(0x475569), 10)) {
         act.open_settings = true;
@@ -290,7 +348,10 @@ void HudRenderer::draw_lobby(const GameState& state, HudState& hud, WorldGenConf
         font.draw_text(hud.mod_menu_banner.substr(0, 52), x + 8, y + 3, 9, ui_acc.darken(0.75f), true);
         y += 23;
     } else {
-        font.draw_text(tr("Geodesic Planetary RTS", "Планетарная RTS"), x, y, 10, Color4::from_hex(0x475569));
+        const std::string menu_sub = (hud.theme && !hud.theme->menu_subtitle.empty())
+                                   ? hud.theme->menu_subtitle
+                                   : std::string(tr("Geodesic Planetary RTS", "Планетарная RTS"));
+        font.draw_text(menu_sub, x, y, 10, Color4::from_hex(0x475569));
         y += 17;
     }
 
@@ -2105,7 +2166,7 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
                                is_sel ? Color4::from_hex(0x2563EB, 0.88f) : Color4{1.0f, 1.0f, 1.0f, 0.85f});
             if (clicked && sr.contains(mouse)) hud.selected_slot = s;
 
-            draw_building_icon(ui, sl.type, {sr.x + 6, sr.y + 8, 28, 28}, kIconMonoDark, sl.type == BuildingType::None ? 0.34f : 1.0f);
+            draw_building_icon_ext(ui, state, hud, sl.type, {sr.x + 6, sr.y + 8, 28, 28}, kIconMonoDark, sl.type == BuildingType::None ? 0.34f : 1.0f);
 
             font.draw_text(state.get_building_short_code(sl.type), sr.x + 38, sr.y + 8, 11, Color4::from_hex(0x0F172A), true);
             font.draw_text(std::string(tr("Slot ", "Сл. ")) + std::to_string(s + 1), sr.x + 38, sr.y + 23, 9, Color4::from_hex(0x64748B));
@@ -2704,7 +2765,7 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
 
         float icon_sz = std::min(br.h - 14.0f, 28.0f);
         Rect ibox{br.x + (br.w - icon_sz) * 0.5f, br.y + 3.0f, icon_sz, icon_sz};
-        draw_building_icon(ui, bt, ibox, kIconMonoDark, avail ? 1.0f : 0.30f);
+        draw_building_icon_ext(ui, state, hud, bt, ibox, kIconMonoDark, avail ? 1.0f : 0.30f);
 
         char costb[24];
         std::snprintf(costb, sizeof(costb), tr("%.0fM", "%.0fМ"), eff_cost);
@@ -4083,7 +4144,8 @@ void HudRenderer::draw_mod_panels(const GameState& /*state*/, HudState& hud,
         blocked_rects_.push_back(r);
         ui.draw_glass_panel(r, 14.0f, {0.97f, 0.985f, 1.0f, 0.93f}, {1.0f, 1.0f, 1.0f, 0.95f}, 0.22f);
 
-        font.draw_text(panel.title, r.x + 14.0f, r.y + 10.0f, 13, Color4::from_hex(0x0F172A), true);
+        font.draw_text(panel.title, r.x + 14.0f, r.y + 10.0f, 13,
+                       (hud.theme && hud.theme->has_text_primary) ? hud.theme->text_primary : Color4::from_hex(0x0F172A), true);
         if (ui.draw_button(font, {r.x + r.w - 32.0f, r.y + 7.0f, 24.0f, 22.0f}, "X",
                            mouse, clicked, false, true, Color4::from_hex(0x64748B), 10)) {
             panel.visible = false;
@@ -4140,6 +4202,21 @@ void HudRenderer::draw_mod_panels(const GameState& /*state*/, HudState& hud,
                     w.value.clear();
                 }
                 wy += 32.0f;
+            } else if (w.kind == mods::ModWidgetKind::Image) {
+                if (row_h > 0.0f) { wy += row_h + 6.0f; cur_x = wx; row_h = 0.0f; }
+                const auto* tex = (hud.textures && !w.texture_id.empty()) ? hud.textures->get(w.texture_id) : nullptr;
+                float draw_w = (w.img_w > 0.0f) ? std::min(w.img_w, max_w) : max_w;
+                float draw_h = (w.img_h > 0.0f) ? w.img_h : 96.0f;
+                if (tex && tex->id != 0 && tex->w > 0 && tex->h > 0 && w.img_h <= 0.0f) {
+                    draw_h = clamp_val(draw_w * (static_cast<float>(tex->h) / static_cast<float>(tex->w)), 24.0f, 220.0f);
+                }
+                Rect img_r{wx, wy, draw_w, draw_h};
+                if (tex && tex->id != 0) {
+                    ui.draw_textured_rect(img_r, tex->id, 6.0f, 1.0f);
+                } else {
+                    ui.draw_solid_rect(img_r, 6.0f, Color4{0.88f, 0.91f, 0.95f, 0.72f});
+                }
+                wy += draw_h + 6.0f;
             }
         }
         if (row_h > 0.0f) wy += row_h + 8.0f;
@@ -4148,15 +4225,27 @@ void HudRenderer::draw_mod_panels(const GameState& /*state*/, HudState& hud,
         float log_h = (r.y + r.h - 10.0f) - wy;
         if (log_h >= 36.0f) {
             Rect lb{wx, wy, max_w, log_h};
+            hud.mod_panel_log_rects.push_back({panel.id, lb});
             ui.draw_solid_rect(lb, 8.0f, Color4{0.93f, 0.96f, 0.99f, 0.80f}, Color4{0.12f, 0.16f, 0.22f, 0.14f});
             int max_lines = std::max(1, static_cast<int>((log_h - 10.0f) / 15.0f));
             int total = static_cast<int>(panel.log_lines.size());
-            int start = std::max(0, total - max_lines);
+            int max_scroll = std::max(0, total - max_lines);
+            panel.log_scroll = std::clamp(panel.log_scroll, 0, max_scroll);
+            int start = std::max(0, total - max_lines - panel.log_scroll);
+            int end = std::min(total, start + max_lines);
             float ly = lb.y + 6.0f;
-            for (int li = start; li < total; ++li) {
+            for (int li = start; li < end; ++li) {
                 font.draw_text(panel.log_lines[static_cast<size_t>(li)].first, lb.x + 8.0f, ly, 10,
                                panel.log_lines[static_cast<size_t>(li)].second);
                 ly += 15.0f;
+            }
+            if (max_scroll > 0) {
+                float track_h = lb.h - 12.0f;
+                float thumb_h = std::max(16.0f, track_h * (static_cast<float>(max_lines) / static_cast<float>(total)));
+                float frac = 1.0f - static_cast<float>(panel.log_scroll) / static_cast<float>(max_scroll);
+                float thumb_y = lb.y + 6.0f + (track_h - thumb_h) * frac;
+                ui.draw_solid_rect({lb.x + lb.w - 7.0f, lb.y + 6.0f, 3.0f, track_h}, 1.5f, Color4{0.12f, 0.16f, 0.22f, 0.12f});
+                ui.draw_solid_rect({lb.x + lb.w - 7.0f, thumb_y, 3.0f, thumb_h}, 1.5f, Color4{0.15f, 0.39f, 0.92f, 0.65f});
             }
         }
     }

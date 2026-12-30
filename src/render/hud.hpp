@@ -4,6 +4,7 @@
 #include "core/types.hpp"
 #include "net/lan_net.hpp"
 #include "render/font.hpp"
+#include "render/texture_store.hpp"
 #include "render/ui_glass.hpp"
 #include "simulation/commands.hpp"
 #include "simulation/game_state.hpp"
@@ -203,6 +204,10 @@ struct HudState {
     Color4 ui_panel_tint{0.96f, 0.98f, 1.0f, 0.88f};
     std::string mod_menu_banner;
     std::vector<mods::ModPlanetPreset> mod_planets;
+    const TextureStore* textures = nullptr;
+    const mods::ModUiTheme* theme = nullptr;
+    const mods::ModTexturePack* tex_pack = nullptr;
+    std::vector<std::pair<std::string, Rect>> mod_panel_log_rects;
     NationId diplo_selected_nation = 2;
     std::vector<SaveFileMeta> save_list;
     std::string selected_save_path;

@@ -37,7 +37,9 @@ enum class MsgType : uint8_t {
     S2C_Kicked = 15,
     S2C_Pong = 16,
     S2C_ModManifestList = 17,
-    S2C_ModChunk = 18
+    S2C_ModChunk = 18,
+    C2S_ModNetMsg = 19,
+    S2C_ModNetMsg = 20
 };
 
 struct LobbyParticipant {
@@ -599,6 +601,48 @@ inline void write_snapshot(ByteWriter& w, const GameState& st) {
         w.u8(ob.from_ultimatum ? 1 : 0);
         w.str(ob.label);
     }
+
+    // Modding v3 sync tail: nation textures, audio loops/events, and shared mod storage
+    uint16_t ntex_cnt = 0;
+    for (const auto& n : st.nations) {
+        if (!n.texture_id.empty() || n.texture_mode != 0) ++ntex_cnt;
+    }
+    ntex_cnt = static_cast<uint16_t>(std::min<uint16_t>(ntex_cnt, 128));
+    w.u16(ntex_cnt);
+    uint16_t ntex_written = 0;
+    for (const auto& n : st.nations) {
+        if (ntex_written >= ntex_cnt) break;
+        if (n.texture_id.empty() && n.texture_mode == 0) continue;
+        w.u16(n.id);
+        w.str(n.texture_id.substr(0, 64));
+        w.u8(n.texture_mode == 1 ? 1 : 0);
+        ++ntex_written;
+    }
+    uint8_t ls_cnt = static_cast<uint8_t>(std::min<size_t>(st.active_loop_sounds.size(), 16));
+    w.u8(ls_cnt);
+    for (uint8_t i = 0; i < ls_cnt; ++i) {
+        w.str(st.active_loop_sounds[i].cue.substr(0, 64));
+        w.f32(clamp_val(st.active_loop_sounds[i].gain, 0.0f, 2.0f));
+    }
+    uint8_t se_cnt = static_cast<uint8_t>(std::min<size_t>(st.recent_sound_events.size(), 16));
+    w.u8(se_cnt);
+    size_t se_start = st.recent_sound_events.size() - se_cnt;
+    for (size_t i = se_start; i < st.recent_sound_events.size(); ++i) {
+        const auto& se = st.recent_sound_events[i];
+        w.u32(se.seq);
+        w.str(se.cue.substr(0, 64));
+        w.f32(clamp_val(se.gain, 0.0f, 2.0f));
+    }
+    w.u32(st.shared_storage_rev);
+    uint16_t kv_cnt = static_cast<uint16_t>(std::min<size_t>(st.shared_mod_storage.size(), 64));
+    w.u16(kv_cnt);
+    uint16_t kv_written = 0;
+    for (const auto& [k, v] : st.shared_mod_storage) {
+        if (kv_written >= kv_cnt) break;
+        w.str(k.substr(0, 64));
+        w.str(v.substr(0, 512));
+        ++kv_written;
+    }
 }
 
 inline bool read_snapshot(ByteReader& r, GameState& st) {
@@ -968,6 +1012,64 @@ inline bool read_snapshot(ByteReader& r, GameState& st) {
             ob.from_ultimatum = (r.u8() != 0);
             ob.label = r.str();
         }
+    }
+    if (r.remaining() > 0) {
+        uint16_t ntex_cnt = r.u16();
+        if (!r.ok() || ntex_cnt > 128) return false;
+        std::unordered_map<NationId, std::pair<std::string, uint8_t>> ntex_map;
+        ntex_map.reserve(ntex_cnt);
+        for (uint16_t i = 0; i < ntex_cnt; ++i) {
+            NationId nid = r.u16();
+            std::string tid = r.str();
+            uint8_t mode = (r.u8() == 1) ? 1 : 0;
+            if (!r.ok()) return false;
+            ntex_map[nid] = {tid.substr(0, 64), mode};
+        }
+        bool tex_changed = false;
+        for (auto& n : st.nations) {
+            auto it = ntex_map.find(n.id);
+            const std::string want_tid = (it != ntex_map.end()) ? it->second.first : std::string{};
+            const uint8_t want_mode = (it != ntex_map.end()) ? it->second.second : 0;
+            if (n.texture_id != want_tid || n.texture_mode != want_mode) {
+                n.texture_id = want_tid;
+                n.texture_mode = want_mode;
+                tex_changed = true;
+            }
+        }
+        if (tex_changed) ++st.nation_tex_revision;
+
+        uint8_t ls_cnt = r.u8();
+        if (!r.ok() || ls_cnt > 16) return false;
+        st.active_loop_sounds.clear();
+        for (uint8_t i = 0; i < ls_cnt; ++i) {
+            std::string cue = r.str();
+            float gain = clamp_val(r.f32(), 0.0f, 2.0f);
+            if (!r.ok()) return false;
+            if (!cue.empty()) st.active_loop_sounds.push_back({cue.substr(0, 64), gain});
+        }
+
+        uint8_t se_cnt = r.u8();
+        if (!r.ok() || se_cnt > 16) return false;
+        st.recent_sound_events.clear();
+        for (uint8_t i = 0; i < se_cnt; ++i) {
+            uint32_t seq = r.u32();
+            std::string cue = r.str();
+            float gain = clamp_val(r.f32(), 0.0f, 2.0f);
+            if (!r.ok()) return false;
+            if (!cue.empty()) st.recent_sound_events.push_back({seq, cue.substr(0, 64), gain});
+        }
+
+        uint32_t rev = r.u32();
+        uint16_t kv_cnt = r.u16();
+        if (!r.ok() || kv_cnt > 64) return false;
+        st.shared_mod_storage.clear();
+        for (uint16_t i = 0; i < kv_cnt; ++i) {
+            std::string k = r.str();
+            std::string v = r.str();
+            if (!r.ok()) return false;
+            if (!k.empty()) st.shared_mod_storage[k.substr(0, 64)] = v.substr(0, 512);
+        }
+        st.shared_storage_rev = rev;
     }
     st.sanitize_divisions();
     return r.ok();

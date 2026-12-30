@@ -2533,6 +2533,13 @@ void Simulation::step(float dt) {
     state_.sanitize_divisions();
     aggregate_nation_stats();
     if (mod_mgr_) {
+        if (!state_.pending_nuke_events.empty()) {
+            auto nukes = std::move(state_.pending_nuke_events);
+            state_.pending_nuke_events.clear();
+            for (const auto& ne : nukes) {
+                mod_mgr_->hook_on_nuke_detonate(state_, ne.target, ne.attacker);
+            }
+        }
         mod_mgr_->hook_on_tick(state_, dt);
     }
     if (state_.sim_time >= state_.next_stats_sample_time) {

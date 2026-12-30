@@ -5416,6 +5416,481 @@ static void test_cluster_box_and_shift_selection_completeness() {
     pass("Cluster full-group selection/move (8/8) & softened overstack penalties");
 }
 
+static void write_png_chunk(std::vector<uint8_t>& out, const char type[4], const std::vector<uint8_t>& data) {
+    auto push_be32 = [&](uint32_t v) {
+        out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+        out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+        out.push_back(static_cast<uint8_t>(v & 0xFF));
+    };
+    push_be32(static_cast<uint32_t>(data.size()));
+    size_t crc_start = out.size();
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>(type[i]));
+    out.insert(out.end(), data.begin(), data.end());
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = crc_start; i < out.size(); ++i) {
+        crc ^= out[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    push_be32(crc ^ 0xFFFFFFFFu);
+}
+
+static std::vector<uint8_t> make_test_png(uint32_t w, uint32_t h, bool include_tiny_idat) {
+    std::vector<uint8_t> png = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    std::vector<uint8_t> ihdr = {
+        static_cast<uint8_t>((w >> 24) & 0xFF), static_cast<uint8_t>((w >> 16) & 0xFF),
+        static_cast<uint8_t>((w >> 8) & 0xFF), static_cast<uint8_t>(w & 0xFF),
+        static_cast<uint8_t>((h >> 24) & 0xFF), static_cast<uint8_t>((h >> 16) & 0xFF),
+        static_cast<uint8_t>((h >> 8) & 0xFF), static_cast<uint8_t>(h & 0xFF),
+        8, 6, 0, 0, 0
+    };
+    write_png_chunk(png, "IHDR", ihdr);
+    if (include_tiny_idat) {
+        write_png_chunk(png, "IDAT", {0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01});
+    }
+    write_png_chunk(png, "IEND", {});
+    return png;
+}
+
+static void write_bin_file(const std::filesystem::path& p, const std::vector<uint8_t>& bytes) {
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream f(p, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+
+static void test_mod_dependencies_and_topological_sort() {
+    namespace fs = std::filesystem;
+    fs::path tmp = fs::temp_directory_path() / "ch_test_mod_deps";
+    fs::remove_all(tmp);
+    fs::create_directories(tmp / "mods");
+
+    write_text_file(tmp / "mods" / "z_base" / "mod.json", R"({
+        "id": "base_mod",
+        "name": "Base Mod",
+        "version": "1.2.0",
+        "author": "Test",
+        "entry_script": "main.lua"
+    })");
+    write_text_file(tmp / "mods" / "z_base" / "main.lua", R"(
+        function on_load()
+            ch.set_nation_texture(1, "from_base", "per_zone")
+            ch.storage.set_shared("ran", "base")
+        end
+    )");
+
+    write_text_file(tmp / "mods" / "a_child" / "mod.json", R"({
+        "id": "child_mod",
+        "name": "Child Mod",
+        "version": "1.0.0",
+        "author": "Test",
+        "dependencies": [{"id": "base_mod", "min_version": "1.2.0"}],
+        "entry_script": "main.lua"
+    })");
+    write_text_file(tmp / "mods" / "a_child" / "main.lua", R"(
+        function on_load()
+            local prev = ch.get_nation_texture(1) or ""
+            ch.storage.set_shared("saw", prev .. ":child")
+        end
+    )");
+
+    write_text_file(tmp / "mods" / "bad_miss" / "mod.json", R"({
+        "id": "needs_missing",
+        "name": "Needs Missing",
+        "version": "1.0.0",
+        "dependencies": ["nonexistent_mod"]
+    })");
+
+    write_text_file(tmp / "mods" / "bad_ver" / "mod.json", R"({
+        "id": "needs_v2",
+        "name": "Needs V2",
+        "version": "1.0.0",
+        "dependencies": [{"id": "base_mod", "min_version": "2.0.0"}]
+    })");
+
+    write_text_file(tmp / "mods" / "cyc_a" / "mod.json", R"({
+        "id": "cyc_a",
+        "name": "Cycle A",
+        "version": "1.0.0",
+        "dependencies": ["cyc_b"]
+    })");
+    write_text_file(tmp / "mods" / "cyc_b" / "mod.json", R"({
+        "id": "cyc_b",
+        "name": "Cycle B",
+        "version": "1.0.0",
+        "dependencies": ["cyc_a"]
+    })");
+
+    Simulation sim;
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 9401ULL;
+    sim.new_game(wcfg, 1);
+
+    mods::ModManager mgr;
+    mgr.scan_and_load((tmp / "mods").string(), {"child_mod", "base_mod"}, &sim.state());
+    CHECK(mgr.loaded_mods().size() == 2);
+    CHECK(mgr.loaded_mods()[0].desc.id == "base_mod");
+    CHECK(mgr.loaded_mods()[1].desc.id == "child_mod");
+    CHECK(sim.state().shared_mod_storage["base_mod:ran"] == "base");
+    CHECK(sim.state().shared_mod_storage["child_mod:saw"] == "from_base:child");
+
+    mods::ModManager mgr_err;
+    mgr_err.scan_and_load((tmp / "mods").string(), {"base_mod", "needs_missing", "needs_v2", "cyc_a", "cyc_b"}, &sim.state());
+    CHECK(mgr_err.loaded_mods().size() == 1);
+    CHECK(mgr_err.loaded_mods()[0].desc.id == "base_mod");
+    CHECK(mgr_err.errors().size() >= 3);
+
+    fs::remove_all(tmp);
+    pass("Mod dependencies, semver min_version, topological sort & cycle/missing rejection");
+}
+
+static void test_mod_media_extensions_and_image_ogg_security() {
+    namespace fs = std::filesystem;
+    fs::path tmp = fs::temp_directory_path() / "ch_test_mod_media";
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+
+    CHECK(mods::is_allowed_extension("assets/music.ogg"));
+    CHECK(mods::is_allowed_extension("assets/bg.PNG"));
+    CHECK(mods::is_allowed_extension("assets/flag.jpg"));
+    CHECK(mods::is_allowed_extension("assets/icon.jpeg"));
+    CHECK(mods::is_allowed_extension("assets/tex.bmp"));
+    CHECK(mods::is_allowed_extension("assets/ui.ttf"));
+    CHECK(!mods::is_allowed_extension("evil.exe"));
+    CHECK(!mods::is_allowed_extension("lib.so"));
+    CHECK(!mods::is_allowed_extension("plugin.dll"));
+    CHECK(!mods::is_allowed_extension("run.sh"));
+
+    fs::path ok_png = tmp / "ok.png";
+    fs::path bomb_png = tmp / "bomb.png";
+    write_bin_file(ok_png, make_test_png(2, 2, true));
+    write_bin_file(bomb_png, make_test_png(4096, 4096, true));
+
+    int w = 0, h = 0;
+    std::string err;
+    CHECK(mods::validate_image_file_safe(ok_png.string(), &w, &h, &err));
+    CHECK(w == 2 && h == 2);
+    CHECK(!mods::validate_image_file_safe(bomb_png.string(), &w, &h, &err));
+
+    GameState st;
+    st.start_loop_sound("theme", 0.5f);
+    st.start_loop_sound("theme", 0.8f); // deduplicates and updates gain
+    CHECK(st.active_loop_sounds.size() == 1);
+    CHECK(std::abs(st.active_loop_sounds[0].gain - 0.8f) < 0.001f);
+    st.start_loop_sound("amb", 0.4f);
+    CHECK(st.active_loop_sounds.size() == 2);
+    st.stop_sound_cue("theme");
+    CHECK(st.active_loop_sounds.size() == 1 && st.active_loop_sounds[0].cue == "amb");
+    st.stop_sound_cue("");
+    CHECK(st.active_loop_sounds.empty());
+    st.push_sound_cue("sfx1", 0.9f);
+    st.push_sound_cue("sfx2", 1.1f);
+    CHECK(st.recent_sound_events.size() == 2);
+    CHECK(st.recent_sound_events[1].seq > st.recent_sound_events[0].seq);
+
+    fs::remove_all(tmp);
+    pass("Mod media extensions, PNG header bomb rejection & GameState audio cue/loop API");
+}
+
+static void test_mod_v3_textures_audio_overlays_and_v14_save() {
+    namespace fs = std::filesystem;
+    fs::path tmp = fs::temp_directory_path() / "ch_test_mod_v3";
+    fs::remove_all(tmp);
+    fs::create_directories(tmp / "mods" / "v3_pack" / "assets");
+
+    write_bin_file(tmp / "mods" / "v3_pack" / "assets" / "flag.png", make_test_png(4, 4, true));
+    std::vector<uint8_t> wav = {
+        'R','I','F','F', 36,0,0,0, 'W','A','V','E',
+        'f','m','t',' ', 16,0,0,0, 1,0, 1,0, 0x44,0xAC,0,0, 0x88,0x58,1,0, 2,0, 16,0,
+        'd','a','t','a', 0,0,0,0
+    };
+    write_bin_file(tmp / "mods" / "v3_pack" / "assets" / "bgm.wav", wav);
+
+    write_text_file(tmp / "mods" / "v3_pack" / "mod.json", R"({
+        "id": "v3_pack",
+        "name": "V3 Pack",
+        "version": "1.0.0",
+        "textures": {"flag": "assets/flag.png"},
+        "sounds": {"bgm": "assets/bgm.wav"},
+        "entry_script": "main.lua"
+    })");
+    write_text_file(tmp / "mods" / "v3_pack" / "main.lua", R"(
+        function on_load()
+            local n = ch.get_nation(1)
+            assert(n ~= nil and n.color ~= nil and n.r ~= nil and n.g ~= nil and n.b ~= nil)
+            ch.set_nation_texture(1, "flag", "whole_nation")
+            assert(ch.get_nation_texture(1) == "flag")
+            ch.play_sound("bgm", {loop = true, gain = 0.7})
+            ch.map.set_tile_tint(0, "#FF0000", 0.5)
+            ch.map.set_tile_label(0, "HQ")
+            ch.map.add_line(0, 1, "#00FF00", 1.2, true)
+            ch.storage.set_shared("k", "v")
+            assert(ch.storage.get_shared("k") == "v")
+            ch.storage.set_shared("rt_ok", ch.real_time() >= 12.25 and "1" or "0")
+        end
+        function on_match_start()
+            ch.storage.set_shared("started", "1")
+        end
+        function on_ui_tick(dt)
+            ch.storage.set_shared("ui_tick", "1")
+        end
+        function on_mode_change(mode)
+            ch.storage.set_shared("mode", mode)
+        end
+        function on_nuke_detonate(tile, attacker)
+            ch.storage.set_shared("nuke", tostring(tile) .. ":" .. tostring(attacker))
+        end
+    )");
+
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 9403ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    mods::ModManager mgr;
+    sim.set_mod_manager(&mgr);
+    mgr.set_real_time(12.5);
+    mgr.scan_and_load((tmp / "mods").string(), {"v3_pack"}, &sim.state());
+    CHECK(mgr.errors().empty());
+    CHECK(mgr.loaded_mods().size() == 1);
+
+    auto* n1 = sim.state().find_nation(1);
+    CHECK(n1 && n1->texture_id == "flag" && n1->texture_mode == 1);
+    CHECK(sim.state().nation_tex_revision > 0);
+    CHECK(sim.state().active_loop_sounds.size() == 1 && sim.state().active_loop_sounds[0].cue == "bgm");
+    CHECK(std::abs(sim.state().active_loop_sounds[0].gain - 0.7f) < 0.01f);
+    CHECK(sim.state().mod_tile_overlays.count(0) == 1 && sim.state().mod_tile_overlays[0].label == "HQ");
+    CHECK(sim.state().mod_map_lines.size() == 1);
+    CHECK(sim.state().shared_mod_storage["v3_pack:k"] == "v");
+    CHECK(sim.state().shared_mod_storage["v3_pack:rt_ok"] == "1");
+
+    mgr.hook_on_match_start(sim.state());
+    mgr.hook_on_ui_tick(sim.state(), 0.016f);
+    mgr.hook_on_mode_change(sim.state(), "playing");
+    sim.state().pending_nuke_events.push_back({0, 1});
+    sim.step(0.05f);
+    CHECK(sim.state().shared_mod_storage["v3_pack:started"] == "1");
+    CHECK(sim.state().shared_mod_storage["v3_pack:ui_tick"] == "1");
+    CHECK(sim.state().shared_mod_storage["v3_pack:mode"] == "playing");
+    CHECK(sim.state().shared_mod_storage["v3_pack:nuke"] == "0:1");
+
+    // Round-trip .collex v14 save/load
+    CHECK(kCollexSchemaVersion == 14);
+    std::string sp = (tmp / "v14.collex").string();
+    std::string err;
+    CHECK(save_collex_file(sp, sim.state(), 1, "v14_test", &err));
+    GameState loaded;
+    NationId pnat = 0;
+    CHECK(load_collex_file(sp, loaded, pnat, &err));
+    CHECK(pnat == 1);
+    const auto* ln1 = loaded.find_nation(1);
+    CHECK(ln1 && ln1->texture_id == "flag" && ln1->texture_mode == 1);
+    CHECK(loaded.active_loop_sounds.size() == 1 && loaded.active_loop_sounds[0].cue == "bgm");
+    CHECK(loaded.shared_mod_storage["v3_pack:k"] == "v");
+
+    fs::remove_all(tmp);
+    pass("Modding v3 textures, audio loops, map overlays, lifecycle hooks & .collex v14 round-trip");
+}
+
+static void test_mod_lan_messaging_and_synced_audio_textures() {
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 9404ULL;
+    Simulation hsim, csim;
+    hsim.new_game(wcfg, 1);
+    csim.new_game(wcfg, 1);
+
+    auto* hn1 = hsim.state().find_nation(1);
+    CHECK(hn1 != nullptr);
+    float metal_before = hn1->total_metal;
+    hn1->texture_id = "banner";
+    hn1->texture_mode = 1;
+    ++hsim.state().nation_tex_revision;
+    hsim.state().start_loop_sound("theme", 0.6f);
+    hsim.state().push_sound_cue("boom", 0.9f);
+    hsim.state().shared_mod_storage["round"] = "3";
+    ++hsim.state().shared_storage_rev;
+
+    net::LanHost host;
+    CHECK(host.start(28575, "ModV3Room", 0));
+    host.set_host_nation(1);
+    net::LanClient cli;
+    CHECK(cli.connect_to("127.0.0.1", 28575, "Peer"));
+
+    bool joined = false;
+    for (int i = 0; i < 60; ++i) {
+        host.tick(0.05f, hsim, false, wcfg);
+        bool s = false, l = false, f = false;
+        cli.tick(0.05f, csim, s, l, f);
+        if (cli.is_connected() && host.connected_clients() == 1 && l) { joined = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(joined);
+    host.broadcast_start(hsim, wcfg);
+
+    bool got_snap = false;
+    for (int i = 0; i < 60; ++i) {
+        host.tick(0.05f, hsim, true, wcfg);
+        bool s = false, l = false, f = false;
+        cli.tick(0.05f, csim, s, l, f);
+        if (s) { got_snap = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(got_snap);
+    auto* cn1 = csim.state().find_nation(1);
+    CHECK(cn1 && cn1->texture_id == "banner" && cn1->texture_mode == 1);
+    CHECK(csim.state().active_loop_sounds.size() == 1 && csim.state().active_loop_sounds[0].cue == "theme");
+    CHECK(!csim.state().recent_sound_events.empty() && csim.state().recent_sound_events.back().cue == "boom");
+    CHECK(csim.state().shared_mod_storage["round"] == "3");
+
+    // Clear texture & stop loop on host and confirm client clears them too
+    uint32_t prev_rev = csim.state().nation_tex_revision;
+    hn1->texture_id.clear();
+    hn1->texture_mode = 0;
+    ++hsim.state().nation_tex_revision;
+    hsim.state().stop_sound_cue("theme");
+
+    bool cleared = false;
+    for (int i = 0; i < 60; ++i) {
+        host.tick(0.05f, hsim, true, wcfg);
+        bool s = false, l = false, f = false;
+        cli.tick(0.05f, csim, s, l, f);
+        if (s && cn1->texture_id.empty() && csim.state().active_loop_sounds.empty()) {
+            cleared = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(cleared);
+    CHECK(csim.state().nation_tex_revision > prev_rev);
+
+    // Bidirectional safe mod messaging (never runs arbitrary client commands on host)
+    cli.send_mod_msg_to_host("sync_mod", "ping", "hello");
+    bool host_got = false;
+    for (int i = 0; i < 40; ++i) {
+        host.tick(0.05f, hsim, true, wcfg);
+        auto msgs = host.drain_incoming_mod_msgs();
+        if (!msgs.empty()) {
+            CHECK(msgs[0].sender_peer_id > 0 && !msgs[0].sender_is_host);
+            CHECK(msgs[0].mod_id == "sync_mod" && msgs[0].tag == "ping" && msgs[0].payload == "hello");
+            host_got = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(host_got);
+    CHECK(std::abs(hsim.state().find_nation(1)->total_metal - metal_before) < 0.01f);
+
+    host.send_mod_msg_broadcast("sync_mod", "pong", "world");
+    bool cli_got = false;
+    for (int i = 0; i < 40; ++i) {
+        host.tick(0.05f, hsim, true, wcfg);
+        bool s = false, l = false, f = false;
+        cli.tick(0.05f, csim, s, l, f);
+        auto msgs = cli.drain_incoming_mod_msgs();
+        if (!msgs.empty()) {
+            CHECK(msgs[0].sender_is_host && msgs[0].mod_id == "sync_mod");
+            CHECK(msgs[0].tag == "pong" && msgs[0].payload == "world");
+            cli_got = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(cli_got);
+
+    cli.disconnect();
+    host.stop();
+    pass("LAN snapshot sync for nation textures/audio/shared storage & safe mod net messaging");
+}
+
+static void test_mod_locales_theme_and_scancode_console_ux() {
+    namespace fs = std::filesystem;
+    fs::path tmp = fs::temp_directory_path() / "ch_test_mod_loc_ux";
+    fs::remove_all(tmp);
+    fs::create_directories(tmp / "mods" / "ui_mod" / "assets");
+
+    write_bin_file(tmp / "mods" / "ui_mod" / "assets" / "f.ttf", {0x00, 0x01, 0x00, 0x00});
+    write_bin_file(tmp / "mods" / "ui_mod" / "assets" / "p.png", make_test_png(2, 2, true));
+    write_text_file(tmp / "mods" / "ui_mod" / "mod.json", R"({
+        "id": "ui_mod",
+        "name": "UI Mod",
+        "version": "1.0.0",
+        "textures": {"p_tex": "assets/p.png", "m_tex": "assets/p.png", "bg": "assets/p.png", "lg": "assets/p.png"},
+        "texture_pack": {
+            "biomes": {"plains": "p_tex"},
+            "buildings": {"mine": "m_tex"},
+            "menu_bg": "bg",
+            "menu_logo": "lg"
+        },
+        "ui": {
+            "dark_mode": true,
+            "sky_top": "#0B1220",
+            "sky_bottom": "#1E293B",
+            "halo": "#38BDF8",
+            "menu_title": "StarHex",
+            "menu_subtitle": "Modded",
+            "font_regular": "assets/f.ttf"
+        },
+        "locales": {
+            "en": {"Settings": "OptionsX"},
+            "ru": {"Settings": "ОпцииX"}
+        }
+    })");
+
+    CHECK(mods::normalize_mod_key("`") == "grave");
+    CHECK(mods::normalize_mod_key("~") == "grave");
+    CHECK(mods::normalize_mod_key("grave") == "grave");
+    CHECK(mods::normalize_mod_key("GRAVE") == "grave");
+    CHECK(mods::normalize_mod_key("\xD1\x91") == "grave"); // UTF-8 ё
+    CHECK(mods::normalize_mod_key("\xD0\x81") == "grave"); // UTF-8 Ё
+
+    mods::ModManager mgr;
+    mgr.scan_and_load((tmp / "mods").string(), {"ui_mod"});
+    CHECK(mgr.errors().empty());
+    const auto& th = mgr.merged_ui_theme();
+    CHECK(th.dark_mode && th.has_sky);
+    CHECK(th.menu_title == "StarHex" && th.menu_subtitle == "Modded");
+    CHECK(!th.font_regular_abs.empty());
+    const auto& tp = mgr.merged_texture_pack();
+    CHECK(tp.biomes.count("plains") == 1 && tp.biomes.at("plains") == "p_tex");
+    CHECK(tp.buildings.count("mine") == 1 && tp.buildings.at("mine") == "m_tex");
+    CHECK(tp.menu_bg == "bg" && tp.menu_logo == "lg");
+
+    Language prev_lang = get_language();
+    set_language(Language::En);
+    CHECK(std::string(tr("Settings", "Настройки")) == "OptionsX");
+    set_language(Language::Ru);
+    CHECK(std::string(tr("Settings", "Настройки")) == "ОпцииX");
+    mgr.unload_all();
+    set_language(Language::En);
+    CHECK(std::string(tr("Settings", "Настройки")) == "Settings");
+    set_language(Language::Ru);
+    CHECK(std::string(tr("Settings", "Настройки")) == "Настройки");
+    set_language(prev_lang);
+
+    std::string err;
+    CHECK(mods::create_starter_console_mod((tmp / "mods").string(), &err));
+    Simulation sim;
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 9405ULL;
+    sim.new_game(wcfg, 1);
+    mgr.scan_and_load((tmp / "mods").string(), {"dev_console"}, &sim.state());
+    CHECK(mgr.errors().empty());
+    bool found_panel = false;
+    std::string pid, wid;
+    for (const auto& p : mgr.panels()) {
+        if (mods::normalize_mod_key(p.hotkey) == "grave") {
+            CHECK(p.auto_focus_input && p.close_on_hotkey_while_focused);
+            found_panel = true;
+            pid = p.id;
+            for (const auto& w : p.widgets) {
+                if (w.kind == mods::ModWidgetKind::Input) { wid = w.id; break; }
+            }
+        }
+    }
+    CHECK(found_panel && !wid.empty());
+    mgr.dispatch_ui_submit(sim.state(), pid, wid, "help");
+    CHECK(!mgr.console_history().empty() && mgr.console_history().back() == "help");
+
+    fs::remove_all(tmp);
+    pass("Mod locales EN/RU overrides, theme/texture_pack parsing, grave/yo keys & console history");
+}
+
 int main() {
     test_goldberg_geometry();
     test_world_gen();
@@ -5499,6 +5974,11 @@ int main() {
     test_raw_resource_processing_metrics();
     test_diplomatic_transfer_channels_and_ultimatum_deadline();
     test_cluster_box_and_shift_selection_completeness();
+    test_mod_dependencies_and_topological_sort();
+    test_mod_media_extensions_and_image_ogg_security();
+    test_mod_v3_textures_audio_overlays_and_v14_save();
+    test_mod_lan_messaging_and_synced_audio_textures();
+    test_mod_locales_theme_and_scancode_console_ux();
     std::printf("\nALL %d TESTS PASSED\n", g_passed);
     return 0;
 }

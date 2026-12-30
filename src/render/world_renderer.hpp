@@ -1,10 +1,13 @@
 #pragma once
 
+#include "mods/mod_manager.hpp"
 #include "render/camera.hpp"
 #include "render/font.hpp"
 #include "render/gl_utils.hpp"
+#include "render/texture_store.hpp"
 #include "render/ui_glass.hpp"
 #include "simulation/game_state.hpp"
+#include <array>
 #include <unordered_set>
 #include <vector>
 
@@ -33,6 +36,9 @@ struct WorldRenderInput {
     bool in_editor = false;
     bool show_miniatures = true;
     std::vector<TileId> editor_brush_preview;
+    const TextureStore* textures = nullptr;
+    const mods::ModUiTheme* theme = nullptr;
+    const mods::ModTexturePack* tex_pack = nullptr;
 };
 
 struct DivBadgeHit {
@@ -86,11 +92,21 @@ private:
         float alt;
         float edge_dist;
         float u, v;
+        float tu, tv;
     };
     struct DynVert {
         float br, bg, bb, ba;
         float cr, cg, cb, ca;
         float cap_prog, stab_frac, scorch, highlight;
+    };
+    struct NationBatch {
+        std::string tex_id;
+        int offset = 0;
+        int count = 0;
+    };
+    struct NationVertTileRef {
+        TileId tile_id = kInvalidTile;
+        int vert_count = 0;
     };
     struct LineVert {
         float sx, sy, sz;
@@ -116,10 +132,23 @@ private:
     GLuint tile_vao_ = 0;
     GLuint tile_static_vbo_ = 0;
     GLuint tile_dyn_vbo_ = 0;
+    GLuint biome_ebo_ = 0;
+    std::array<int, 3> biome_ebo_offsets_{0, 0, 0};
+    std::array<int, 3> biome_ebo_counts_{0, 0, 0};
     int tile_vert_count_ = 0;
     std::vector<int> tile_vert_offsets_;
     std::vector<int> tile_vert_counts_;
     size_t built_tile_count_ = 0;
+
+    GLuint nation_tex_vao_ = 0;
+    GLuint nation_tex_static_vbo_ = 0;
+    GLuint nation_tex_dyn_vbo_ = 0;
+    int nation_tex_vert_count_ = 0;
+    uint64_t nation_tex_mesh_hash_ = 0;
+    uint32_t nation_tex_built_rev_ = 0;
+    std::vector<NationBatch> nation_tex_batches_;
+    std::vector<NationVertTileRef> nation_tex_refs_;
+    std::vector<DynVert> last_tile_dverts_;
 
     GLuint bldg_vao_ = 0;
     GLuint bldg_vbo_ = 0;
@@ -132,6 +161,8 @@ private:
     gl::Framebuffer blur_b_;
 
     void update_tile_attributes(const GameState& state, const WorldRenderInput& input);
+    void rebuild_nation_tex_mesh(const GameState& state, const TextureStore* textures);
+    void draw_nation_tex_overlays(const GameState& state, const TextureStore* textures);
     void draw_building_miniatures(const GameState& state, const Camera& cam, const Mat4& vp);
     void draw_overlay_lines(const std::vector<LineVert>& verts, GLenum mode, float line_width,
                             const Camera& cam, const Mat4& vp, float time_s, float dash_mode);

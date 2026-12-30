@@ -19,19 +19,19 @@ in vec2 v_uv;
 uniform float u_aspect;
 uniform float u_morph_t;
 uniform float u_globe_ndc_r;
+uniform vec3 u_sky_top;
+uniform vec3 u_sky_bot;
+uniform vec3 u_halo_col;
 out vec4 frag_color;
 void main() {
-    vec3 top_col = vec3(0.925, 0.955, 0.985);
-    vec3 bot_col = vec3(0.825, 0.880, 0.942);
-    vec3 bg = mix(bot_col, top_col, clamp(v_uv.y * 0.92 + 0.08, 0.0, 1.0));
+    vec3 bg = mix(u_sky_bot, u_sky_top, clamp(v_uv.y * 0.92 + 0.08, 0.0, 1.0));
 
     // Subtle soft atmospheric halo around the 3D globe (fades cleanly in 2D mode)
     vec2 p = (v_uv - 0.5) * vec2(u_aspect, 1.0);
     float d = length(p);
     float r = u_globe_ndc_r * 0.5;
     float halo = exp(-max(0.0, d - r * 0.96) * 7.5) * 0.55;
-    vec3 halo_col = vec3(0.56, 0.77, 0.98);
-    bg = mix(bg, halo_col, halo * (1.0 - u_morph_t) * smoothstep(r * 0.7, r * 1.02, d));
+    bg = mix(bg, u_halo_col, halo * (1.0 - u_morph_t) * smoothstep(r * 0.7, r * 1.02, d));
 
     frag_color = vec4(bg, 1.0);
 }
@@ -52,6 +52,7 @@ layout(location = 4) in vec2 a_local_uv;   // tile-local 2D coord for hatching
 layout(location = 5) in vec4 a_base_color;
 layout(location = 6) in vec4 a_capture_color;
 layout(location = 7) in vec4 a_state_params; // x=cap_prog, y=stab_frac, z=scorch, w=highlight
+layout(location = 8) in vec2 a_tex_uv;
 
 uniform mat4 u_view_proj;
 uniform vec3 u_right;
@@ -64,6 +65,7 @@ out vec4 v_capture_color;
 out vec4 v_state_params;
 out float v_edge_dist;
 out vec2 v_local_uv;
+out vec2 v_tex_uv;
 out vec3 v_normal_cam;
 out float v_cull;
 
@@ -103,6 +105,7 @@ void main() {
     v_state_params = a_state_params;
     v_edge_dist = a_edge_dist;
     v_local_uv = a_local_uv;
+    v_tex_uv = a_tex_uv;
 }
 )GLSL";
 
@@ -113,11 +116,16 @@ in vec4 v_capture_color;
 in vec4 v_state_params; // x=cap_prog, y=stab_frac, z=scorch, w=highlight
 in float v_edge_dist;
 in vec2 v_local_uv;
+in vec2 v_tex_uv;
 in vec3 v_normal_cam;
 in float v_cull;
 
 uniform float u_time;
 uniform float u_morph_t;
+uniform int u_use_tex;
+uniform int u_overlay_only;
+uniform float u_tex_alpha;
+uniform sampler2D u_tex;
 
 out vec4 frag_color;
 
@@ -125,6 +133,17 @@ void main() {
     if (v_cull < 0.0) discard;
 
     vec3 col = v_base_color.rgb;
+    float out_alpha = 1.0;
+    if (u_use_tex != 0 && v_edge_dist >= -0.5) {
+        vec4 tx = texture(u_tex, v_tex_uv);
+        if (u_overlay_only != 0) {
+            out_alpha = clamp(tx.a * u_tex_alpha, 0.0, 1.0);
+            if (out_alpha < 0.01) discard;
+            col = tx.rgb;
+        } else {
+            col = mix(col, tx.rgb, clamp(tx.a * u_tex_alpha, 0.0, 1.0));
+        }
+    }
 
     // Soft minimalist directional shading (stronger on 3D globe, crisp flat in 2D)
     vec3 light_dir = normalize(vec3(0.45, 0.55, 0.78));
@@ -145,6 +164,7 @@ void main() {
 
     // Solid side skirt base below raised hex edges (no hatching or bevel ring)
     if (v_edge_dist < -0.5) {
+        if (u_overlay_only != 0) discard;
         float depth_t = clamp(-v_edge_dist - 1.0, 0.0, 1.0);
         vec3 skirt_col = col * mix(0.82, 0.64, depth_t);
         frag_color = vec4(skirt_col, 1.0);
@@ -185,7 +205,7 @@ void main() {
         col = mix(col, hi_col, ring * 0.82 + 0.10);
     }
 
-    frag_color = vec4(col, 1.0);
+    frag_color = vec4(col, out_alpha);
 }
 )GLSL";
 
@@ -529,6 +549,51 @@ void main() {
     float a = u_color.a * cov;
     if (a < 0.005) discard;
     frag_color = vec4(u_color.rgb, a);
+}
+)GLSL";
+
+inline constexpr const char* kTexQuadVert = R"GLSL(
+#version 330 core
+layout(location = 0) in vec2 a_pos;
+uniform vec2 u_viewport;
+uniform vec4 u_rect;
+out vec2 v_screen_pos;
+out vec2 v_uv;
+void main() {
+    v_screen_pos = a_pos;
+    v_uv = (a_pos - u_rect.xy) / max(u_rect.zw, vec2(1.0));
+    vec2 ndc = (a_pos / u_viewport) * 2.0 - 1.0;
+    gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
+}
+)GLSL";
+
+inline constexpr const char* kTexQuadFrag = R"GLSL(
+#version 330 core
+in vec2 v_screen_pos;
+in vec2 v_uv;
+uniform vec4 u_rect;
+uniform float u_radius;
+uniform float u_alpha;
+uniform vec4 u_tint;
+uniform sampler2D u_tex;
+out vec4 frag_color;
+
+float sd_round_box(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+void main() {
+    vec2 half_sz = u_rect.zw * 0.5;
+    vec2 center = u_rect.xy + half_sz;
+    float r = clamp(u_radius, 0.0, min(half_sz.x, half_sz.y));
+    float d = sd_round_box(v_screen_pos - center, half_sz, r);
+    float mask = 1.0 - smoothstep(-0.75, 0.75, d);
+    if (mask < 0.01) discard;
+    vec4 tx = texture(u_tex, clamp(v_uv, vec2(0.0), vec2(1.0)));
+    float a = tx.a * u_tint.a * u_alpha * mask;
+    if (a < 0.005) discard;
+    frag_color = vec4(tx.rgb * u_tint.rgb, a);
 }
 )GLSL";
 

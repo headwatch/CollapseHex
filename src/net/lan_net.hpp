@@ -37,6 +37,14 @@ struct DiscoveredHost {
     bool password_protected = false;
 };
 
+struct IncomingModNetMsg {
+    uint32_t sender_peer_id = 0;
+    bool sender_is_host = false;
+    std::string mod_id;
+    std::string tag;
+    std::string payload;
+};
+
 struct ClientSlot {
     SocketHandle fd = kInvalidSocket;
     uint32_t peer_id = 0;
@@ -53,6 +61,7 @@ struct ClientSlot {
     float full_reload_cd = 0.0f;
     float cmd_tokens = 40.0f;
     float diplo_tokens = 5.0f;
+    float mod_msg_tokens = 20.0f;
     std::vector<uint8_t> rx_buf;
     std::vector<uint8_t> tx_buf;
 };
@@ -122,6 +131,9 @@ public:
     void broadcast_lobby(const Simulation& sim, bool game_started, const WorldGenConfig& world_cfg);
     void broadcast_lobby_world(const Simulation& sim);
     void broadcast_full_reload(const Simulation& sim);
+    void send_mod_msg_broadcast(const std::string& mod_id, const std::string& tag, const std::string& payload);
+    void send_mod_msg_to(uint32_t peer_id, const std::string& mod_id, const std::string& tag, const std::string& payload);
+    std::vector<IncomingModNetMsg> drain_incoming_mod_msgs();
 
 private:
     SocketHandle listen_fd_ = kInvalidSocket;
@@ -146,6 +158,7 @@ private:
     float dirty_snapshot_cd_ = 0.0f;
     bool snapshot_dirty_ = false;
     std::vector<ClientSlot> clients_;
+    std::vector<IncomingModNetMsg> incoming_mod_msgs_;
 
     void accept_new_clients(Simulation& sim, bool game_started, const WorldGenConfig& world_cfg);
     void finalize_client_join(ClientSlot& c, Simulation& sim, bool game_started, const WorldGenConfig& world_cfg);
@@ -189,6 +202,8 @@ public:
     void send_set_ready(bool ready);
     void send_set_spectator(bool spectator);
     void send_command(const GameCommand& cmd);
+    void send_mod_msg_to_host(const std::string& mod_id, const std::string& tag, const std::string& payload);
+    std::vector<IncomingModNetMsg> drain_incoming_mod_msgs();
 
     // Polls discovery beacons & incoming TCP messages.
     // Returns true if a start-game packet was received this tick.
@@ -241,6 +256,7 @@ private:
     float awaiting_ping_elapsed_ = 0.0f;
     int rtt_ms_ = -1;
     float resync_req_cd_ = 0.0f;
+    std::vector<IncomingModNetMsg> incoming_mod_msgs_;
 
     void send_frame(MsgType type, const std::vector<uint8_t>& payload);
     void send_hello();

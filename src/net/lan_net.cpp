@@ -435,6 +435,7 @@ void LanHost::stop() {
         if (is_valid_socket(c.fd)) close_socket(c.fd);
     }
     clients_.clear();
+    incoming_mod_msgs_.clear();
     if (is_valid_socket(listen_fd_)) {
         close_socket(listen_fd_);
         listen_fd_ = kInvalidSocket;
@@ -971,6 +972,7 @@ void LanHost::tick(float dt, Simulation& sim, bool game_started, const WorldGenC
         if (c.full_reload_cd > 0.0f) c.full_reload_cd = std::max(0.0f, c.full_reload_cd - dt);
         c.cmd_tokens = std::min(40.0f, c.cmd_tokens + dt * 25.0f);
         c.diplo_tokens = std::min(5.0f, c.diplo_tokens + dt * 0.5f);
+        c.mod_msg_tokens = std::min(20.0f, c.mod_msg_tokens + dt * 12.0f);
 
         bool closed = false;
         bool got_data = false;
@@ -1169,6 +1171,20 @@ void LanHost::tick(float dt, Simulation& sim, bool game_started, const WorldGenC
                         }
                         if (cmd.type == CommandType::CustomizeNation) lobby_dirty = true;
                     }
+                } else if (mt == MsgType::C2S_ModNetMsg) {
+                    if (c.mod_msg_tokens < 1.0f) continue;
+                    std::string mod_id = r.str();
+                    std::string tag = r.str();
+                    std::string msg_payload = r.str();
+                    if (!r.ok() || mod_id.empty() || mod_id.size() > 48 || !mods::is_safe_mod_id(mod_id) ||
+                        tag.empty() || tag.size() > 48 || msg_payload.size() > 2048) {
+                        continue;
+                    }
+                    c.mod_msg_tokens -= 1.0f;
+                    if (incoming_mod_msgs_.size() < 64) {
+                        incoming_mod_msgs_.push_back({c.peer_id, false, std::move(mod_id),
+                                                      std::move(tag), std::move(msg_payload)});
+                    }
                 }
             }
             if (invalid_frame) closed = true;
@@ -1254,6 +1270,46 @@ void LanHost::tick(float dt, Simulation& sim, bool game_started, const WorldGenC
             c.close_timer = 0.0f;
         }
     }
+}
+
+void LanHost::send_mod_msg_broadcast(const std::string& mod_id, const std::string& tag, const std::string& payload) {
+    if (!is_valid_socket(listen_fd_) || mod_id.empty() || mod_id.size() > 48 ||
+        !mods::is_safe_mod_id(mod_id) || tag.empty() || tag.size() > 48 || payload.size() > 2048) {
+        return;
+    }
+    ByteWriter w;
+    w.str(mod_id);
+    w.str(tag);
+    w.str(payload);
+    auto frame = build_frame(MsgType::S2C_ModNetMsg, w.data());
+    for (auto& c : clients_) {
+        if (c.closing || c.awaiting_hello || c.awaiting_mods || !is_valid_socket(c.fd)) continue;
+        queue_and_flush(c, frame);
+    }
+}
+
+void LanHost::send_mod_msg_to(uint32_t peer_id, const std::string& mod_id, const std::string& tag,
+                              const std::string& payload) {
+    if (!is_valid_socket(listen_fd_) || mod_id.empty() || mod_id.size() > 48 ||
+        !mods::is_safe_mod_id(mod_id) || tag.empty() || tag.size() > 48 || payload.size() > 2048) {
+        return;
+    }
+    ByteWriter w;
+    w.str(mod_id);
+    w.str(tag);
+    w.str(payload);
+    auto frame = build_frame(MsgType::S2C_ModNetMsg, w.data());
+    for (auto& c : clients_) {
+        if (c.peer_id != peer_id || c.closing || c.awaiting_hello || c.awaiting_mods || !is_valid_socket(c.fd)) continue;
+        queue_and_flush(c, frame);
+        break;
+    }
+}
+
+std::vector<IncomingModNetMsg> LanHost::drain_incoming_mod_msgs() {
+    std::vector<IncomingModNetMsg> out;
+    out.swap(incoming_mod_msgs_);
+    return out;
 }
 
 // ---------- LanClient ----------
@@ -1463,6 +1519,7 @@ void LanClient::disconnect() {
     rtt_ms_ = -1;
     awaiting_ping_seq_ = 0;
     connect_elapsed_ = 0.0f;
+    incoming_mod_msgs_.clear();
     conn_status_ = ConnStatus::Idle;
 }
 
@@ -1518,6 +1575,24 @@ void LanClient::send_command(const GameCommand& cmd) {
     ByteWriter w;
     write_command(w, cmd);
     send_frame(MsgType::C2S_Command, w.data());
+}
+
+void LanClient::send_mod_msg_to_host(const std::string& mod_id, const std::string& tag, const std::string& payload) {
+    if (!is_connected() || mod_id.empty() || mod_id.size() > 48 || !mods::is_safe_mod_id(mod_id) ||
+        tag.empty() || tag.size() > 48 || payload.size() > 2048) {
+        return;
+    }
+    ByteWriter w;
+    w.str(mod_id);
+    w.str(tag);
+    w.str(payload);
+    send_frame(MsgType::C2S_ModNetMsg, w.data());
+}
+
+std::vector<IncomingModNetMsg> LanClient::drain_incoming_mod_msgs() {
+    std::vector<IncomingModNetMsg> out;
+    out.swap(incoming_mod_msgs_);
+    return out;
 }
 
 void LanClient::poll_udp(float dt) {
@@ -1768,6 +1843,16 @@ bool LanClient::tick(float dt, Simulation& sim, bool& out_snapshot_applied, bool
                         send_frame(MsgType::C2S_ModsReady, {});
                     }
                 }
+            }
+        } else if (mt == MsgType::S2C_ModNetMsg) {
+            std::string mod_id = r.str();
+            std::string tag = r.str();
+            std::string msg_payload = r.str();
+            if (r.ok() && !mod_id.empty() && mod_id.size() <= 48 && mods::is_safe_mod_id(mod_id) &&
+                !tag.empty() && tag.size() <= 48 && msg_payload.size() <= 2048 &&
+                incoming_mod_msgs_.size() < 64) {
+                incoming_mod_msgs_.push_back({kPeerHost, true, std::move(mod_id),
+                                              std::move(tag), std::move(msg_payload)});
             }
         } else if (mt == MsgType::S2C_Kicked) {
             std::string reason = r.str();

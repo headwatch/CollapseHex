@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ch {
@@ -104,20 +105,63 @@ void App::sync_paths_to_ui() {
     settings_ui_state_.sync_from_settings(settings_);
 }
 
+namespace {
+
+std::string scancode_to_mod_key(SDL_Scancode sc) {
+    if (sc == SDL_SCANCODE_GRAVE) return "grave";
+    if (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F12) {
+        return "f" + std::to_string(static_cast<int>(sc - SDL_SCANCODE_F1) + 1);
+    }
+    if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z) {
+        return std::string(1, static_cast<char>('a' + (sc - SDL_SCANCODE_A)));
+    }
+    if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_9) {
+        return std::string(1, static_cast<char>('1' + (sc - SDL_SCANCODE_1)));
+    }
+    if (sc == SDL_SCANCODE_0) return "0";
+    return {};
+}
+
+const char* app_mode_name(AppMode m) {
+    switch (m) {
+        case AppMode::Lobby: return "lobby";
+        case AppMode::Playing: return "playing";
+        case AppMode::Editor: return "editor";
+    }
+    return "lobby";
+}
+
+} // namespace
+
 void App::reload_mods() {
     mod_mgr_.scan_and_load(settings_.mods_dir, settings_.enabled_mods, &sim_.state());
+    audio_.stop_all();
     audio_.clear_clips();
+    synced_loop_gains_.clear();
     for (const auto& snd : mod_mgr_.all_sounds()) {
         std::string err;
-        audio_.load_wav(snd.cue, snd.abs_path, &err);
+        audio_.load_audio(snd.cue, snd.abs_path, &err);
+    }
+    const auto& tex_pack = mod_mgr_.merged_texture_pack();
+    std::unordered_set<std::string> repeat_ids;
+    for (const auto& [_, tid] : tex_pack.biomes) repeat_ids.insert(tid);
+    textures_.clear();
+    for (const auto& tex : mod_mgr_.all_textures()) {
+        std::string err;
+        textures_.load_from_file(tex.id, tex.abs_path, repeat_ids.count(tex.id) > 0, &err);
     }
     const auto& theme = mod_mgr_.merged_ui_theme();
+    hud_.textures = &textures_;
+    hud_.theme = &theme;
+    hud_.tex_pack = &tex_pack;
     hud_.has_ui_accent = theme.has_accent;
     hud_.ui_accent = theme.accent;
     hud_.has_ui_panel_tint = theme.has_panel_tint;
     hud_.ui_panel_tint = theme.panel_tint;
     hud_.mod_menu_banner = theme.menu_banner;
     hud_.mod_planets = mod_mgr_.all_planet_presets();
+    font_.set_mod_fonts(theme.font_regular_abs, theme.font_bold_abs);
+    ui_renderer_.set_theme_override(&theme);
     if (window_) {
         std::string title = "CollapseHex";
         if (!theme.window_title_suffix.empty()) title += " " + theme.window_title_suffix;
@@ -127,6 +171,100 @@ void App::reload_mods() {
     if (nd.has_snapshot_hz && lan_host_.is_running()) {
         lan_host_.set_snapshot_hz(nd.snapshot_hz);
     }
+}
+
+void App::sync_mod_audio_and_net() {
+    // Reconcile active looping audio cues owned by GameState
+    std::unordered_map<std::string, float> want_loops;
+    for (const auto& ls : sim_.state().active_loop_sounds) {
+        if (!ls.cue.empty()) want_loops[ls.cue] = ls.gain;
+    }
+    for (auto it = synced_loop_gains_.begin(); it != synced_loop_gains_.end(); ) {
+        if (want_loops.find(it->first) == want_loops.end()) {
+            audio_.stop(it->first);
+            it = synced_loop_gains_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (const auto& [cue, gain] : want_loops) {
+        auto it = synced_loop_gains_.find(cue);
+        if (it == synced_loop_gains_.end() || !audio_.is_playing(cue)) {
+            audio_.play(cue, gain, true);
+        }
+        synced_loop_gains_[cue] = gain;
+    }
+
+    // Play newly observed one-shot sound events (synced across LAN via monotonic seq)
+    const auto& evs = sim_.state().recent_sound_events;
+    if (!evs.empty()) {
+        uint32_t max_seq = evs.back().seq;
+        if (last_sound_seq_ > max_seq + 100u) last_sound_seq_ = 0;
+        for (const auto& ev : evs) {
+            if (ev.seq > last_sound_seq_) {
+                audio_.play(ev.cue, ev.gain, false);
+                last_sound_seq_ = ev.seq;
+            }
+        }
+    }
+    if (!sim_.state().pending_sound_cues.empty()) {
+        for (const auto& cue : sim_.state().pending_sound_cues) audio_.play(cue);
+        sim_.state().pending_sound_cues.clear();
+    }
+
+    // Route outbound Lua mod messages & deliver inbound ones
+    auto outbound = mod_mgr_.drain_net_outbound();
+    for (const auto& msg : outbound) {
+        if (lan_host_.is_running()) {
+            if (msg.broadcast) lan_host_.send_mod_msg_broadcast(msg.mod_id, msg.tag, msg.payload);
+            else if (msg.target_peer != 0) lan_host_.send_mod_msg_to(msg.target_peer, msg.mod_id, msg.tag, msg.payload);
+        } else if (is_lan_client_ && msg.to_host) {
+            lan_client_.send_mod_msg_to_host(msg.mod_id, msg.tag, msg.payload);
+        }
+    }
+    if (lan_host_.is_running()) {
+        for (const auto& in : lan_host_.drain_incoming_mod_msgs()) {
+            mod_mgr_.hook_on_net_message(sim_.state(), in.sender_peer_id, in.sender_is_host,
+                                         in.mod_id, in.tag, in.payload);
+        }
+    } else if (is_lan_client_) {
+        for (const auto& in : lan_client_.drain_incoming_mod_msgs()) {
+            mod_mgr_.hook_on_net_message(sim_.state(), in.sender_peer_id, in.sender_is_host,
+                                         in.mod_id, in.tag, in.payload);
+        }
+    }
+}
+
+bool App::try_dispatch_mod_hotkey(SDL_Scancode sc) {
+    std::string kn = scancode_to_mod_key(sc);
+    if (kn.empty() || kn == "f1" || kn == "f2" || kn == "f3" || kn == "f4" || kn == "f5" || kn == "f10") {
+        return false;
+    }
+    std::unordered_map<std::string, bool> was_visible;
+    for (const auto& p : mod_mgr_.panels()) was_visible[p.id] = p.visible;
+
+    mod_mgr_.set_ui_context(hud_.player_nation, hud_.selected_tile);
+    if (!mod_mgr_.dispatch_key(sim_.state(), kn)) return false;
+
+    for (auto& p : mod_mgr_.panels_mut()) {
+        bool prev = was_visible[p.id];
+        if (!prev && p.visible && p.auto_focus_input) {
+            for (auto& w : p.widgets) {
+                if (w.kind == mods::ModWidgetKind::Input) {
+                    hud_.focused_mod_panel_id = p.id;
+                    hud_.focused_mod_widget_id = w.id;
+                    text_edit_.focus(&w.value, w.value, false);
+                    break;
+                }
+            }
+        } else if (prev && !p.visible && hud_.focused_mod_panel_id == p.id) {
+            hud_.focused_mod_panel_id.clear();
+            hud_.focused_mod_widget_id.clear();
+            text_edit_.blur();
+        }
+    }
+    if (sc == SDL_SCANCODE_GRAVE) suppress_next_textinput_ = true;
+    return true;
 }
 
 bool App::hits_any_modal(Vec2 px) const {
@@ -151,12 +289,49 @@ void App::handle_settings_action(const SettingsUiAction& sact) {
         show_toast(tr("Paths reset to default", "Пути сброшены по умол."));
     }
     if (sact.toggle_mod) {
+        int auto_enabled = 0;
+        std::string missing_dep;
+        if (sact.mod_new_enabled) {
+            const auto& avail = mod_mgr_.available_mods();
+            std::vector<std::string> queue{sact.toggle_mod_id};
+            std::unordered_set<std::string> seen;
+            while (!queue.empty()) {
+                std::string cur = queue.back();
+                queue.pop_back();
+                if (!seen.insert(cur).second) continue;
+                for (const auto& m : avail) {
+                    if (m.id != cur) continue;
+                    for (const auto& dep : m.dependencies) {
+                        bool exists = false;
+                        for (const auto& am : avail) {
+                            if (am.id == dep.id) { exists = true; break; }
+                        }
+                        if (!exists) {
+                            if (missing_dep.empty()) missing_dep = dep.id;
+                            continue;
+                        }
+                        if (!settings_.is_mod_enabled(dep.id)) {
+                            settings_.set_mod_enabled(dep.id, true);
+                            ++auto_enabled;
+                        }
+                        queue.push_back(dep.id);
+                    }
+                    break;
+                }
+            }
+        }
         settings_.set_mod_enabled(sact.toggle_mod_id, sact.mod_new_enabled);
         save_settings(settings_);
         reload_mods();
-        show_toast(sact.mod_new_enabled
-                       ? tr("Mod enabled & reloaded", "Мод включён и загружен")
-                       : tr("Mod disabled", "Мод отключён"));
+        if (!missing_dep.empty()) {
+            show_toast(std::string(tr("Missing dependency: ", "Не хватает зависимости: ")) + missing_dep);
+        } else if (auto_enabled > 0) {
+            show_toast(std::string(tr("Mod enabled (+deps: ", "Мод включён (+завис.: ")) + std::to_string(auto_enabled) + ")");
+        } else {
+            show_toast(sact.mod_new_enabled
+                           ? tr("Mod enabled & reloaded", "Мод включён и загружен")
+                           : tr("Mod disabled", "Мод отключён"));
+        }
     }
     if (sact.reload_mods) {
         reload_mods();
@@ -277,6 +452,7 @@ void App::shutdown() {
     if (window_ && gl_ctx_) {
         SDL_GL_MakeCurrent(window_, gl_ctx_);
         font_.shutdown();
+        textures_.shutdown();
         ui_renderer_.shutdown();
         world_renderer_.shutdown();
         SDL_GL_DeleteContext(gl_ctx_);
@@ -893,6 +1069,8 @@ void App::handle_editor_action(const EditorUiAction& act) {
         hud_.player_nation = p_nat;
         hud_.mode = AppMode::Playing;
         hud_.paused = false;
+        last_sound_seq_ = 0;
+        mod_mgr_.hook_on_match_start(sim_.state());
         hud_.selected_tile = kInvalidTile;
         hud_.selected_divisions.clear();
         hud_.selected_ships.clear();
@@ -1866,6 +2044,11 @@ void App::handle_hud_action(const HudAction& act) {
         mod_mgr_.dispatch_ui_button(sim_.state(), act.mod_panel_id, act.mod_widget_id);
     }
     if (act.mod_ui_submit) {
+        if (auto* p = mod_mgr_.find_panel(act.mod_panel_id)) {
+            p->history_cursor = -1;
+            p->history_draft.clear();
+            p->log_scroll = 0;
+        }
         mod_mgr_.set_ui_context(hud_.player_nation, hud_.selected_tile);
         mod_mgr_.dispatch_ui_submit(sim_.state(), act.mod_panel_id, act.mod_widget_id, act.mod_input_value);
     }
@@ -2009,6 +2192,8 @@ void App::handle_hud_action(const HudAction& act) {
 
         hud_.mode = AppMode::Playing;
         hud_.paused = false;
+        last_sound_seq_ = 0;
+        mod_mgr_.hook_on_match_start(sim_.state());
         hud_.editing_name = false;
         hud_.editing_ip = false;
         hud_.editing_seed = false;
@@ -2082,6 +2267,8 @@ void App::handle_hud_action(const HudAction& act) {
             world_renderer_.rebuild_static_mesh(sim_.state());
             hud_.player_nation = loaded_nation;
             hud_.mode = AppMode::Playing;
+            last_sound_seq_ = 0;
+            mod_mgr_.hook_on_match_start(sim_.state());
             hud_.show_save_modal = false;
             hud_.show_stats = false;
             hud_.show_diplomacy = false;
@@ -2240,6 +2427,10 @@ void App::handle_events() {
             SDL_GL_GetDrawableSize(window_, &fb_w_, &fb_h_);
         }
         if (ev.type == SDL_TEXTINPUT) {
+            if (suppress_next_textinput_) {
+                suppress_next_textinput_ = false;
+                continue;
+            }
             std::string* tf = nullptr;
             TextInputSpec tspec;
             if (resolve_active_text_field(tf, tspec) && tf) {
@@ -2257,6 +2448,22 @@ void App::handle_events() {
             SDL_Keymod kmod = SDL_GetModState();
             bool kctrl = (kmod & KMOD_CTRL) != 0;
             bool kshift = (kmod & KMOD_SHIFT) != 0;
+            bool kalt = (kmod & KMOD_ALT) != 0;
+
+            if (!kctrl && !kalt && !settings_ui_state_.open &&
+                !lan_client_.has_pending_mod_prompt() && preview_mod_warning_.empty() &&
+                !hud_.focused_mod_panel_id.empty()) {
+                if (auto* p = mod_mgr_.find_panel(hud_.focused_mod_panel_id);
+                    p && p->close_on_hotkey_while_focused && !p->hotkey.empty() &&
+                    mods::normalize_mod_key(p->hotkey) == scancode_to_mod_key(sc)) {
+                    p->visible = false;
+                    hud_.focused_mod_panel_id.clear();
+                    hud_.focused_mod_widget_id.clear();
+                    text_edit_.blur();
+                    if (sc == SDL_SCANCODE_GRAVE) suppress_next_textinput_ = true;
+                    continue;
+                }
+            }
 
             std::string* tf = nullptr;
             TextInputSpec tspec;
@@ -2294,6 +2501,31 @@ void App::handle_events() {
                     mutated = text_edit_.handle_key(*tf, TextEditKey::Backspace, kshift, kctrl, tspec, get_clip, set_clip);
                 } else if (sym == SDLK_DELETE) {
                     mutated = text_edit_.handle_key(*tf, TextEditKey::Delete, kshift, kctrl, tspec, get_clip, set_clip);
+                } else if ((sym == SDLK_UP || sym == SDLK_DOWN) && !hud_.focused_mod_panel_id.empty()) {
+                    auto* p = mod_mgr_.find_panel(hud_.focused_mod_panel_id);
+                    const auto& hist = mod_mgr_.console_history();
+                    if (p && !hist.empty()) {
+                        if (sym == SDLK_UP) {
+                            if (p->history_cursor < 0) {
+                                p->history_draft = *tf;
+                                p->history_cursor = static_cast<int>(hist.size()) - 1;
+                            } else if (p->history_cursor > 0) {
+                                --p->history_cursor;
+                            }
+                            *tf = hist[static_cast<size_t>(p->history_cursor)];
+                        } else {
+                            if (p->history_cursor >= 0) {
+                                ++p->history_cursor;
+                                if (p->history_cursor >= static_cast<int>(hist.size())) {
+                                    p->history_cursor = -1;
+                                    *tf = p->history_draft;
+                                } else {
+                                    *tf = hist[static_cast<size_t>(p->history_cursor)];
+                                }
+                            }
+                        }
+                        text_edit_.focus(tf, *tf, false);
+                    }
                 } else if (sym == SDLK_RETURN || sym == SDLK_KP_ENTER || sym == SDLK_ESCAPE) {
                     handled = false;
                 }
@@ -2303,7 +2535,6 @@ void App::handle_events() {
                 if (handled) continue;
             }
 
-            bool kalt = (kmod & KMOD_ALT) != 0;
             bool text_busy = hud_.is_any_text_editing() || editor_ui_state_.any_text_editing() || settings_ui_state_.any_text_editing();
             bool mod_blocking = lan_client_.has_pending_mod_prompt() || !preview_mod_warning_.empty();
 
@@ -2415,6 +2646,9 @@ void App::handle_events() {
             } else if ((sym == SDLK_RETURN || sym == SDLK_KP_ENTER) && !hud_.focused_mod_panel_id.empty()) {
                 std::string submit_val;
                 if (auto* p = mod_mgr_.find_panel(hud_.focused_mod_panel_id)) {
+                    p->history_cursor = -1;
+                    p->history_draft.clear();
+                    p->log_scroll = 0;
                     for (auto& w : p->widgets) {
                         if (w.kind == mods::ModWidgetKind::Input && w.id == hud_.focused_mod_widget_id) {
                             submit_val = w.value;
@@ -2426,12 +2660,9 @@ void App::handle_events() {
                 mod_mgr_.set_ui_context(hud_.player_nation, hud_.selected_tile);
                 mod_mgr_.dispatch_ui_submit(sim_.state(), hud_.focused_mod_panel_id,
                                             hud_.focused_mod_widget_id, submit_val);
-            } else if (hud_.mode == AppMode::Playing && !hud_.is_any_text_editing() && !kctrl && !kalt &&
-                       (sym == SDLK_F8 || sym == SDLK_F9 || sym == SDLK_F10 || sym == SDLK_BACKQUOTE)) {
-                const char* kn = (sym == SDLK_BACKQUOTE) ? "`"
-                               : (sym == SDLK_F8 ? "F8" : (sym == SDLK_F9 ? "F9" : "F10"));
-                mod_mgr_.set_ui_context(hud_.player_nation, hud_.selected_tile);
-                mod_mgr_.dispatch_key(sim_.state(), kn);
+            } else if (hud_.mode != AppMode::Editor && !hud_.is_any_text_editing() && !kctrl && !kalt &&
+                       try_dispatch_mod_hotkey(sc)) {
+                // Handled by layout-independent scancode mod hotkey or panel toggle.
             } else if (sym == SDLK_F1 && hud_.mode == AppMode::Playing && !hud_.is_any_text_editing()) {
                 hud_.show_stats = !hud_.show_stats;
                 if (hud_.show_stats) { hud_.show_diplomacy = false; hud_.show_save_modal = false; hud_.show_session_settings = false; }
@@ -2581,7 +2812,19 @@ void App::handle_events() {
         }
         if (ev.type == SDL_MOUSEWHEEL) {
             if (!settings_ui_state_.open && !lan_client_.has_pending_mod_prompt() && preview_mod_warning_.empty()) {
-                cam_.add_zoom_delta(ev.wheel.y * 0.085f * settings_.camera_zoom_speed);
+                bool scrolled_mod_log = false;
+                for (const auto& [pid, lrect] : hud_.mod_panel_log_rects) {
+                    if (lrect.contains(mouse_px_)) {
+                        if (auto* p = mod_mgr_.find_panel(pid)) {
+                            p->log_scroll = std::max(0, p->log_scroll + ev.wheel.y);
+                            scrolled_mod_log = true;
+                        }
+                        break;
+                    }
+                }
+                if (!scrolled_mod_log) {
+                    cam_.add_zoom_delta(ev.wheel.y * 0.085f * settings_.camera_zoom_speed);
+                }
             }
         }
         if (ev.type == SDL_MOUSEBUTTONDOWN) {
@@ -2771,11 +3014,18 @@ void App::update(float dt) {
         }
     }
 
-    // Drain sound cues to silent-by-default mod audio mixer & Lua mod toasts
-    if (!sim_.state().pending_sound_cues.empty()) {
-        for (const auto& cue : sim_.state().pending_sound_cues) audio_.play(cue);
-        sim_.state().pending_sound_cues.clear();
+    // Real-time mod lifecycle ticks (run on pause and on LAN clients)
+    real_time_s_ += dt;
+    mod_mgr_.set_real_time(real_time_s_);
+    mod_mgr_.set_net_context(!is_lan_client_, is_lan_client_,
+                             is_lan_client_ ? lan_client_.assigned_peer_id()
+                                            : (lan_host_.is_running() ? kPeerHost : 0));
+    if (hud_.mode != last_hook_mode_) {
+        last_hook_mode_ = hud_.mode;
+        mod_mgr_.hook_on_mode_change(sim_.state(), app_mode_name(hud_.mode));
     }
+    mod_mgr_.hook_on_ui_tick(sim_.state(), dt);
+    sync_mod_audio_and_net();
     auto mod_toasts = mod_mgr_.drain_toasts();
     if (!mod_toasts.empty()) {
         show_toast(mod_toasts.back().text);
@@ -2917,6 +3167,8 @@ void App::update(float dt) {
         if (started) {
             clear_transient_overlays();
             hud_.mode = AppMode::Playing;
+            last_sound_seq_ = 0;
+            mod_mgr_.hook_on_match_start(sim_.state());
             if (!hud_.is_spectator) focus_on_nation(hud_.player_nation);
             if (cam_.zoom() < 0.45f) cam_.add_zoom_delta(0.45f);
         }
@@ -2986,6 +3238,9 @@ void App::render_frame() {
     wri.in_lobby = (hud_.mode == AppMode::Lobby);
     wri.in_editor = (hud_.mode == AppMode::Editor);
     wri.show_miniatures = settings_.show_miniatures;
+    wri.textures = &textures_;
+    wri.theme = &mod_mgr_.merged_ui_theme();
+    wri.tex_pack = &mod_mgr_.merged_texture_pack();
     if (wri.in_editor && hovered >= 0 && !editor_ui_.hits_ui(mouse_px_) && !hits_any_modal(mouse_px_)) {
         wri.editor_brush_preview = editor_.collect_brush_tiles(sim_.state(), hovered);
     }

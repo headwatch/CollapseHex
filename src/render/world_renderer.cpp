@@ -26,6 +26,11 @@ bool WorldRenderer::init() {
     glGenVertexArrays(1, &tile_vao_);
     glGenBuffers(1, &tile_static_vbo_);
     glGenBuffers(1, &tile_dyn_vbo_);
+    glGenBuffers(1, &biome_ebo_);
+
+    glGenVertexArrays(1, &nation_tex_vao_);
+    glGenBuffers(1, &nation_tex_static_vbo_);
+    glGenBuffers(1, &nation_tex_dyn_vbo_);
 
     glGenVertexArrays(1, &bldg_vao_);
     glGenBuffers(1, &bldg_vbo_);
@@ -68,6 +73,10 @@ void WorldRenderer::shutdown() {
     if (line_vao_) { glDeleteVertexArrays(1, &line_vao_); line_vao_ = 0; }
     if (bldg_vbo_) { glDeleteBuffers(1, &bldg_vbo_); bldg_vbo_ = 0; }
     if (bldg_vao_) { glDeleteVertexArrays(1, &bldg_vao_); bldg_vao_ = 0; }
+    if (nation_tex_dyn_vbo_) { glDeleteBuffers(1, &nation_tex_dyn_vbo_); nation_tex_dyn_vbo_ = 0; }
+    if (nation_tex_static_vbo_) { glDeleteBuffers(1, &nation_tex_static_vbo_); nation_tex_static_vbo_ = 0; }
+    if (nation_tex_vao_) { glDeleteVertexArrays(1, &nation_tex_vao_); nation_tex_vao_ = 0; }
+    if (biome_ebo_) { glDeleteBuffers(1, &biome_ebo_); biome_ebo_ = 0; }
     if (tile_dyn_vbo_) { glDeleteBuffers(1, &tile_dyn_vbo_); tile_dyn_vbo_ = 0; }
     if (tile_static_vbo_) { glDeleteBuffers(1, &tile_static_vbo_); tile_static_vbo_ = 0; }
     if (tile_vao_) { glDeleteVertexArrays(1, &tile_vao_); tile_vao_ = 0; }
@@ -76,6 +85,7 @@ void WorldRenderer::shutdown() {
 
 void WorldRenderer::rebuild_static_mesh(const GameState& state) {
     std::vector<StaticVert> sverts;
+    std::array<std::vector<uint32_t>, 3> biome_idx;
     tile_vert_offsets_.resize(state.tiles.size());
     tile_vert_counts_.resize(state.tiles.size());
 
@@ -92,6 +102,7 @@ void WorldRenderer::rebuild_static_mesh(const GameState& state) {
         Vec3 tx = ref.cross(t.center).normalized();
         Vec3 ty = t.center.cross(tx).normalized();
         float inv_r = 1.0f / std::max(0.02f, state.avg_tile_radius);
+        int bi = (t.biome == Biome::Water) ? 0 : (t.biome == Biome::Plains ? 1 : 2);
 
         const size_t deg = t.corners.size();
         for (size_t i = 0; i < deg; ++i) {
@@ -99,10 +110,18 @@ void WorldRenderer::rebuild_static_mesh(const GameState& state) {
             const Vec3& p2 = t.corners[(i + 1) % deg];
             Vec3 d1 = p1 - t.center;
             Vec3 d2 = p2 - t.center;
+            float u1 = d1.dot(tx) * inv_r;
+            float v1 = d1.dot(ty) * inv_r;
+            float u2 = d2.dot(tx) * inv_r;
+            float v2 = d2.dot(ty) * inv_r;
 
-            sverts.push_back({t.center.x, t.center.y, t.center.z, t.center.x, t.center.y, t.center.z, alt, 0.0f, 0.0f, 0.0f});
-            sverts.push_back({p1.x, p1.y, p1.z, t.center.x, t.center.y, t.center.z, alt, 1.0f, d1.dot(tx) * inv_r, d1.dot(ty) * inv_r});
-            sverts.push_back({p2.x, p2.y, p2.z, t.center.x, t.center.y, t.center.z, alt, 1.0f, d2.dot(tx) * inv_r, d2.dot(ty) * inv_r});
+            uint32_t base_v = static_cast<uint32_t>(sverts.size());
+            sverts.push_back({t.center.x, t.center.y, t.center.z, t.center.x, t.center.y, t.center.z, alt, 0.0f, 0.0f, 0.0f, 0.5f, 0.5f});
+            sverts.push_back({p1.x, p1.y, p1.z, t.center.x, t.center.y, t.center.z, alt, 1.0f, u1, v1, u1 * 0.5f + 0.5f, 0.5f - v1 * 0.5f});
+            sverts.push_back({p2.x, p2.y, p2.z, t.center.x, t.center.y, t.center.z, alt, 1.0f, u2, v2, u2 * 0.5f + 0.5f, 0.5f - v2 * 0.5f});
+            biome_idx[bi].push_back(base_v);
+            biome_idx[bi].push_back(base_v + 1);
+            biome_idx[bi].push_back(base_v + 2);
         }
 
         // Solid vertical cliff skirts under raised hexes to eliminate oblique gaps between elevation tiers.
@@ -124,13 +143,13 @@ void WorldRenderer::rebuild_static_mesh(const GameState& state) {
                 }
                 float nb_alt = (best_nb >= 0) ? tile_alt(state.tiles[best_nb].biome) : 0.0f;
                 if (nb_alt < alt - 0.001f) {
-                    sverts.push_back({p1.x, p1.y, p1.z, t.center.x, t.center.y, t.center.z, alt,     -1.0f, 0.0f, 0.0f});
-                    sverts.push_back({p1.x, p1.y, p1.z, t.center.x, t.center.y, t.center.z, bot_alt, -2.0f, 0.0f, 0.0f});
-                    sverts.push_back({p2.x, p2.y, p2.z, t.center.x, t.center.y, t.center.z, bot_alt, -2.0f, 0.0f, 0.0f});
+                    sverts.push_back({p1.x, p1.y, p1.z, t.center.x, t.center.y, t.center.z, alt,     -1.0f, 0.0f, 0.0f, 0.5f, 0.5f});
+                    sverts.push_back({p1.x, p1.y, p1.z, t.center.x, t.center.y, t.center.z, bot_alt, -2.0f, 0.0f, 0.0f, 0.5f, 0.5f});
+                    sverts.push_back({p2.x, p2.y, p2.z, t.center.x, t.center.y, t.center.z, bot_alt, -2.0f, 0.0f, 0.0f, 0.5f, 0.5f});
 
-                    sverts.push_back({p1.x, p1.y, p1.z, t.center.x, t.center.y, t.center.z, alt,     -1.0f, 0.0f, 0.0f});
-                    sverts.push_back({p2.x, p2.y, p2.z, t.center.x, t.center.y, t.center.z, bot_alt, -2.0f, 0.0f, 0.0f});
-                    sverts.push_back({p2.x, p2.y, p2.z, t.center.x, t.center.y, t.center.z, alt,     -1.0f, 0.0f, 0.0f});
+                    sverts.push_back({p1.x, p1.y, p1.z, t.center.x, t.center.y, t.center.z, alt,     -1.0f, 0.0f, 0.0f, 0.5f, 0.5f});
+                    sverts.push_back({p2.x, p2.y, p2.z, t.center.x, t.center.y, t.center.z, bot_alt, -2.0f, 0.0f, 0.0f, 0.5f, 0.5f});
+                    sverts.push_back({p2.x, p2.y, p2.z, t.center.x, t.center.y, t.center.z, alt,     -1.0f, 0.0f, 0.0f, 0.5f, 0.5f});
                 }
             }
         }
@@ -139,6 +158,15 @@ void WorldRenderer::rebuild_static_mesh(const GameState& state) {
 
     tile_vert_count_ = static_cast<int>(sverts.size());
     built_tile_count_ = state.tiles.size();
+    nation_tex_mesh_hash_ = 0;
+
+    std::vector<uint32_t> all_bidx;
+    all_bidx.reserve(biome_idx[0].size() + biome_idx[1].size() + biome_idx[2].size());
+    for (int bi = 0; bi < 3; ++bi) {
+        biome_ebo_offsets_[bi] = static_cast<int>(all_bidx.size());
+        biome_ebo_counts_[bi] = static_cast<int>(biome_idx[bi].size());
+        all_bidx.insert(all_bidx.end(), biome_idx[bi].begin(), biome_idx[bi].end());
+    }
 
     glBindVertexArray(tile_vao_);
     glBindBuffer(GL_ARRAY_BUFFER, tile_static_vbo_);
@@ -154,6 +182,8 @@ void WorldRenderer::rebuild_static_mesh(const GameState& state) {
     glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(StaticVert), reinterpret_cast<void*>(offsetof(StaticVert, edge_dist)));
     glEnableVertexAttribArray(4);
     glVertexAttribPointer(4, 2, GL_FLOAT, GL_FALSE, sizeof(StaticVert), reinterpret_cast<void*>(offsetof(StaticVert, u)));
+    glEnableVertexAttribArray(8);
+    glVertexAttribPointer(8, 2, GL_FLOAT, GL_FALSE, sizeof(StaticVert), reinterpret_cast<void*>(offsetof(StaticVert, tu)));
 
     glBindBuffer(GL_ARRAY_BUFFER, tile_dyn_vbo_);
     glBufferData(GL_ARRAY_BUFFER, static_cast<size_t>(tile_vert_count_) * sizeof(DynVert), nullptr, GL_DYNAMIC_DRAW);
@@ -163,6 +193,9 @@ void WorldRenderer::rebuild_static_mesh(const GameState& state) {
     glVertexAttribPointer(6, 4, GL_FLOAT, GL_FALSE, sizeof(DynVert), reinterpret_cast<void*>(offsetof(DynVert, cr)));
     glEnableVertexAttribArray(7);
     glVertexAttribPointer(7, 4, GL_FLOAT, GL_FALSE, sizeof(DynVert), reinterpret_cast<void*>(offsetof(DynVert, cap_prog)));
+
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, biome_ebo_);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, all_bidx.size() * sizeof(uint32_t), all_bidx.data(), GL_STATIC_DRAW);
     glBindVertexArray(0);
 }
 
@@ -209,6 +242,10 @@ void WorldRenderer::update_tile_attributes(const GameState& state, const WorldRe
         if (is_terr_hi) {
             base = base.mix(input.territory_highlight_color, 0.44f);
         }
+        auto mo_it = state.mod_tile_overlays.find(t.id);
+        if (mo_it != state.mod_tile_overlays.end() && mo_it->second.tint.a > 0.005f) {
+            base = base.mix(mo_it->second.tint, clamp_val(mo_it->second.tint.a, 0.0f, 1.0f));
+        }
 
         float hi = 0.0f;
         if (is_terr_hi) hi = 1.85f;
@@ -236,6 +273,211 @@ void WorldRenderer::update_tile_attributes(const GameState& state, const WorldRe
 
     glBindBuffer(GL_ARRAY_BUFFER, tile_dyn_vbo_);
     glBufferSubData(GL_ARRAY_BUFFER, 0, dverts.size() * sizeof(DynVert), dverts.data());
+    last_tile_dverts_ = std::move(dverts);
+}
+
+void WorldRenderer::rebuild_nation_tex_mesh(const GameState& state, const TextureStore* textures) {
+    nation_tex_batches_.clear();
+    nation_tex_refs_.clear();
+    nation_tex_vert_count_ = 0;
+    if (!textures) return;
+
+    auto tile_alt = [](Biome b) -> float {
+        return (b == Biome::Highlands) ? 0.48f : (b == Biome::Plains ? 0.14f : 0.0f);
+    };
+
+    // Group owned tiles per (nation, zone_id) in per_zone mode, or per nation in whole_nation mode.
+    struct TexGroup {
+        std::string tex_id;
+        std::vector<TileId> tiles;
+    };
+    std::vector<TexGroup> groups;
+    for (const auto& n : state.nations) {
+        if (n.texture_id.empty() || !textures->has(n.texture_id)) continue;
+        if (n.texture_mode == 1) {
+            TexGroup g;
+            g.tex_id = n.texture_id;
+            for (const auto& t : state.tiles) {
+                if (t.biome != Biome::Water && t.owner == n.id) g.tiles.push_back(t.id);
+            }
+            if (!g.tiles.empty()) groups.push_back(std::move(g));
+        } else {
+            std::unordered_map<ZoneId, std::vector<TileId>> by_zone;
+            for (const auto& t : state.tiles) {
+                if (t.biome != Biome::Water && t.owner == n.id) by_zone[t.zone_id].push_back(t.id);
+            }
+            for (auto& [_, ztiles] : by_zone) {
+                if (!ztiles.empty()) groups.push_back({n.texture_id, std::move(ztiles)});
+            }
+        }
+    }
+    if (groups.empty()) return;
+
+    std::vector<StaticVert> sverts;
+    for (const auto& g : groups) {
+        Vec3 c_sum{0, 0, 0};
+        for (TileId tid : g.tiles) c_sum = c_sum + state.tiles[static_cast<size_t>(tid)].center;
+        Vec3 c = (c_sum.len_sq() > 1e-6f) ? c_sum.normalized()
+                                          : state.tiles[static_cast<size_t>(g.tiles.front())].center;
+        Vec3 ref = (std::abs(c.y) < 0.9f) ? Vec3{0, 1, 0} : Vec3{1, 0, 0};
+        Vec3 east = ref.cross(c).normalized();
+        Vec3 north = c.cross(east).normalized();
+
+        auto project_ae = [&](const Vec3& p) -> Vec2 {
+            Vec3 pn = p.normalized();
+            float z = clamp_val(pn.dot(c), -1.0f, 1.0f);
+            float x = pn.dot(east);
+            float y = pn.dot(north);
+            float rxy = std::sqrt(x * x + y * y);
+            float theta = std::atan2(rxy, z);
+            if (rxy <= 1e-6f) return {0.0f, 0.0f};
+            return {x / rxy * theta, y / rxy * theta};
+        };
+
+        float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f;
+        for (TileId tid : g.tiles) {
+            const auto& t = state.tiles[static_cast<size_t>(tid)];
+            for (const Vec3& corner : t.corners) {
+                Vec2 p2 = project_ae(corner);
+                min_x = std::min(min_x, p2.x);
+                max_x = std::max(max_x, p2.x);
+                min_y = std::min(min_y, p2.y);
+                max_y = std::max(max_y, p2.y);
+            }
+        }
+        float inv_sx = 1.0f / std::max(1e-4f, max_x - min_x);
+        float inv_sy = 1.0f / std::max(1e-4f, max_y - min_y);
+
+        int batch_start = static_cast<int>(sverts.size());
+        for (TileId tid : g.tiles) {
+            const auto& t = state.tiles[static_cast<size_t>(tid)];
+            float alt = tile_alt(t.biome);
+            Vec3 tref = std::abs(t.center.y) < 0.9f ? Vec3{0, 1, 0} : Vec3{1, 0, 0};
+            Vec3 tx = tref.cross(t.center).normalized();
+            Vec3 ty = t.center.cross(tx).normalized();
+            float inv_r = 1.0f / std::max(0.02f, state.avg_tile_radius);
+
+            Vec2 pc = project_ae(t.center);
+            float uc = (pc.x - min_x) * inv_sx;
+            float vc = 1.0f - (pc.y - min_y) * inv_sy;
+            const size_t deg = t.corners.size();
+            for (size_t i = 0; i < deg; ++i) {
+                const Vec3& p1 = t.corners[i];
+                const Vec3& p2 = t.corners[(i + 1) % deg];
+                Vec3 d1 = p1 - t.center;
+                Vec3 d2 = p2 - t.center;
+                Vec2 q1 = project_ae(p1);
+                Vec2 q2 = project_ae(p2);
+                sverts.push_back({t.center.x, t.center.y, t.center.z, t.center.x, t.center.y, t.center.z,
+                                  alt, 0.0f, 0.0f, 0.0f, uc, vc});
+                sverts.push_back({p1.x, p1.y, p1.z, t.center.x, t.center.y, t.center.z,
+                                  alt, 1.0f, d1.dot(tx) * inv_r, d1.dot(ty) * inv_r,
+                                  (q1.x - min_x) * inv_sx, 1.0f - (q1.y - min_y) * inv_sy});
+                sverts.push_back({p2.x, p2.y, p2.z, t.center.x, t.center.y, t.center.z,
+                                  alt, 1.0f, d2.dot(tx) * inv_r, d2.dot(ty) * inv_r,
+                                  (q2.x - min_x) * inv_sx, 1.0f - (q2.y - min_y) * inv_sy});
+            }
+            nation_tex_refs_.push_back({tid, static_cast<int>(deg * 3)});
+        }
+        int batch_cnt = static_cast<int>(sverts.size()) - batch_start;
+        if (batch_cnt > 0) nation_tex_batches_.push_back({g.tex_id, batch_start, batch_cnt});
+    }
+
+    nation_tex_vert_count_ = static_cast<int>(sverts.size());
+    if (nation_tex_vert_count_ == 0) return;
+
+    glBindVertexArray(nation_tex_vao_);
+    glBindBuffer(GL_ARRAY_BUFFER, nation_tex_static_vbo_);
+    glBufferData(GL_ARRAY_BUFFER, sverts.size() * sizeof(StaticVert), sverts.data(), GL_DYNAMIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(StaticVert), reinterpret_cast<void*>(offsetof(StaticVert, sx)));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(StaticVert), reinterpret_cast<void*>(offsetof(StaticVert, cx)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(StaticVert), reinterpret_cast<void*>(offsetof(StaticVert, alt)));
+    glEnableVertexAttribArray(3);
+    glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(StaticVert), reinterpret_cast<void*>(offsetof(StaticVert, edge_dist)));
+    glEnableVertexAttribArray(4);
+    glVertexAttribPointer(4, 2, GL_FLOAT, GL_FALSE, sizeof(StaticVert), reinterpret_cast<void*>(offsetof(StaticVert, u)));
+    glEnableVertexAttribArray(8);
+    glVertexAttribPointer(8, 2, GL_FLOAT, GL_FALSE, sizeof(StaticVert), reinterpret_cast<void*>(offsetof(StaticVert, tu)));
+
+    glBindBuffer(GL_ARRAY_BUFFER, nation_tex_dyn_vbo_);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<size_t>(nation_tex_vert_count_) * sizeof(DynVert), nullptr, GL_DYNAMIC_DRAW);
+    glEnableVertexAttribArray(5);
+    glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, sizeof(DynVert), reinterpret_cast<void*>(offsetof(DynVert, br)));
+    glEnableVertexAttribArray(6);
+    glVertexAttribPointer(6, 4, GL_FLOAT, GL_FALSE, sizeof(DynVert), reinterpret_cast<void*>(offsetof(DynVert, cr)));
+    glEnableVertexAttribArray(7);
+    glVertexAttribPointer(7, 4, GL_FLOAT, GL_FALSE, sizeof(DynVert), reinterpret_cast<void*>(offsetof(DynVert, cap_prog)));
+    glBindVertexArray(0);
+}
+
+void WorldRenderer::draw_nation_tex_overlays(const GameState& state, const TextureStore* textures) {
+    if (!textures) return;
+    bool any_nation_tex = false;
+    for (const auto& n : state.nations) {
+        if (!n.texture_id.empty() && textures->has(n.texture_id)) { any_nation_tex = true; break; }
+    }
+    if (!any_nation_tex) {
+        nation_tex_batches_.clear();
+        nation_tex_vert_count_ = 0;
+        return;
+    }
+
+    uint64_t h = 1469598103934665603ULL;
+    for (const auto& t : state.tiles) {
+        h ^= static_cast<uint64_t>(t.owner); h *= 1099511628211ULL;
+        h ^= static_cast<uint64_t>(t.zone_id); h *= 1099511628211ULL;
+        h ^= static_cast<uint64_t>(static_cast<uint8_t>(t.biome)); h *= 1099511628211ULL;
+    }
+    for (const auto& n : state.nations) {
+        h ^= static_cast<uint64_t>(n.texture_mode); h *= 1099511628211ULL;
+        for (char ch : n.texture_id) { h ^= static_cast<uint8_t>(ch); h *= 1099511628211ULL; }
+    }
+    if (h != nation_tex_mesh_hash_ || state.nation_tex_revision != nation_tex_built_rev_) {
+        nation_tex_mesh_hash_ = h;
+        nation_tex_built_rev_ = state.nation_tex_revision;
+        rebuild_nation_tex_mesh(state, textures);
+    }
+    if (nation_tex_batches_.empty() || nation_tex_vert_count_ <= 0) return;
+
+    std::vector<DynVert> ndverts(static_cast<size_t>(nation_tex_vert_count_));
+    int out_idx = 0;
+    for (const auto& ref : nation_tex_refs_) {
+        DynVert dv{};
+        if (ref.tile_id >= 0 && ref.tile_id < static_cast<TileId>(tile_vert_offsets_.size())) {
+            int src_off = tile_vert_offsets_[static_cast<size_t>(ref.tile_id)];
+            if (src_off >= 0 && src_off < static_cast<int>(last_tile_dverts_.size())) {
+                dv = last_tile_dverts_[static_cast<size_t>(src_off)];
+            }
+        }
+        for (int k = 0; k < ref.vert_count; ++k) ndverts[static_cast<size_t>(out_idx++)] = dv;
+    }
+
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+    glDepthFunc(GL_LEQUAL);
+
+    tile_prog_.set_i("u_use_tex", 1);
+    tile_prog_.set_i("u_overlay_only", 1);
+    tile_prog_.set_f("u_tex_alpha", 0.92f);
+    tile_prog_.set_i("u_tex", 0);
+
+    glBindVertexArray(nation_tex_vao_);
+    glBindBuffer(GL_ARRAY_BUFFER, nation_tex_dyn_vbo_);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, ndverts.size() * sizeof(DynVert), ndverts.data());
+    glActiveTexture(GL_TEXTURE0);
+    for (const auto& b : nation_tex_batches_) {
+        const auto* tex = textures->get(b.tex_id);
+        if (!tex || tex->id == 0) continue;
+        glBindTexture(GL_TEXTURE_2D, tex->id);
+        glDrawArrays(GL_TRIANGLES, b.offset, b.count);
+    }
+    glBindVertexArray(0);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
 }
 
 void WorldRenderer::draw_building_miniatures(const GameState& state, const Camera& cam, const Mat4& vp) {
@@ -896,6 +1138,24 @@ void WorldRenderer::draw_paths_and_arcs(const GameState& state, const Camera& ca
         flight_arcs.push_back({cv.to_pos.x, cv.to_pos.y, cv.to_pos.z, 1.0f,
                                cv.color.r, cv.color.g, cv.color.b, alpha, 0.0f});
     }
+    for (const auto& ml : state.mod_map_lines) {
+        if (ml.from < 0 || ml.from >= static_cast<TileId>(state.tiles.size()) ||
+            ml.to < 0 || ml.to >= static_cast<TileId>(state.tiles.size())) continue;
+        const Vec3& a = state.tiles[static_cast<size_t>(ml.from)].center;
+        const Vec3& b = state.tiles[static_cast<size_t>(ml.to)].center;
+        auto& dst = ml.dashed ? dotted_paths : flight_arcs;
+        const int segs = 12;
+        for (int i = 0; i < segs; ++i) {
+            float t0 = static_cast<float>(i) / segs;
+            float t1 = static_cast<float>(i + 1) / segs;
+            Vec3 p0 = slerp_unit(a, b, t0);
+            Vec3 p1 = slerp_unit(a, b, t1);
+            float h0 = 0.6f + ml.height * std::sin(t0 * kPi);
+            float h1 = 0.6f + ml.height * std::sin(t1 * kPi);
+            dst.push_back({p0.x, p0.y, p0.z, h0, ml.color.r, ml.color.g, ml.color.b, ml.color.a, t0 * 6.0f});
+            dst.push_back({p1.x, p1.y, p1.z, h1, ml.color.r, ml.color.g, ml.color.b, ml.color.a, t1 * 6.0f});
+        }
+    }
 
     glDisable(GL_DEPTH_TEST);
     draw_overlay_lines(planned_paths, GL_LINES, 2.5f, cam, vp, time_s, 1.0f);
@@ -953,6 +1213,17 @@ void WorldRenderer::render_world_and_blur(const GameState& state, const Camera& 
     sky_prog_.set_f("u_aspect", aspect);
     sky_prog_.set_f("u_morph_t", cam.morph_t());
     sky_prog_.set_f("u_globe_ndc_r", cam.globe_ndc_radius());
+    Color4 sky_top{0.925f, 0.955f, 0.985f, 1.0f};
+    Color4 sky_bot{0.825f, 0.880f, 0.942f, 1.0f};
+    Color4 halo_col{0.56f, 0.77f, 0.98f, 1.0f};
+    if (input.theme && input.theme->has_sky) {
+        sky_top = input.theme->sky_top;
+        sky_bot = input.theme->sky_bottom;
+        halo_col = input.theme->halo_col;
+    }
+    sky_prog_.set_v3("u_sky_top", sky_top.r, sky_top.g, sky_top.b);
+    sky_prog_.set_v3("u_sky_bot", sky_bot.r, sky_bot.g, sky_bot.b);
+    sky_prog_.set_v3("u_halo_col", halo_col.r, halo_col.g, halo_col.b);
     glBindVertexArray(empty_vao_);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
@@ -966,10 +1237,37 @@ void WorldRenderer::render_world_and_blur(const GameState& state, const Camera& 
     tile_prog_.set_v3("u_forward", cam.forward().x, cam.forward().y, cam.forward().z);
     tile_prog_.set_f("u_morph_t", cam.morph_t());
     tile_prog_.set_f("u_time", time_s);
+    tile_prog_.set_i("u_use_tex", 0);
+    tile_prog_.set_i("u_overlay_only", 0);
+    tile_prog_.set_f("u_tex_alpha", 1.0f);
+    tile_prog_.set_i("u_tex", 0);
 
     glBindVertexArray(tile_vao_);
     glDrawArrays(GL_TRIANGLES, 0, tile_vert_count_);
+
+    // Optional mod biome texture pack pass (blends over base biome/nation color)
+    if (input.textures && input.tex_pack && !input.tex_pack->biomes.empty()) {
+        static constexpr const char* kBiomeKeys[3] = {"water", "plains", "highlands"};
+        tile_prog_.set_i("u_use_tex", 1);
+        tile_prog_.set_i("u_overlay_only", 0);
+        tile_prog_.set_f("u_tex_alpha", 0.55f);
+        glActiveTexture(GL_TEXTURE0);
+        for (int bi = 0; bi < 3; ++bi) {
+            if (biome_ebo_counts_[bi] <= 0) continue;
+            auto it = input.tex_pack->biomes.find(kBiomeKeys[bi]);
+            if (it == input.tex_pack->biomes.end()) continue;
+            const auto* tex = input.textures->get(it->second);
+            if (!tex || tex->id == 0) continue;
+            glBindTexture(GL_TEXTURE_2D, tex->id);
+            const void* off_ptr = reinterpret_cast<const void*>(
+                static_cast<uintptr_t>(biome_ebo_offsets_[bi]) * sizeof(uint32_t));
+            glDrawElements(GL_TRIANGLES, biome_ebo_counts_[bi], GL_UNSIGNED_INT, off_ptr);
+        }
+    }
     glBindVertexArray(0);
+
+    // Optional mod nation texture overlay pass (keeps borders/hatching/miniatures on top)
+    draw_nation_tex_overlays(state, input.textures);
 
     // Borders, miniature buildings on built hexes, paths, logistics arcs, tracers
     draw_borders(state, cam, vp, time_s);
@@ -1430,6 +1728,19 @@ void WorldRenderer::render_world_markers(const GameState& state, const Camera& c
             ui.draw_arc_aa(px, rad, 3.0f, 0.0f, kTwoPi, cv.color.with_alpha((1.0f - t) * 0.92f));
             ui.draw_circle(px, rad * 0.35f, cv.color.with_alpha((1.0f - t) * 0.35f));
         }
+    }
+
+    // 7c. Mod tile overlay labels
+    for (const auto& [tid, ov] : state.mod_tile_overlays) {
+        if (ov.label.empty() || tid < 0 || tid >= static_cast<TileId>(state.tiles.size())) continue;
+        const auto& t = state.tiles[static_cast<size_t>(tid)];
+        float alt = (t.biome == Biome::Highlands) ? 0.65f : 0.35f;
+        Vec2 px;
+        if (!cam.project_to_screen(t.center, alt, view_w, view_h, px)) continue;
+        Vec2 sz = font.measure_text(ov.label, 9, true);
+        Rect lr{px.x - sz.x * 0.5f - 6.0f, px.y + 10.0f, sz.x + 12.0f, 15.0f};
+        ui.draw_solid_rect(lr, 6.0f, Color4{0.10f, 0.14f, 0.20f, 0.80f}, {1, 1, 1, 0.72f});
+        font.draw_text_centered(ov.label, px.x, lr.y + 7.5f, 9, {1, 1, 1, 0.96f}, true);
     }
 
     // 8. LMB drag marquee selection box
