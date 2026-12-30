@@ -390,28 +390,6 @@ void App::handle_settings_action(const SettingsUiAction& sact) {
             show_toast(std::string(tr("Mods folder: ", "Папка модов: ")) + settings_.mods_dir);
         }
     }
-    if (sact.create_console_mod) {
-        std::string err;
-        if (mods::create_starter_console_mod(settings_.mods_dir, &err)) {
-            settings_.set_mod_enabled("dev_console", true);
-            save_settings(settings_);
-            reload_mods();
-            show_toast(tr("Created Dev Console mod (press F9 or `)", "Создан мод-консоль (жми F9 или `)"));
-        } else {
-            show_toast(err);
-        }
-    }
-    if (sact.create_space_mod) {
-        std::string err;
-        if (mods::create_starter_space_mod(settings_.mods_dir, &err)) {
-            settings_.set_mod_enabled("space_frontiers", true);
-            save_settings(settings_);
-            reload_mods();
-            show_toast(tr("Created Space Frontiers mod (press F8)", "Создан мод космоса (жми F8)"));
-        } else {
-            show_toast(err);
-        }
-    }
     if (sact.uninstall_mod && !sact.uninstall_mod_id.empty()) {
         std::string err;
         settings_.set_mod_enabled(sact.uninstall_mod_id, false);

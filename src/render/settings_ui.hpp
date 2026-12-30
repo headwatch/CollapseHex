@@ -48,8 +48,6 @@ struct SettingsUiAction {
     bool install_mod = false;
     std::string install_mod_path;
     bool open_mods_folder = false;
-    bool create_console_mod = false;
-    bool create_space_mod = false;
     bool uninstall_mod = false;
     std::string uninstall_mod_id;
     bool confirm_drop_install = false;

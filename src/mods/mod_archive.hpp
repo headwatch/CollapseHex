@@ -20,10 +20,6 @@ bool install_mod_from_path(const std::string& source_path,
 // Safely removes an installed mod directory inside mods_root.
 bool uninstall_mod(const std::string& mods_root, const std::string& mod_id, std::string* out_err = nullptr);
 
-// Generates working starter mods showcasing Modding API v2 (console, custom planets, starships).
-bool create_starter_console_mod(const std::string& mods_root, std::string* out_err = nullptr);
-bool create_starter_space_mod(const std::string& mods_root, std::string* out_err = nullptr);
-
 // Opens mods folder in the platform file manager (non-blocking, directory-checked).
 bool open_folder_in_file_manager(const std::string& dir_path);
 

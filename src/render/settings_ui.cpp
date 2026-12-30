@@ -197,7 +197,7 @@ bool SettingsUiRenderer::draw_settings_modal(AppSettings& settings, SettingsUiSt
         }
         cy += 28.0f;
 
-        // One-click install bar + quick starter mod generators + open folder
+        // One-click install bar + open mods folder button
         bool iclk = false;
         TextInputSpec ispec;
         ispec.max_bytes = 240;
@@ -214,20 +214,9 @@ bool SettingsUiRenderer::draw_settings_modal(AppSettings& settings, SettingsUiSt
         }
         cy += 31.0f;
 
-        float qbw = (cw - 12.0f) / 3.0f;
-        if (ui.draw_button(font, {cx, cy, qbw, 24.0f}, tr("Open Mods Folder", "Открыть папку модов"),
+        if (ui.draw_button(font, {cx, cy, 180.0f, 24.0f}, tr("Open Mods Folder", "Открыть папку модов"),
                            mouse, clicked, false, true, Color4::from_hex(0x475569), 10)) {
             act.open_mods_folder = true;
-            consumed = true;
-        }
-        if (ui.draw_button(font, {cx + qbw + 6.0f, cy, qbw, 24.0f}, tr("+ Console Mod", "+ Мод-консоль"),
-                           mouse, clicked, false, true, Color4::from_hex(0x0284C7), 10)) {
-            act.create_console_mod = true;
-            consumed = true;
-        }
-        if (ui.draw_button(font, {cx + (qbw + 6.0f) * 2.0f, cy, qbw, 24.0f}, tr("+ Space Mod", "+ Мод космоса"),
-                           mouse, clicked, false, true, Color4::from_hex(0x0284C7), 10)) {
-            act.create_space_mod = true;
             consumed = true;
         }
         cy += 30.0f;
@@ -236,8 +225,8 @@ bool SettingsUiRenderer::draw_settings_modal(AppSettings& settings, SettingsUiSt
             ui.draw_solid_rect({cx, cy, cw, 92.0f}, 8.0f, Color4{0.93f, 0.96f, 0.99f, 0.85f}, Color4{0.12f, 0.16f, 0.22f, 0.12f});
             font.draw_text(tr("No mods installed yet", "Моды ещё не установлены"), cx + 16.0f, cy + 16.0f, 14, ink, true);
             font.draw_text(settings.mods_dir, cx + 16.0f, cy + 39.0f, 11, sub);
-            font.draw_text(tr("Drag & drop a .zip/.collexmod or folder onto this window, or try a starter mod above.",
-                              "Перетащите .zip/.collexmod или папку в окно игры, либо создайте готовый пример выше."),
+            font.draw_text(tr("Drag & drop a .zip/.collexmod archive or mod folder onto this window to install.",
+                              "Перетащите .zip/.collexmod архив или папку мода в окно игры для установки."),
                            cx + 16.0f, cy + 60.0f, 11, sub);
             cy += 104.0f;
         } else {

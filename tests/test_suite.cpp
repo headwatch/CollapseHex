@@ -5038,9 +5038,83 @@ static void test_mod_v2_console_planets_and_spaceships() {
     fs::remove_all(tmp);
     fs::create_directories(tmp / "mods");
 
-    std::string err;
-    CHECK(mods::create_starter_console_mod((tmp / "mods").string(), &err));
-    CHECK(mods::create_starter_space_mod((tmp / "mods").string(), &err));
+    write_text_file(tmp / "mods" / "test_console" / "mod.json", R"({
+        "id": "test_console",
+        "name": "Test Console",
+        "version": "1.0.0",
+        "entry_script": "main.lua",
+        "console": true
+    })");
+    write_text_file(tmp / "mods" / "test_console" / "main.lua", R"(
+        function on_load()
+            ch.console.register("give", "give <nid> <m> <e>", function(args)
+                local nums = {}
+                for tok in string.gmatch(args or "", "%S+") do nums[#nums + 1] = tonumber(tok) end
+                ch.grant_resources(nums[1] or 1, nums[2] or 0, nums[3] or 0)
+            end)
+            ch.console.register("spawn", "spawn div", function()
+                ch.spawn_division(ch.get_selected_tile(), ch.get_player_nation(), 4, 2)
+            end)
+            ch.ui.create_panel("console", {
+                title = "Test Console",
+                hotkey = "grave",
+                visible = false
+            })
+            ch.input.bind_key("F9", "on_toggle")
+        end
+        function on_toggle() ch.ui.toggle_panel("console") end
+    )");
+
+    write_text_file(tmp / "mods" / "test_space" / "mod.json", R"({
+        "id": "test_space",
+        "name": "Test Space",
+        "version": "1.0.0",
+        "entry_script": "main.lua",
+        "units": [{
+            "id": "starship",
+            "name": "Starship",
+            "short_code": "SS",
+            "domain": "space",
+            "metal_cost": 140,
+            "energy_cost": 80,
+            "max_hp": 180,
+            "speed": 0.70,
+            "attack": 22,
+            "attack_range": 0.40,
+            "altitude": 5.8,
+            "can_travel_planets": true,
+            "color": "#0ea5e9",
+            "shape": "ship"
+        }]
+    })");
+    write_text_file(tmp / "mods" / "test_space" / "main.lua", R"(
+        local function ensure_mars()
+            for _, p in ipairs(ch.planets.list()) do
+                if p.id == "mars" then return end
+            end
+            ch.planets.create({
+                id = "mars", name = "Mars", freq_n = 6, num_nations = 0,
+                water_fraction = 0.08, highland_fraction = 0.40, seed = 4042099
+            })
+        end
+        function on_load()
+            ch.ui.create_panel("space", { title = "Test Space", visible = false })
+            ch.ui.add_button("space", "build_ship", "Build", "on_build_ship", false)
+            ch.ui.add_button("space", "launch_mars", "Launch", "on_launch_mars", false)
+            if ch.tile_count() > 0 then ensure_mars() end
+        end
+        function on_match_start() ensure_mars() end
+        function on_build_ship()
+            ch.spawn_custom_unit("starship", ch.get_player_nation(), ch.get_selected_tile())
+        end
+        function on_launch_mars()
+            ensure_mars()
+            ch.planets.launch_transit({
+                to = "mars", owner = ch.get_player_nation(), unit_type = "starship",
+                label = "Mars Expedition", light = 10, heavy = 4, metal = 120, energy = 80, duration = 10.0
+            })
+        end
+    )");
 
     WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 9205ULL;
     Simulation sim;
@@ -5050,7 +5124,7 @@ static void test_mod_v2_console_planets_and_spaceships() {
 
     mods::ModManager mgr;
     sim.set_mod_manager(&mgr);
-    mgr.scan_and_load((tmp / "mods").string(), {"dev_console", "space_frontiers"}, &st);
+    mgr.scan_and_load((tmp / "mods").string(), {"test_console", "test_space"}, &st);
     CHECK(mgr.lua_vm_count() == 2);
     CHECK(mgr.errors().empty());
     mgr.hook_on_match_start(st);
@@ -5065,7 +5139,7 @@ static void test_mod_v2_console_planets_and_spaceships() {
     CHECK(!st.extra_planets.empty());
     CHECK(st.extra_planets[0].id == "mars");
 
-    // Build Starship & launch Mars expedition via Space Frontiers UI buttons
+    // Build Starship & launch Mars expedition via Space test UI buttons
     CHECK(mgr.dispatch_ui_button(st, "space", "build_ship"));
     CHECK(st.custom_units.size() == 1);
     CHECK(mgr.dispatch_ui_button(st, "space", "launch_mars"));
@@ -5082,7 +5156,7 @@ static void test_mod_v2_console_planets_and_spaceships() {
     CHECK(st.custom_units.size() >= 2);
 
     // Save/load schema v12 preserves extra_planets, custom_units, and active planet
-    st.mod_storage["dev_console:marker"] = "ok_v12";
+    st.mod_storage["test_console:marker"] = "ok_v12";
     std::string spath = tmp_test_path("test_ch_v12_space.collex");
     CHECK(save_collex_file(spath, st, 1, "space_v12"));
     GameState loaded;
@@ -5092,7 +5166,7 @@ static void test_mod_v2_console_planets_and_spaceships() {
     CHECK(loaded.active_planet_id == "mars");
     CHECK(!loaded.extra_planets.empty() && loaded.extra_planets[0].id == "home");
     CHECK(loaded.custom_units.size() >= 2);
-    CHECK(loaded.mod_storage["dev_console:marker"] == "ok_v12");
+    CHECK(loaded.mod_storage["test_console:marker"] == "ok_v12");
 
     mgr.unload_all();
     fs::remove_all(tmp);
@@ -5864,12 +5938,30 @@ static void test_mod_locales_theme_and_scancode_console_ux() {
     CHECK(std::string(tr("Settings", "Настройки")) == "Настройки");
     set_language(prev_lang);
 
-    std::string err;
-    CHECK(mods::create_starter_console_mod((tmp / "mods").string(), &err));
+    write_text_file(tmp / "mods" / "test_grave_panel" / "mod.json", R"({
+        "id": "test_grave_panel",
+        "name": "Test Grave Panel",
+        "version": "1.0.0",
+        "entry_script": "main.lua",
+        "console": true
+    })");
+    write_text_file(tmp / "mods" / "test_grave_panel" / "main.lua", R"(
+        function on_load()
+            ch.ui.create_panel("gpanel", {
+                title = "Grave Panel",
+                hotkey = "grave",
+                visible = false,
+                auto_focus_input = true,
+                close_on_hotkey_while_focused = true
+            })
+            ch.ui.add_input("gpanel", "cmd", "cmd...", "on_cmd")
+        end
+        function on_cmd(line) end
+    )");
     Simulation sim;
     WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 9405ULL;
     sim.new_game(wcfg, 1);
-    mgr.scan_and_load((tmp / "mods").string(), {"dev_console"}, &sim.state());
+    mgr.scan_and_load((tmp / "mods").string(), {"test_grave_panel"}, &sim.state());
     CHECK(mgr.errors().empty());
     bool found_panel = false;
     std::string pid, wid;
