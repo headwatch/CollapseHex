@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ch {
@@ -20,6 +21,11 @@ struct BuildingSlot {
     int warhead_count = 0;       // stored nuclear warheads (for MissileSilo)
     float aa_cooldown = 0.0f;    // seconds until AntiAir can fire again
     float nuke_cooldown = 0.0f;  // seconds until MissileSilo can launch again
+    NationId slot_owner = kNeutralNation; // owner for water-only slots such as SeaMine
+    bool auto_produce = false;
+    uint8_t auto_unit_type = 0;           // Airport: AirUnitType (0..2); Seaport: NavalUnitType (0..2)
+    uint8_t auto_limit = 0;               // 0 = unlimited; Barracks/MilFac: max own divs on hex; Airport/Seaport: 1..5 in slot; Silo: max warheads
+    float auto_metal_reserve = 0.0f;      // min Metal kept in SupplyZone before auto-spending
 };
 
 struct CaptureContribution {
@@ -67,10 +73,12 @@ struct TileState {
 
 struct SupplyZone {
     ZoneId id = 0;
+    uint16_t local_index = 1; // stable per-nation 1-based region index (capital/mainland is 1)
     NationId nation_id = 0;
     std::vector<TileId> tiles;
 
     float metal = 0.0f;
+    float metal_cap = kBaseMetalCap;
     float energy = 0.0f;
     float energy_cap = kBaseEnergyCap;
 
@@ -236,7 +244,8 @@ enum class VfxType : uint8_t {
     NavalShell = 3,
     InterceptFlash = 4,
     CaptureComplete = 5,
-    SupplyDrop = 6
+    SupplyDrop = 6,
+    MineExplosion = 7
 };
 
 struct VfxEvent {
@@ -303,8 +312,80 @@ struct CustomBuildingDef {
     float factory_cap = 0.0f;
     float wall_defense = 0.0f;
     bool requires_coastal = false;
+    bool water_only = false;
     Color4 miniature_color{0.35f, 0.48f, 0.62f, 1.0f};
     std::string miniature_shape = "block";
+};
+
+struct ModUnitTypeDef {
+    std::string id;
+    std::string name;
+    std::string short_code = "CU";
+    std::string domain = "space"; // "land", "sea", "air", "space"
+    float metal_cost = 120.0f;
+    float energy_cost = 60.0f;
+    float max_hp = 120.0f;
+    float speed = 0.45f;
+    float attack = 16.0f;
+    float attack_range = 0.35f;
+    float altitude = 5.5f;
+    bool can_travel_planets = false;
+    Color4 color{0.15f, 0.39f, 0.92f, 1.0f};
+    std::string shape = "ship"; // "ship", "diamond", "ring", "hex"
+    std::string mod_id;
+};
+
+struct CustomUnit {
+    uint32_t id = 0;
+    std::string type_id;
+    NationId owner = kNeutralNation;
+    std::string planet_id = "home";
+    TileId tile = kInvalidTile;
+    TileId target_tile = kInvalidTile;
+    Vec3 pos_sphere{0.0f, 1.0f, 0.0f};
+    float move_t = 0.0f;
+    float hp = 100.0f;
+    float max_hp = 100.0f;
+    float attack_cd = 0.0f;
+    float cargo_metal = 0.0f;
+    float cargo_energy = 0.0f;
+    float cargo_light = 0.0f;
+    float cargo_heavy = 0.0f;
+    std::string custom_tag;
+};
+
+struct PlanetLayer {
+    std::string id;
+    std::string name;
+    std::string description;
+    Color4 atmosphere_tint{0.55f, 0.78f, 1.0f, 1.0f};
+    Color4 surface_tint{1.0f, 1.0f, 1.0f, 1.0f};
+    WorldGenConfig gen_cfg;
+    std::vector<TileState> tiles;
+    std::vector<SupplyZone> zones;
+    std::vector<Division> divisions;
+    std::vector<AirUnit> air_units;
+    std::vector<NavalUnit> naval_units;
+    std::vector<NuclearMissile> missiles;
+    std::vector<LogisticsBridge> logistics_bridges;
+    float avg_tile_radius = 0.1f;
+    int freq_n = 8;
+};
+
+struct InterplanetaryTransit {
+    uint32_t id = 0;
+    std::string from_planet;
+    std::string to_planet;
+    NationId owner = kNeutralNation;
+    std::string unit_type_id;
+    std::string label;
+    float light_count = 0.0f;
+    float heavy_count = 0.0f;
+    float cargo_metal = 0.0f;
+    float cargo_energy = 0.0f;
+    TileId target_tile = kInvalidTile;
+    float elapsed = 0.0f;
+    float duration = 12.0f;
 };
 
 struct CustomVfxInstance {
@@ -514,6 +595,120 @@ struct GameState {
             return vanilla_building_overrides[static_cast<size_t>(vi)].requires_coastal;
         }
         return get_building_def(bt).requires_coastal;
+    }
+
+    bool get_building_water_only(BuildingType bt) const {
+        if (is_custom_building(bt)) {
+            int idx = custom_building_index(bt);
+            return (idx >= 0 && idx < 6) ? custom_buildings[static_cast<size_t>(idx)].water_only : false;
+        }
+        int vi = static_cast<int>(bt);
+        if (vi >= 0 && vi < kBuildingTypeCount && vanilla_building_overrides[static_cast<size_t>(vi)].active) {
+            return vanilla_building_overrides[static_cast<size_t>(vi)].water_only;
+        }
+        return get_building_def(bt).water_only;
+    }
+
+    bool is_water_adjacent_to_nation(TileId water_tile, NationId nid) const {
+        if (nid == kNeutralNation || water_tile < 0 || water_tile >= static_cast<TileId>(tiles.size())) return false;
+        const TileState& wt = tiles[water_tile];
+        if (wt.biome != Biome::Water) return false;
+        for (TileId nb : wt.neighbors) {
+            if (nb >= 0 && nb < static_cast<TileId>(tiles.size()) &&
+                tiles[nb].biome != Biome::Water && tiles[nb].owner == nid) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    SupplyZone* find_adjacent_owned_zone(TileId water_tile, NationId nid) {
+        if (nid == kNeutralNation || water_tile < 0 || water_tile >= static_cast<TileId>(tiles.size())) return nullptr;
+        SupplyZone* best = nullptr;
+        for (TileId nb : tiles[water_tile].neighbors) {
+            if (nb < 0 || nb >= static_cast<TileId>(tiles.size())) continue;
+            const TileState& lt = tiles[nb];
+            if (lt.biome == Biome::Water || lt.owner != nid) continue;
+            if (auto* z = find_zone(lt.zone_id)) {
+                if (!best || z->metal + z->energy * 0.5f > best->metal + best->energy * 0.5f) {
+                    best = z;
+                }
+            }
+        }
+        return best;
+    }
+
+    const SupplyZone* find_adjacent_owned_zone(TileId water_tile, NationId nid) const {
+        if (nid == kNeutralNation || water_tile < 0 || water_tile >= static_cast<TileId>(tiles.size())) return nullptr;
+        const SupplyZone* best = nullptr;
+        for (TileId nb : tiles[water_tile].neighbors) {
+            if (nb < 0 || nb >= static_cast<TileId>(tiles.size())) continue;
+            const TileState& lt = tiles[nb];
+            if (lt.biome == Biome::Water || lt.owner != nid) continue;
+            if (const auto* z = find_zone(lt.zone_id)) {
+                if (!best || z->metal + z->energy * 0.5f > best->metal + best->energy * 0.5f) {
+                    best = z;
+                }
+            }
+        }
+        return best;
+    }
+
+    std::string active_planet_id = "home";
+    std::string active_planet_name = "Homeworld";
+    Color4 active_planet_surface_tint{1.0f, 1.0f, 1.0f, 1.0f};
+    Color4 active_planet_atmo_tint{0.55f, 0.78f, 1.0f, 1.0f};
+    std::vector<PlanetLayer> extra_planets;
+    std::vector<InterplanetaryTransit> transits;
+    std::vector<ModUnitTypeDef> mod_unit_types;
+    std::vector<CustomUnit> custom_units;
+    std::unordered_map<std::string, std::string> mod_storage;
+    uint32_t next_custom_unit_id = 1;
+    uint32_t next_transit_id = 1;
+    bool planet_mesh_dirty = false;
+
+    const ModUnitTypeDef* find_unit_type(const std::string& id) const {
+        for (const auto& def : mod_unit_types) {
+            if (def.id == id) return &def;
+        }
+        return nullptr;
+    }
+
+    CustomUnit* find_custom_unit(uint32_t id) {
+        for (auto& u : custom_units) {
+            if (u.id == id) return &u;
+        }
+        return nullptr;
+    }
+
+    const CustomUnit* find_custom_unit(uint32_t id) const {
+        for (const auto& u : custom_units) {
+            if (u.id == id) return &u;
+        }
+        return nullptr;
+    }
+
+    bool switch_active_planet(const std::string& target_id) {
+        if (target_id == active_planet_id) return true;
+        for (auto& pl : extra_planets) {
+            if (pl.id != target_id) continue;
+            std::swap(active_planet_id, pl.id);
+            std::swap(active_planet_name, pl.name);
+            std::swap(active_planet_surface_tint, pl.surface_tint);
+            std::swap(active_planet_atmo_tint, pl.atmosphere_tint);
+            std::swap(tiles, pl.tiles);
+            std::swap(zones, pl.zones);
+            std::swap(divisions, pl.divisions);
+            std::swap(air_units, pl.air_units);
+            std::swap(naval_units, pl.naval_units);
+            std::swap(missiles, pl.missiles);
+            std::swap(logistics_bridges, pl.logistics_bridges);
+            std::swap(freq_n, pl.freq_n);
+            std::swap(avg_tile_radius, pl.avg_tile_radius);
+            planet_mesh_dirty = true;
+            return true;
+        }
+        return false;
     }
 
     std::string get_building_display_name(BuildingType bt) const {

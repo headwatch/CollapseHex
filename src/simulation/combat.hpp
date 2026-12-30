@@ -9,6 +9,8 @@ namespace ch {
 float stack_attack_efficiency(float total_hex_size, float pen_mult = 1.0f);       // sublinear power above kSoftStackCap
 float stack_defense_vulnerability(float total_hex_size, float pen_mult = 1.0f);   // >1.0 above kSoftStackCap
 float stack_move_energy_mult(float div_size, float pen_mult = 1.0f);              // superlinear above kSoftStackCap
+float stack_move_speed_mult(float total_hex_size, float pen_mult = 1.0f);         // <1.0 slowdown above kSoftStackCap
+float stack_upkeep_energy_mult(float total_hex_size, float pen_mult = 1.0f);      // superlinear above kSoftStackCap
 
 // Total effective army size of `owner` standing on `tile`.
 float tile_stack_size(const GameState& state, TileId tile, NationId owner);

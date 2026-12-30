@@ -35,6 +35,22 @@ struct WorldRenderInput {
     std::vector<TileId> editor_brush_preview;
 };
 
+struct DivBadgeHit {
+    DivisionId div_id = 0;
+    TileId tile = kInvalidTile;
+    Rect rect;
+    bool friendly = false;
+};
+
+struct ClusterBadgeHit {
+    TileId tile = kInvalidTile;
+    Rect rect;
+    int total_divs = 0;
+    int hidden_divs = 0;
+    std::vector<DivisionId> friendly_div_ids;    // all friendly divisions in this group (visible + collapsed)
+    std::vector<DivisionId> hidden_friendly_ids; // friendly divisions collapsed into the pill (index >= 3)
+};
+
 class WorldRenderer {
 public:
     WorldRenderer() = default;
@@ -58,8 +74,12 @@ public:
                               const WorldRenderInput& input);
 
     GLuint blurred_scene_tex() const { return blur_b_.color_tex; }
+    const std::vector<DivBadgeHit>& last_div_hits() const { return last_div_hits_; }
+    const std::vector<ClusterBadgeHit>& last_cluster_hits() const { return last_cluster_hits_; }
 
 private:
+    std::vector<DivBadgeHit> last_div_hits_;
+    std::vector<ClusterBadgeHit> last_cluster_hits_;
     struct StaticVert {
         float sx, sy, sz;
         float cx, cy, cz;

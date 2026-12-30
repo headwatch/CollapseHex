@@ -157,6 +157,7 @@ HEADLESS_SRCS=(
     src/core/settings.cpp
     src/mods/json_lite.cpp
     src/mods/mod_manager.cpp
+    src/mods/mod_archive.cpp
     src/map_gen/goldberg.cpp
     src/map_gen/world_gen.cpp
     src/simulation/pathfinding.cpp
@@ -299,7 +300,7 @@ echo "[Win64] Linking test_suite.exe..."
 "${ZIG_BIN}" c++ -target x86_64-windows-gnu -std=c++20 -O2 \
     "${HEADLESS_OBJS[@]}" "${LUA_OBJS[@]}" "${TEST_OBJ}" \
     -o "${BUILD_ROOT}/test_suite.exe" \
-    -lws2_32
+    -lws2_32 -lshell32
 
 # Bundle runtime DLLs from official MinGW SDL2 & SDL2_ttf packages
 echo "[Win64] Copying SDL2 / SDL2_ttf DLLs..."

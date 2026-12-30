@@ -37,16 +37,18 @@ enum class BuildingType : uint8_t {
     Seaport = 8,
     MissileSilo = 9,
     AntiAir = 10,
-    Custom1 = 11,
-    Custom2 = 12,
-    Custom3 = 13,
-    Custom4 = 14,
-    Custom5 = 15,
-    Custom6 = 16
+    StorageDepot = 11,
+    SeaMine = 12,
+    Custom1 = 13,
+    Custom2 = 14,
+    Custom3 = 15,
+    Custom4 = 16,
+    Custom5 = 17,
+    Custom6 = 18
 };
 
-constexpr int kBuildingTypeCount = 11;
-constexpr int kMaxBuildingTypes = 17;
+constexpr int kBuildingTypeCount = 13;
+constexpr int kMaxBuildingTypes = 19;
 
 inline bool is_custom_building(BuildingType bt) {
     int v = static_cast<int>(bt);
@@ -299,20 +301,23 @@ struct BuildingDef {
     float build_time;
     float energy_upkeep;
     bool requires_coastal;
+    bool water_only = false;
 };
 
 constexpr std::array<BuildingDef, kBuildingTypeCount> kBuildingDefs = {{
-    {BuildingType::None,            "Empty",        "-",   "Empty build slot",                               0.0f,   0.0f,  0.0f, false},
-    {BuildingType::Mine,            "Mine",         "MN",  "Extracts raw ore (much higher on highlands)",    48.0f,  4.5f,  1.8f, false},
-    {BuildingType::Factory,         "Factory",      "FC",  "Refines raw ore into Metal",                     72.0f,  5.5f,  3.6f, false},
-    {BuildingType::Reactor,         "Reactor",      "RC",  "Generates Energy (+16/s)",                       65.0f,  4.8f,  0.0f, false},
-    {BuildingType::MilitaryFactory, "Mil. Factory", "MF",  "Produces heavy divisions",                       125.0f, 7.0f,  4.8f, false},
-    {BuildingType::Barracks,        "Barracks",     "BK",  "Produces light divisions",                       68.0f,  5.0f,  2.2f, false},
-    {BuildingType::Wall,            "Wall",         "WL",  "Slows ALL movement and enemy capture",           55.0f,  4.8f,  0.8f, false},
-    {BuildingType::Airport,         "Airport",      "AP",  "Up to 5 aircraft: fighter, cargo, transport",    145.0f, 8.0f,  4.5f, false},
-    {BuildingType::Seaport,         "Seaport",      "SP",  "Up to 5 ships (coastal): combat, cargo, land",   135.0f, 7.5f,  4.0f, true},
-    {BuildingType::MissileSilo,     "Missile Silo", "MS",  "Builds and launches nuclear warheads",           580.0f, 18.0f, 14.0f, false},
-    {BuildingType::AntiAir,         "Anti-Air",     "AA",  "Intercepts air and nukes within 2 hexes",        105.0f, 6.0f,  3.8f, false},
+    {BuildingType::None,            "Empty",         "-",   "Empty build slot",                                                        0.0f,   0.0f,  0.0f, false, false},
+    {BuildingType::Mine,            "Mine",          "MN",  "Extracts raw ore (much higher on highlands)",                             48.0f,  4.5f,  1.8f, false, false},
+    {BuildingType::Factory,         "Factory",       "FC",  "Refines raw ore into Metal",                                              72.0f,  5.5f,  3.6f, false, false},
+    {BuildingType::Reactor,         "Reactor",       "RC",  "Generates Energy (+16/s)",                                                65.0f,  4.8f,  0.0f, false, false},
+    {BuildingType::MilitaryFactory, "Mil. Factory",  "MF",  "Produces heavy divisions",                                                125.0f, 7.0f,  4.8f, false, false},
+    {BuildingType::Barracks,        "Barracks",      "BK",  "Produces light divisions",                                                68.0f,  5.0f,  2.2f, false, false},
+    {BuildingType::Wall,            "Wall",          "WL",  "Slows ALL movement and enemy capture",                                    55.0f,  4.8f,  0.8f, false, false},
+    {BuildingType::Airport,         "Airport",       "AP",  "Up to 5 aircraft: fighter, cargo, transport",                             145.0f, 8.0f,  4.5f, false, false},
+    {BuildingType::Seaport,         "Seaport",       "SP",  "Up to 5 ships (coastal): combat, cargo, land",                            135.0f, 7.5f,  4.0f, true,  false},
+    {BuildingType::MissileSilo,     "Missile Silo",  "MS",  "Builds and launches nuclear warheads",                                    580.0f, 18.0f, 14.0f, false, false},
+    {BuildingType::AntiAir,         "Anti-Air",      "AA",  "Intercepts air and nukes within 2 hexes",                                 105.0f, 6.0f,  3.8f, false, false},
+    {BuildingType::StorageDepot,    "Storage Depot", "DP",  "Expands regional Metal (+260) and Energy (+210) storage",                 85.0f,  5.2f,  1.2f, false, false},
+    {BuildingType::SeaMine,         "Sea Mine",      "SM",  "Water hex adjacent to own coast: +30% chance to destroy enemy ship (0 E upkeep)", 130.0f, 6.5f, 0.0f, false, true},
 }};
 
 inline const char* building_name_tr(BuildingType t) {
@@ -328,6 +333,8 @@ inline const char* building_name_tr(BuildingType t) {
         case BuildingType::Seaport:         return tr("Seaport", "Морпорт");
         case BuildingType::MissileSilo:     return tr("Missile Silo", "Ракетный комп.");
         case BuildingType::AntiAir:         return tr("Anti-Air", "ПВО");
+        case BuildingType::StorageDepot:    return tr("Storage Depot", "Склад");
+        case BuildingType::SeaMine:         return tr("Sea Mine", "Мина");
         default:                            return tr("Mod Building", "Мод-постройка");
     }
 }
@@ -345,6 +352,8 @@ inline const char* building_desc_tr(BuildingType t) {
         case BuildingType::Seaport:         return tr("Up to 5 ships (coastal): combat, cargo, land", "До 5 кораблей (побережье): бой, груз, десант");
         case BuildingType::MissileSilo:     return tr("Builds and launches nuclear warheads", "Производит и запускает ядерные ракеты");
         case BuildingType::AntiAir:         return tr("Intercepts air and nukes within 2 hexes", "Перехват авиации и ЯО в радиусе 2 гексов");
+        case BuildingType::StorageDepot:    return tr("Expands regional Metal (+260) and Energy (+210) storage", "Увеличивает склад Металла (+260) и Энергии (+210) региона");
+        case BuildingType::SeaMine:         return tr("Water hex adjacent to own coast: +30% chance to destroy enemy ship (0 E upkeep)", "На воде у своего берега: +30% шанс уничтожить вражеский корабль (0 Э содержания)");
         default:                            return tr("Custom building added by a mod", "Пользовательская постройка из мода");
     }
 }
@@ -362,6 +371,8 @@ inline const char* building_short_tr(BuildingType t) {
         case BuildingType::Seaport:         return tr("SP", "МП");
         case BuildingType::MissileSilo:     return tr("MS", "ЯО");
         case BuildingType::AntiAir:         return tr("AA", "ПВО");
+        case BuildingType::StorageDepot:    return tr("DP", "СК");
+        case BuildingType::SeaMine:         return tr("SM", "МН");
         default:                            return "MD";
     }
 }
@@ -369,7 +380,7 @@ inline const char* building_short_tr(BuildingType t) {
 inline const BuildingDef& get_building_def(BuildingType t) {
     static constexpr BuildingDef kCustomFallback{
         BuildingType::Custom1, "Mod Building", "MD", "Custom building added by a mod",
-        90.0f, 6.0f, 2.0f, false
+        90.0f, 6.0f, 2.0f, false, false
     };
     uint8_t idx = static_cast<uint8_t>(t);
     if (idx < kBuildingTypeCount) return kBuildingDefs[idx];
@@ -390,9 +401,16 @@ constexpr float kMineRawPlains = 1.9f;
 constexpr float kMineRawHighlands = 6.0f;
 constexpr float kFactoryConvertRate = 4.8f;
 constexpr float kReactorEnergyProd = 16.0f;
+constexpr float kBaseMetalCap = 400.0f;
+constexpr float kMineMetalCapBonus = 80.0f;
+constexpr float kFactoryMetalCapBonus = 120.0f;
+constexpr float kFactoryEnergyCapBonus = 20.0f;
+constexpr float kDepotMetalCapBonus = 260.0f;
+constexpr float kDepotEnergyCapBonus = 210.0f;
 constexpr float kBaseEnergyCap = 220.0f;
 constexpr float kReactorEnergyCapBonus = 150.0f;
 constexpr float kBaseTileEnergy = 2.0f;
+constexpr float kSeaMineTriggerChance = 0.30f;
 
 constexpr float kSoftStackCap = 60.0f;
 constexpr float kBaseCaptureDuration = 9.5f; // ~2.4x slower tactical capture pace

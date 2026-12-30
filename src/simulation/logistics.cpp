@@ -105,11 +105,87 @@ void recompute_supply_zones(GameState& state) {
     }
 
     // Distribute old zone resources proportionally to surviving connected components (merging sums pools)
-    for (auto& nzi : new_infos) {
+    // and assign stable per-nation local_index values (capital/mainland = 1, overlapping enclaves keep IDs).
+    std::vector<std::vector<size_t>> new_by_nation(state.nations.size() + 16);
+    for (size_t i = 0; i < new_infos.size(); ++i) {
+        auto& nzi = new_infos[i];
         if (nzi.zone.nation_id < nation_zone_counts.size()) {
             nzi.zone.is_isolated = (nation_zone_counts[nzi.zone.nation_id] > 1);
         }
+        if (nzi.zone.nation_id >= new_by_nation.size()) {
+            new_by_nation.resize(nzi.zone.nation_id + 1);
+        }
+        new_by_nation[nzi.zone.nation_id].push_back(i);
+    }
 
+    for (size_t nid = 0; nid < new_by_nation.size(); ++nid) {
+        auto& idxs = new_by_nation[nid];
+        if (idxs.empty()) continue;
+        if (idxs.size() == 1) {
+            new_infos[idxs[0]].zone.local_index = 1;
+            continue;
+        }
+        const Nation* nat = state.find_nation(static_cast<NationId>(nid));
+        TileId cap_t = (nat && nat->alive) ? nat->capital_tile : kInvalidTile;
+        std::vector<uint16_t> used_idx;
+        std::vector<uint8_t> assigned(idxs.size(), 0);
+
+        // 1. Capital zone always keeps local_index = 1.
+        for (size_t k = 0; k < idxs.size(); ++k) {
+            const auto& ztiles = new_infos[idxs[k]].zone.tiles;
+            if (cap_t != kInvalidTile &&
+                std::find(ztiles.begin(), ztiles.end(), cap_t) != ztiles.end()) {
+                new_infos[idxs[k]].zone.local_index = 1;
+                assigned[k] = 1;
+                used_idx.push_back(1);
+                break;
+            }
+        }
+
+        // 2. Sort remaining enclaves by best overlap with an old zone of the same nation.
+        std::vector<std::tuple<int, size_t, uint16_t>> cand;
+        for (size_t k = 0; k < idxs.size(); ++k) {
+            if (assigned[k]) continue;
+            int best_ov = 0;
+            uint16_t best_old_idx = 0;
+            for (const auto& [ozi, shared] : new_infos[idxs[k]].overlap_old) {
+                uint16_t oi = old_zones[static_cast<size_t>(ozi)].local_index;
+                if (shared > best_ov && oi >= 1) {
+                    best_ov = shared;
+                    best_old_idx = oi;
+                }
+            }
+            if (best_ov > 0 && best_old_idx >= 1) {
+                cand.emplace_back(best_ov, k, best_old_idx);
+            }
+        }
+        std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+            return std::get<0>(a) > std::get<0>(b);
+        });
+        for (const auto& [ov, k, oi] : cand) {
+            (void)ov;
+            if (assigned[k]) continue;
+            if (std::find(used_idx.begin(), used_idx.end(), oi) == used_idx.end()) {
+                new_infos[idxs[k]].zone.local_index = oi;
+                assigned[k] = 1;
+                used_idx.push_back(oi);
+            }
+        }
+
+        // 3. Assign smallest unused positive integer to any newly created enclave.
+        for (size_t k = 0; k < idxs.size(); ++k) {
+            if (assigned[k]) continue;
+            uint16_t next_id = 1;
+            while (std::find(used_idx.begin(), used_idx.end(), next_id) != used_idx.end()) {
+                ++next_id;
+            }
+            new_infos[idxs[k]].zone.local_index = next_id;
+            assigned[k] = 1;
+            used_idx.push_back(next_id);
+        }
+    }
+
+    for (auto& nzi : new_infos) {
         float metal = 0.0f;
         float energy = 0.0f;
         for (const auto& [ozi, shared] : nzi.overlap_old) {
@@ -118,11 +194,19 @@ void recompute_supply_zones(GameState& state) {
             metal += old_zones[ozi].metal * frac;
             energy += old_zones[ozi].energy * frac;
         }
-        // Compute energy cap from Reactors in this zone
+        // Compute energy and metal caps from buildings in this zone
         float e_cap = kBaseEnergyCap;
+        float m_cap = kBaseMetalCap;
         for (TileId tid : nzi.zone.tiles) {
-            e_cap += state.tiles[tid].count_operational(BuildingType::Reactor) * kReactorEnergyCapBonus;
+            const auto& tz = state.tiles[tid];
+            e_cap += tz.count_operational(BuildingType::Reactor) * kReactorEnergyCapBonus;
+            e_cap += tz.count_operational(BuildingType::Factory) * kFactoryEnergyCapBonus;
+            e_cap += tz.count_operational(BuildingType::StorageDepot) * kDepotEnergyCapBonus;
+            m_cap += tz.count_operational(BuildingType::Mine) * kMineMetalCapBonus;
+            m_cap += tz.count_operational(BuildingType::Factory) * kFactoryMetalCapBonus;
+            m_cap += tz.count_operational(BuildingType::StorageDepot) * kDepotMetalCapBonus;
         }
+        nzi.zone.metal_cap = m_cap;
         nzi.zone.energy_cap = e_cap;
         nzi.zone.metal = metal;
         nzi.zone.energy = clamp_val(energy, 0.0f, e_cap);
@@ -395,7 +479,8 @@ void update_logistics(GameState& state, float dt) {
                                             clamp_val(air.flight_t, 0.0f, 1.0f));
             } else {
                 if (air.cargo_metal + air.cargo_energy > 0.01f) {
-                    dst_z->metal += air.cargo_metal;
+                    float m_lim = std::max(dst_z->metal, dst_z->metal_cap);
+                    dst_z->metal = std::min(m_lim, dst_z->metal + air.cargo_metal);
                     float room = std::max(0.0f, dst_z->energy_cap - dst_z->energy);
                     float actual_e = std::min(air.cargo_energy, room);
                     dst_z->energy += actual_e;
@@ -571,7 +656,8 @@ void update_logistics(GameState& state, float dt) {
                 bool adj_dst = (find_edge_index(state.tiles[ship.current_tile], ship.logistics_dest_port) >= 0);
                 if (ship.path.empty() && adj_dst) {
                     if (ship.cargo_metal + ship.cargo_energy > 0.01f) {
-                        dst_z->metal += ship.cargo_metal;
+                        float m_lim = std::max(dst_z->metal, dst_z->metal_cap);
+                        dst_z->metal = std::min(m_lim, dst_z->metal + ship.cargo_metal);
                         float room = std::max(0.0f, dst_z->energy_cap - dst_z->energy);
                         dst_z->energy += std::min(ship.cargo_energy, room);
                         state.push_vfx(VfxType::SupplyDrop,
@@ -667,7 +753,8 @@ void update_logistics(GameState& state, float dt) {
                         if (already_adj) {
                             src_z->metal -= send_m;
                             src_z->energy -= send_e;
-                            dst_z->metal += send_m;
+                            float m_lim = std::max(dst_z->metal, dst_z->metal_cap);
+                            dst_z->metal = std::min(m_lim, dst_z->metal + send_m);
                             dst_z->energy = std::min(dst_z->energy_cap, dst_z->energy + send_e);
                             state.push_vfx(VfxType::SupplyDrop,
                                            state.tiles[dst_port].center,

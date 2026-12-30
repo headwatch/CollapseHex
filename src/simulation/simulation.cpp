@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace ch {
@@ -364,12 +365,42 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
         case CommandType::BuildStructure: {
             if (cmd.tile < 0 || cmd.tile >= static_cast<TileId>(state_.tiles.size())) return false;
             TileState& tile = state_.tiles[cmd.tile];
+            auto bt = static_cast<BuildingType>(cmd.sub_type);
+            if (!state_.is_building_available(bt)) return false;
+
+            const bool water_only = state_.get_building_water_only(bt);
+            float eff_cost = state_.effective_metal_cost(state_.get_building_metal_cost(bt));
+
+            if (water_only) {
+                if (!state_.is_water_adjacent_to_nation(cmd.tile, issuer)) return false;
+                int chosen_slot = (cmd.slot >= 0 && cmd.slot < kMaxBuildingSlots &&
+                                   tile.slots[cmd.slot].type == BuildingType::None) ? cmd.slot : -1;
+                if (chosen_slot < 0) {
+                    for (int s = 0; s < kMaxBuildingSlots; ++s) {
+                        if (tile.slots[s].type == BuildingType::None) {
+                            chosen_slot = s;
+                            break;
+                        }
+                    }
+                }
+                if (chosen_slot < 0) return false;
+                SupplyZone* z = state_.find_adjacent_owned_zone(cmd.tile, issuer);
+                if (!z || z->metal < eff_cost) return false;
+
+                z->metal -= eff_cost;
+                auto& slot = tile.slots[chosen_slot];
+                slot = BuildingSlot{};
+                slot.type = bt;
+                slot.slot_owner = issuer;
+                slot.build_progress = 0.0f;
+                slot.operational = false;
+                state_.push_sound_cue("build_start");
+                return true;
+            }
+
             if (tile.biome == Biome::Water || tile.owner != issuer) return false;
             // Strict stabilization cooldown prevents building right after capture!
             if (tile.stabilization_timer > 0.0f) return false;
-
-            auto bt = static_cast<BuildingType>(cmd.sub_type);
-            if (!state_.is_building_available(bt)) return false;
             if (state_.get_building_requires_coastal(bt) && !tile.is_coastal) return false;
 
             // Auto-select requested slot if free, otherwise pick first free slot (0..2)
@@ -386,13 +417,13 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             if (chosen_slot < 0) return false;
 
             SupplyZone* z = state_.find_zone(tile.zone_id);
-            float eff_cost = state_.effective_metal_cost(state_.get_building_metal_cost(bt));
             if (!z || z->metal < eff_cost) return false;
 
             z->metal -= eff_cost;
             auto& slot = tile.slots[chosen_slot];
             slot = BuildingSlot{};
             slot.type = bt;
+            slot.slot_owner = issuer;
             slot.build_progress = 0.0f;
             slot.operational = false;
             state_.push_sound_cue("build_start");
@@ -403,9 +434,19 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             if (cmd.tile < 0 || cmd.tile >= static_cast<TileId>(state_.tiles.size())) return false;
             if (cmd.slot < 0 || cmd.slot >= kMaxBuildingSlots) return false;
             TileState& tile = state_.tiles[cmd.tile];
-            if (tile.owner != issuer) return false;
             auto& slot = tile.slots[cmd.slot];
             if (slot.type == BuildingType::None) return false;
+
+            if (tile.biome == Biome::Water) {
+                if (!state_.get_building_water_only(slot.type) || slot.slot_owner != issuer) return false;
+                if (auto* z = state_.find_adjacent_owned_zone(cmd.tile, issuer)) {
+                    z->metal += state_.effective_metal_cost(state_.get_building_metal_cost(slot.type)) * 0.4f;
+                }
+                slot = BuildingSlot{};
+                return true;
+            }
+
+            if (tile.owner != issuer) return false;
 
             const BuildingType old_type = slot.type;
             const ZoneId z_id = tile.zone_id;
@@ -1114,23 +1155,22 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             }
             const Nation* tgt = state_.find_nation(cmd.target_nation);
             if (!tgt || !tgt->alive) return false;
-            SupplyZone* src_z = state_.richest_zone(issuer);
-            SupplyZone* dst_z = state_.richest_zone(cmd.target_nation);
-            if (!src_z || !dst_z) return false;
-            float m_send = clamp_val(cmd.metal_amount, 0.0f, src_z->metal);
-            float e_send = clamp_val(cmd.energy_amount, 0.0f, std::min(src_z->energy, std::max(0.0f, dst_z->energy_cap - dst_z->energy)));
+            TransferChannel ch = find_resource_transfer_channel(state_, issuer, cmd.target_nation);
+            if (ch == TransferChannel::None) return false;
+            float m_send = 0.0f, e_send = 0.0f;
+            if (!execute_diplomatic_transfer(state_, issuer, cmd.target_nation,
+                                             cmd.metal_amount, cmd.energy_amount,
+                                             &ch, &m_send, &e_send)) {
+                return false;
+            }
             if (m_send < 1.0f && e_send < 1.0f) return false;
-            src_z->metal -= m_send;
-            dst_z->metal += m_send;
-            src_z->energy -= e_send;
-            dst_z->energy += e_send;
             float rel_boost = clamp_val(m_send * 0.28f + e_send * 0.22f, 4.0f, 30.0f);
             state_.diplomacy.add_tribute_opinion(issuer, cmd.target_nation, rel_boost);
             if (const auto* fn = state_.find_nation(issuer)) {
                 if (const auto* tn = state_.find_nation(cmd.target_nation)) {
-                    char tb[128];
-                    std::snprintf(tb, sizeof(tb), "Дань %s -> %s (%.0fМ %.0fЭ)",
-                                  fn->name.c_str(), tn->name.c_str(), m_send, e_send);
+                    char tb[160];
+                    std::snprintf(tb, sizeof(tb), tr("Tribute %s -> %s (%.0fM %.0fE, %s)", "Дань %s -> %s (%.0fМ %.0fЭ, %s)"),
+                                  fn->name.c_str(), tn->name.c_str(), m_send, e_send, transfer_channel_name(ch));
                     state_.diplomacy.push_event(tb);
                 }
             }
@@ -1264,12 +1304,58 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             }
             return false;
         }
+        case CommandType::ConfigureAutoProd: {
+            if (cmd.tile < 0 || cmd.tile >= static_cast<TileId>(state_.tiles.size())) return false;
+            if (cmd.slot < 0 || cmd.slot >= kMaxBuildingSlots) return false;
+            if (!std::isfinite(cmd.metal_amount) || cmd.metal_amount < 0.0f) return false;
+            TileState& tile = state_.tiles[static_cast<size_t>(cmd.tile)];
+            if (tile.biome == Biome::Water || tile.owner != issuer) return false;
+            auto& sl = tile.slots[cmd.slot];
+            if (!sl.operational) return false;
+            if (sl.type != BuildingType::Barracks && sl.type != BuildingType::MilitaryFactory &&
+                sl.type != BuildingType::MissileSilo && sl.type != BuildingType::Airport &&
+                sl.type != BuildingType::Seaport) {
+                return false;
+            }
+            sl.auto_produce = cmd.accept;
+            sl.auto_unit_type = std::min<uint8_t>(cmd.sub_type, 2);
+            sl.auto_limit = static_cast<uint8_t>(std::min<uint32_t>(cmd.anchor_div_id, 50u));
+            sl.auto_metal_reserve = clamp_val(cmd.metal_amount, 0.0f, 10000.0f);
+            return true;
+        }
     }
     return false;
 }
 
 void Simulation::tick_construction_and_production(float dt) {
     for (auto& tile : state_.tiles) {
+        if (tile.biome == Biome::Water) {
+            for (int slot_idx = 0; slot_idx < kMaxBuildingSlots; ++slot_idx) {
+                auto& s = tile.slots[slot_idx];
+                if (s.type == BuildingType::None || s.operational) continue;
+                float eff = 1.0f;
+                if (const auto* z = state_.find_adjacent_owned_zone(tile.id, s.slot_owner)) {
+                    eff = z->energy_efficiency;
+                }
+                float btime = state_.get_building_build_time(s.type);
+                s.build_progress += (dt * eff) / std::max(0.5f, btime);
+                if (s.build_progress >= 1.0f) {
+                    s.build_progress = 1.0f;
+                    s.operational = true;
+                    state_.push_sound_cue("build_complete");
+                    if (const auto* nat = state_.find_nation(s.slot_owner)) {
+                        state_.push_history(HistoryCategory::Military, s.slot_owner,
+                                            nat->name + tr(" deployed ", " разместила ") +
+                                            state_.get_building_display_name(s.type) +
+                                            " (#" + std::to_string(tile.id) + ")");
+                    }
+                    if (mod_mgr_) {
+                        mod_mgr_->hook_on_building_complete(state_, tile.id, slot_idx, static_cast<int>(s.type));
+                    }
+                }
+            }
+            continue;
+        }
         if (tile.owner == kNeutralNation) continue;
         float eff = 1.0f;
         if (const auto* z = state_.find_zone(tile.zone_id)) {
@@ -1289,6 +1375,11 @@ void Simulation::tick_construction_and_production(float dt) {
                     if (s.type == BuildingType::Reactor) {
                         if (auto* z = state_.find_zone(tile.zone_id)) {
                             z->energy_cap += kReactorEnergyCapBonus;
+                        }
+                    } else if (s.type == BuildingType::StorageDepot) {
+                        if (auto* z = state_.find_zone(tile.zone_id)) {
+                            z->metal_cap += kDepotMetalCapBonus;
+                            z->energy_cap += kDepotEnergyCapBonus;
                         }
                     } else if (s.type == BuildingType::Airport || s.type == BuildingType::Seaport) {
                         if (auto* z = state_.find_zone(tile.zone_id)) {
@@ -1311,6 +1402,93 @@ void Simulation::tick_construction_and_production(float dt) {
                     }
                 }
                 continue;
+            }
+
+            if (s.auto_produce && s.queue_count == 0) {
+                if (auto* z = state_.find_zone(tile.zone_id)) {
+                    auto count_my_divs_here = [&]() {
+                        int c = 0;
+                        for (const auto& dv : state_.divisions) {
+                            if (!dv.embarked && !dv.is_empty() && dv.owner == tile.owner && dv.tile == tile.id) ++c;
+                        }
+                        return c;
+                    };
+                    if (s.type == BuildingType::Barracks &&
+                        !state_.rules.is_mechanic_disabled(MechanicFlag::DisableLightDivisions)) {
+                        float cost = state_.effective_metal_cost(kLightDivMetalCost);
+                        if ((s.auto_limit == 0 || count_my_divs_here() < s.auto_limit) &&
+                            z->metal - cost >= s.auto_metal_reserve) {
+                            z->metal -= cost;
+                            s.queue_count += 1;
+                        }
+                    } else if (s.type == BuildingType::MilitaryFactory &&
+                               !state_.rules.is_mechanic_disabled(MechanicFlag::DisableHeavyDivisions)) {
+                        float cost = state_.effective_metal_cost(kHeavyDivMetalCost);
+                        if ((s.auto_limit == 0 || count_my_divs_here() < s.auto_limit) &&
+                            z->metal - cost >= s.auto_metal_reserve) {
+                            z->metal -= cost;
+                            s.queue_count += 1;
+                        }
+                    } else if (s.type == BuildingType::MissileSilo) {
+                        float wcost = state_.effective_metal_cost(kWarheadMetalCost);
+                        if ((s.auto_limit == 0 || s.warhead_count < s.auto_limit) &&
+                            z->metal - wcost >= s.auto_metal_reserve) {
+                            z->metal -= wcost;
+                            s.queue_count += 1;
+                        }
+                    } else if (s.type == BuildingType::Airport) {
+                        auto at = static_cast<AirUnitType>(std::min<uint8_t>(s.auto_unit_type, 2));
+                        int cap = (s.auto_limit > 0) ? std::min<int>(kHangarCapacity, s.auto_limit) : kHangarCapacity;
+                        float acost = state_.effective_metal_cost(kAirMetalCost[static_cast<int>(at)]);
+                        if (!state_.rules.is_air_type_disabled(at) &&
+                            state_.count_air_at_slot(tile.id, slot_idx) < cap &&
+                            z->metal - acost >= s.auto_metal_reserve) {
+                            s.prod_timer += dt * eff;
+                            if (s.prod_timer >= 3.5f) {
+                                s.prod_timer -= 3.5f;
+                                z->metal -= acost;
+                                AirUnit au;
+                                au.id = state_.next_air_id++;
+                                au.owner = tile.owner;
+                                au.type = at;
+                                au.home_tile = tile.id;
+                                au.home_slot = slot_idx;
+                                au.state = AirState::Idle;
+                                au.pos_sphere = tile.center;
+                                state_.air_units.push_back(au);
+                            }
+                        } else {
+                            s.prod_timer = 0.0f;
+                        }
+                    } else if (s.type == BuildingType::Seaport) {
+                        auto nt = static_cast<NavalUnitType>(std::min<uint8_t>(s.auto_unit_type, 2));
+                        int cap = (s.auto_limit > 0) ? std::min<int>(kDockCapacity, s.auto_limit) : kDockCapacity;
+                        float ncost = state_.effective_metal_cost(kNavalMetalCost[static_cast<int>(nt)]);
+                        TileId wt = find_adjacent_water_tile(state_, tile.id);
+                        if (!state_.rules.is_naval_type_disabled(nt) &&
+                            wt != kInvalidTile &&
+                            state_.count_naval_at_slot(tile.id, slot_idx) < cap &&
+                            z->metal - ncost >= s.auto_metal_reserve) {
+                            s.prod_timer += dt * eff;
+                            if (s.prod_timer >= 4.0f) {
+                                s.prod_timer -= 4.0f;
+                                z->metal -= ncost;
+                                NavalUnit nu;
+                                nu.id = state_.next_naval_id++;
+                                nu.owner = tile.owner;
+                                nu.type = nt;
+                                nu.home_tile = tile.id;
+                                nu.home_slot = slot_idx;
+                                nu.current_tile = wt;
+                                nu.max_hp = (nt == NavalUnitType::Warship) ? 140.0f : 75.0f;
+                                nu.hp = nu.max_hp;
+                                state_.naval_units.push_back(nu);
+                            }
+                        } else {
+                            s.prod_timer = 0.0f;
+                        }
+                    }
+                }
             }
 
             if (s.queue_count <= 0) continue;
@@ -1355,12 +1533,22 @@ void Simulation::tick_construction_and_production(float dt) {
 void Simulation::tick_economy(float dt) {
     const float out_mult = get_economy_richness_def(state_.economy_richness).output_mult *
                            clamp_val(state_.rules.economy_output_mult, 0.25f, 4.0f);
+    // Aggregate friendly effective size per (tile, owner) so split stacks pay identical doomstack upkeep.
+    std::unordered_map<uint64_t, float> hex_stack;
+    for (const auto& d : state_.divisions) {
+        if (d.embarked || d.tile < 0 || d.is_empty()) continue;
+        uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(d.tile)) << 16) |
+                       static_cast<uint64_t>(d.owner);
+        hex_stack[key] += d.effective_size();
+    }
+
     for (auto& z : state_.zones) {
         float raw_rate = 0.0f;
         float fac_cap = 0.0f;
         float e_prod = kBaseTileEnergy * 1.5f; // tiny baseline so countries can recover
         float e_upkeep = 0.0f;
         float e_cap = kBaseEnergyCap;
+        float m_cap = kBaseMetalCap;
 
         z.has_airport = false;
         z.has_seaport = false;
@@ -1395,12 +1583,15 @@ void Simulation::tick_economy(float dt) {
                 }
                 switch (s.type) {
                     case BuildingType::Mine:
+                        m_cap += kMineMetalCapBonus;
                         if (!(has_ov && state_.vanilla_building_overrides[static_cast<size_t>(vi)].raw_output > 0.0f)) {
                             raw_rate += ((t.biome == Biome::Highlands) ? kMineRawHighlands : kMineRawPlains) *
                                         out_mult * deposit_richness_mult(t.deposit);
                         }
                         break;
                     case BuildingType::Factory:
+                        m_cap += kFactoryMetalCapBonus;
+                        e_cap += kFactoryEnergyCapBonus;
                         if (!(has_ov && state_.vanilla_building_overrides[static_cast<size_t>(vi)].factory_cap > 0.0f)) {
                             fac_cap += kFactoryConvertRate * out_mult;
                         }
@@ -1410,6 +1601,10 @@ void Simulation::tick_economy(float dt) {
                             e_prod += kReactorEnergyProd;
                             e_cap += kReactorEnergyCapBonus;
                         }
+                        break;
+                    case BuildingType::StorageDepot:
+                        m_cap += kDepotMetalCapBonus;
+                        e_cap += kDepotEnergyCapBonus;
                         break;
                     case BuildingType::MissileSilo:
                         if (s.queue_count > 0) e_upkeep += kWarheadAssemblyEnergyRate;
@@ -1433,7 +1628,11 @@ void Simulation::tick_economy(float dt) {
             bool pay_for_div = (d.owner == z.nation_id) ||
                                state_.diplomacy.supplies_ally(z.nation_id, d.owner);
             if (pay_for_div) {
-                e_upkeep += d.light_count * kLightEnergyUpkeep + d.heavy_count * kHeavyEnergyUpkeep;
+                uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(d.tile)) << 16) |
+                               static_cast<uint64_t>(d.owner);
+                float hex_eff = hex_stack.count(key) ? hex_stack[key] : d.effective_size();
+                float u_mult = stack_upkeep_energy_mult(hex_eff, state_.rules.doomstack_penalty_mult);
+                e_upkeep += (d.light_count * kLightEnergyUpkeep + d.heavy_count * kHeavyEnergyUpkeep) * u_mult;
             }
         }
         for (const auto& a : state_.air_units) {
@@ -1449,6 +1648,7 @@ void Simulation::tick_economy(float dt) {
             }
         }
 
+        z.metal_cap = m_cap;
         z.energy_cap = e_cap;
         z.raw_extracted_rate = raw_rate;
         z.factory_cap_rate = fac_cap;
@@ -1466,14 +1666,26 @@ void Simulation::tick_economy(float dt) {
             z.energy_efficiency = clamp_val(1.0f - (1.0f - raw_eff) * em, 0.10f, 1.0f);
         }
 
-        // Hidden Raw Resource is converted by Factories into visible Metal
+        // Hidden Raw Resource is converted by Factories into visible Metal up to metal_cap
+        // (never truncates existing reserves already above cap).
         float metal_rate = std::min(raw_rate, fac_cap) * z.energy_efficiency;
         z.metal_net_rate = metal_rate;
-        z.metal += metal_rate * dt;
+        if (z.metal < m_cap) {
+            z.metal = std::min(m_cap, z.metal + metal_rate * dt);
+        }
     }
 }
 
 void Simulation::tick_divisions(float dt) {
+    // Aggregate friendly effective size per (tile, owner) so split stacks pay identical movement penalty.
+    std::unordered_map<uint64_t, float> hex_stack;
+    for (const auto& d : state_.divisions) {
+        if (d.embarked || d.tile < 0 || d.is_empty()) continue;
+        uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(d.tile)) << 16) |
+                       static_cast<uint64_t>(d.owner);
+        hex_stack[key] += d.effective_size();
+    }
+
     // Update rally-merge targets dynamically
     for (auto& d : state_.divisions) {
         if (d.embarked || d.merge_target_id == 0) continue;
@@ -1557,8 +1769,11 @@ void Simulation::tick_divisions(float dt) {
         if (state_.tiles[d.next_tile].biome == Biome::Highlands) speed *= 0.80f;
         if (crosses_wall(state_, d.tile, d.next_tile)) speed *= kWallSpeedMult;
 
-        // Movement energy cost with anti-doomstack superlinear penalty
-        float eff_s = d.effective_size();
+        // Movement energy cost and speed slowdown with hex-level anti-doomstack penalty
+        uint64_t hkey = (static_cast<uint64_t>(static_cast<uint32_t>(d.tile)) << 16) |
+                        static_cast<uint64_t>(d.owner);
+        float eff_s = hex_stack.count(hkey) ? hex_stack[hkey] : d.effective_size();
+        speed *= stack_move_speed_mult(eff_s, state_.rules.doomstack_penalty_mult);
         float e_mult = stack_move_energy_mult(eff_s, state_.rules.doomstack_penalty_mult);
         float base_e_rate = (d.light_count * kLightMoveEnergy + d.heavy_count * kHeavyMoveEnergy) * e_mult;
         float e_cost = base_e_rate * dt;
@@ -1852,6 +2067,52 @@ void Simulation::tick_naval(float dt) {
                     s.move_progress = 0.0f;
                     s.path.erase(s.path.begin());
 
+                    // Sea mine detonation check on water hex entry (+30% per operational hostile mine; 1 mine consumed)
+                    {
+                        TileState& wt = state_.tiles[s.current_tile];
+                        int hostile_mines = 0;
+                        int det_slot = -1;
+                        NationId mine_owner = kNeutralNation;
+                        for (int ms = 0; ms < kMaxBuildingSlots; ++ms) {
+                            const auto& sl = wt.slots[ms];
+                            if (sl.type == BuildingType::SeaMine && sl.operational &&
+                                sl.slot_owner != kNeutralNation &&
+                                state_.diplomacy.are_at_war(sl.slot_owner, s.owner)) {
+                                if (det_slot < 0) {
+                                    det_slot = ms;
+                                    mine_owner = sl.slot_owner;
+                                }
+                                ++hostile_mines;
+                            }
+                        }
+                        if (hostile_mines > 0 && det_slot >= 0) {
+                            float chance = clamp_val(hostile_mines * kSeaMineTriggerChance, 0.0f, 0.95f);
+                            if (state_.rng.next_float() < chance) {
+                                wt.slots[det_slot] = BuildingSlot{};
+                                s.hp = 0.0f;
+                                if (s.embarked_div_id != 0) {
+                                    if (auto* dv = state_.find_division(s.embarked_div_id)) {
+                                        dv->light_count = 0.0f;
+                                        dv->heavy_count = 0.0f;
+                                        dv->embarked = false;
+                                    }
+                                    s.embarked_div_id = 0;
+                                }
+                                state_.push_vfx(VfxType::MineExplosion, wt.center, wt.center,
+                                                Color4::from_hex(0xF97316), 1.3f);
+                                state_.push_sound_cue("mine_explode");
+                                const Nation* mn = state_.find_nation(mine_owner);
+                                const Nation* vn = state_.find_nation(s.owner);
+                                std::string mname = mn ? mn->name : ("#" + std::to_string(mine_owner));
+                                std::string vname = vn ? vn->name : ("#" + std::to_string(s.owner));
+                                state_.push_history(HistoryCategory::Military, mine_owner,
+                                                    mname + tr(" sea mine sank ", ": морская мина потопила корабль ") +
+                                                    vname + " (#" + std::to_string(s.current_tile) + ")");
+                                continue;
+                            }
+                        }
+                    }
+
                     // Check amphibious disembark onto adjacent coastal land tile (ship stays on Water!)
                     if (s.path.empty() && s.type == NavalUnitType::TransportShip &&
                         s.embarked_div_id != 0 && s.disembark_target_tile != kInvalidTile) {
@@ -1972,6 +2233,183 @@ void Simulation::tick_naval(float dt) {
     state_.sanitize_divisions();
 }
 
+void Simulation::tick_planets_and_custom_units(float dt) {
+    // Advance interplanetary transits
+    std::vector<InterplanetaryTransit> arrived;
+    for (auto& tr : state_.transits) {
+        tr.elapsed += dt;
+        if (tr.elapsed >= tr.duration) {
+            arrived.push_back(tr);
+        }
+    }
+    if (!arrived.empty()) {
+        state_.transits.erase(
+            std::remove_if(state_.transits.begin(), state_.transits.end(),
+                           [](const InterplanetaryTransit& t) { return t.elapsed >= t.duration; }),
+            state_.transits.end());
+        for (const auto& tr : arrived) {
+            auto deliver_to = [&](std::vector<TileState>& p_tiles,
+                                  std::vector<SupplyZone>& p_zones,
+                                  std::vector<Division>& p_divs,
+                                  bool is_active_planet) {
+                if (p_tiles.empty()) return;
+                TileId land = kInvalidTile;
+                if (tr.target_tile >= 0 && tr.target_tile < static_cast<TileId>(p_tiles.size()) &&
+                    p_tiles[static_cast<size_t>(tr.target_tile)].biome != Biome::Water) {
+                    land = tr.target_tile;
+                }
+                if (land == kInvalidTile) {
+                    for (const auto& t : p_tiles) {
+                        if (t.biome != Biome::Water && t.owner == tr.owner) { land = t.id; break; }
+                    }
+                }
+                bool claimed = false;
+                if (land == kInvalidTile) {
+                    for (auto& t : p_tiles) {
+                        if (t.biome != Biome::Water && t.owner == kNeutralNation) {
+                            t.owner = tr.owner;
+                            land = t.id;
+                            claimed = true;
+                            break;
+                        }
+                    }
+                }
+                if (land == kInvalidTile) {
+                    for (const auto& t : p_tiles) {
+                        if (t.biome != Biome::Water) { land = t.id; break; }
+                    }
+                }
+                if (land == kInvalidTile) return;
+                if (claimed && is_active_planet) {
+                    recompute_supply_zones(state_);
+                }
+                if (tr.light_count >= Division::kMinAliveUnits || tr.heavy_count >= Division::kMinAliveUnits) {
+                    Division d;
+                    d.id = state_.next_div_id++;
+                    d.owner = tr.owner;
+                    d.tile = land;
+                    d.light_count = tr.light_count;
+                    d.heavy_count = tr.heavy_count;
+                    p_divs.push_back(d);
+                }
+                if (tr.cargo_metal > 0.0f || tr.cargo_energy > 0.0f) {
+                    SupplyZone* dst_z = nullptr;
+                    for (auto& z : p_zones) {
+                        if (z.nation_id == tr.owner &&
+                            (!dst_z || z.id == p_tiles[static_cast<size_t>(land)].zone_id)) {
+                            dst_z = &z;
+                        }
+                    }
+                    if (!dst_z && claimed) {
+                        SupplyZone nz;
+                        nz.id = state_.next_zone_id++;
+                        nz.nation_id = tr.owner;
+                        nz.tiles.push_back(land);
+                        p_tiles[static_cast<size_t>(land)].zone_id = nz.id;
+                        p_zones.push_back(nz);
+                        dst_z = &p_zones.back();
+                    }
+                    if (dst_z) {
+                        dst_z->metal += tr.cargo_metal;
+                        dst_z->energy = clamp_val(dst_z->energy + tr.cargo_energy, 0.0f, dst_z->energy_cap);
+                    }
+                }
+                if (!tr.unit_type_id.empty()) {
+                    const auto* udef = state_.find_unit_type(tr.unit_type_id);
+                    CustomUnit cu;
+                    cu.id = state_.next_custom_unit_id++;
+                    cu.type_id = tr.unit_type_id;
+                    cu.owner = tr.owner;
+                    cu.planet_id = tr.to_planet;
+                    cu.tile = land;
+                    cu.pos_sphere = p_tiles[static_cast<size_t>(land)].center;
+                    cu.max_hp = udef ? udef->max_hp : 100.0f;
+                    cu.hp = cu.max_hp;
+                    state_.custom_units.push_back(std::move(cu));
+                }
+            };
+
+            if (tr.to_planet == state_.active_planet_id) {
+                deliver_to(state_.tiles, state_.zones, state_.divisions, true);
+            } else {
+                for (auto& pl : state_.extra_planets) {
+                    if (pl.id == tr.to_planet) {
+                        deliver_to(pl.tiles, pl.zones, pl.divisions, false);
+                        break;
+                    }
+                }
+            }
+            if (mod_mgr_) {
+                mod_mgr_->hook_on_planet_arrival(state_, tr);
+            }
+        }
+    }
+
+    // Advance custom units on the active planet
+    const TileId n_tiles = static_cast<TileId>(state_.tiles.size());
+    for (auto& u : state_.custom_units) {
+        if (u.hp <= 0.0f || u.planet_id != state_.active_planet_id) continue;
+        if (u.attack_cd > 0.0f) u.attack_cd = std::max(0.0f, u.attack_cd - dt);
+        const ModUnitTypeDef* def = state_.find_unit_type(u.type_id);
+        float spd = def ? def->speed : 0.45f;
+        float atk = def ? def->attack : 0.0f;
+        float rng = def ? def->attack_range : 0.35f;
+
+        if (u.target_tile >= 0 && u.target_tile < n_tiles && u.target_tile != u.tile) {
+            if (u.tile < 0 || u.tile >= n_tiles) u.tile = u.target_tile;
+            const Vec3& p0 = state_.tiles[static_cast<size_t>(u.tile)].center;
+            const Vec3& p1 = state_.tiles[static_cast<size_t>(u.target_tile)].center;
+            float dist = std::max(0.05f, geodesic_dist(p0, p1));
+            u.move_t += (spd / dist) * dt;
+            if (u.move_t >= 1.0f) {
+                u.tile = u.target_tile;
+                u.target_tile = kInvalidTile;
+                u.move_t = 0.0f;
+                u.pos_sphere = p1;
+            } else {
+                u.pos_sphere = slerp_unit(p0, p1, clamp_val(u.move_t, 0.0f, 1.0f));
+            }
+        } else if (u.tile >= 0 && u.tile < n_tiles) {
+            u.pos_sphere = state_.tiles[static_cast<size_t>(u.tile)].center;
+        }
+
+        if (atk > 0.01f && u.attack_cd <= 0.0f) {
+            bool fired = false;
+            for (auto& enemy : state_.custom_units) {
+                if (enemy.id == u.id || enemy.hp <= 0.0f || enemy.planet_id != u.planet_id) continue;
+                if (!state_.diplomacy.are_at_war(u.owner, enemy.owner)) continue;
+                if (geodesic_dist(u.pos_sphere, enemy.pos_sphere) <= rng) {
+                    enemy.hp -= atk;
+                    u.attack_cd = 1.6f;
+                    state_.push_vfx(VfxType::AATracer, u.pos_sphere, enemy.pos_sphere,
+                                    def ? def->color : Color4::from_hex(0x38BDF8), 0.35f);
+                    fired = true;
+                    break;
+                }
+            }
+            if (!fired) {
+                for (auto& d : state_.divisions) {
+                    if (d.embarked || d.is_empty() || d.tile < 0 || d.tile >= n_tiles) continue;
+                    if (!state_.diplomacy.are_at_war(u.owner, d.owner)) continue;
+                    const Vec3& dp = state_.tiles[static_cast<size_t>(d.tile)].center;
+                    if (geodesic_dist(u.pos_sphere, dp) <= rng) {
+                        d.light_count = std::max(0.0f, d.light_count - atk * 0.12f);
+                        d.heavy_count = std::max(0.0f, d.heavy_count - atk * 0.05f);
+                        u.attack_cd = 1.6f;
+                        state_.push_vfx(VfxType::AATracer, u.pos_sphere, dp,
+                                        def ? def->color : Color4::from_hex(0x38BDF8), 0.35f);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    state_.custom_units.erase(
+        std::remove_if(state_.custom_units.begin(), state_.custom_units.end(),
+                       [](const CustomUnit& u) { return u.hp <= 0.0f; }),
+        state_.custom_units.end());
+}
+
 void Simulation::tick_vfx(float dt) {
     for (auto& v : state_.vfx_events) v.age += dt;
     state_.vfx_events.erase(
@@ -2090,6 +2528,7 @@ void Simulation::step(float dt) {
     }
     tick_air_and_missiles(dt);
     tick_naval(dt);
+    tick_planets_and_custom_units(dt);
     tick_vfx(dt);
     state_.sanitize_divisions();
     aggregate_nation_stats();
@@ -2114,11 +2553,22 @@ void Simulation::advance_client_visuals(float dt, float client_sim_rate) {
     if (client_sim_rate <= 0.0f || state_.host_paused || state_.game_over) return;
     float sim_dt = std::min(dt * client_sim_rate, 0.25f);
     const TileId n_tiles = static_cast<TileId>(state_.tiles.size());
+    std::unordered_map<uint64_t, float> hex_stack;
+    for (const auto& d : state_.divisions) {
+        if (d.embarked || d.tile < 0 || d.is_empty()) continue;
+        uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(d.tile)) << 16) |
+                       static_cast<uint64_t>(d.owner);
+        hex_stack[key] += d.effective_size();
+    }
     for (auto& d : state_.divisions) {
         if (d.embarked || d.in_combat || d.next_tile < 0 || d.next_tile >= n_tiles || d.tile < 0 || d.tile >= n_tiles) continue;
         float spd = kBaseMoveSpeed;
         if (state_.tiles[d.next_tile].biome == Biome::Highlands) spd *= 0.80f;
         if (crosses_wall(state_, d.tile, d.next_tile)) spd *= kWallSpeedMult;
+        uint64_t hkey = (static_cast<uint64_t>(static_cast<uint32_t>(d.tile)) << 16) |
+                        static_cast<uint64_t>(d.owner);
+        float eff_s = hex_stack.count(hkey) ? hex_stack[hkey] : d.effective_size();
+        spd *= stack_move_speed_mult(eff_s, state_.rules.doomstack_penalty_mult);
         d.move_progress = std::min(0.98f, d.move_progress + spd * sim_dt);
     }
     for (auto& s : state_.naval_units) {

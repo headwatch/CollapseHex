@@ -48,6 +48,9 @@ private:
     SettingsUiState settings_ui_state_;
     std::vector<Rect> modal_blocked_rects_;
     std::vector<mods::ModDescriptor> preview_mod_warning_;
+    bool drop_install_pending_ = false;
+    mods::ModDescriptor drop_install_desc_;
+    std::string drop_install_path_;
 
     Simulation sim_;
     AiController ai_;

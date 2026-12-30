@@ -45,6 +45,7 @@ private:
     void tick_divisions(float dt);
     void tick_air_and_missiles(float dt);
     void tick_naval(float dt);
+    void tick_planets_and_custom_units(float dt);
     void tick_vfx(float dt);
     void aggregate_nation_stats();
 };

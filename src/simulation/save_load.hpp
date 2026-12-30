@@ -7,7 +7,7 @@
 
 namespace ch {
 
-constexpr uint32_t kCollexSchemaVersion = 11;
+constexpr uint32_t kCollexSchemaVersion = 13;
 
 struct SaveFileMeta {
     std::string path;

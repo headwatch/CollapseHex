@@ -115,11 +115,56 @@ void draw_building_icon(UiGlassRenderer& ui, BuildingType type, const Rect& box,
             ui.draw_arc_aa(pt(0.48f, 0.39f), s * 0.36f, sw * 0.62f, -kPi * 0.56f, -kPi * 0.02f, c_soft);
             break;
 
+        case BuildingType::StorageDepot:
+            // Reinforced warehouse roof + three horizontal storage bands / silos
+            ui.draw_triangle_aa(pt(0.50f, 0.14f), pt(0.14f, 0.36f), pt(0.86f, 0.36f), c);
+            ui.draw_solid_rect({ox + 0.18f * s, oy + 0.39f * s, 0.64f * s, 0.12f * s}, s * 0.02f, c);
+            ui.draw_solid_rect({ox + 0.18f * s, oy + 0.56f * s, 0.64f * s, 0.12f * s}, s * 0.02f, c_soft);
+            ui.draw_solid_rect({ox + 0.18f * s, oy + 0.73f * s, 0.64f * s, 0.13f * s}, s * 0.02f, c);
+            break;
+
+        case BuildingType::SeaMine:
+            // Naval contact mine: solid core + 8 radiating contact horns
+            ui.draw_circle(pt(0.50f, 0.50f), s * 0.24f, c);
+            for (int hi = 0; hi < 8; ++hi) {
+                float ang = static_cast<float>(hi) * (kTwoPi / 8.0f);
+                Vec2 p0 = pt(0.50f + std::cos(ang) * 0.20f, 0.50f + std::sin(ang) * 0.20f);
+                Vec2 p1 = pt(0.50f + std::cos(ang) * 0.42f, 0.50f + std::sin(ang) * 0.42f);
+                ui.draw_capsule_aa(p0, p1, sw * 0.85f, c);
+            }
+            break;
+
         default:
             // Clean hexagonal emblem for custom mod buildings
             ui.draw_arc_aa(pt(0.50f, 0.50f), s * 0.34f, sw * 0.95f, 0.0f, kTwoPi, c);
             ui.draw_solid_rect({ox + 0.34f * s, oy + 0.34f * s, 0.32f * s, 0.32f * s}, s * 0.05f, c);
             break;
+    }
+}
+
+void draw_custom_unit_icon(UiGlassRenderer& ui, const std::string& shape, const Rect& box,
+                           const Color4& mono_color, float alpha) {
+    Color4 c = mono_color.with_alpha(mono_color.a * alpha);
+    float s = std::min(box.w, box.h);
+    float ox = box.x + (box.w - s) * 0.5f;
+    float oy = box.y + (box.h - s) * 0.5f;
+    auto pt = [&](float u, float v) -> Vec2 { return {ox + u * s, oy + v * s}; };
+    float sw = std::max(1.2f, s * 0.095f);
+
+    if (shape == "diamond") {
+        ui.draw_triangle_aa(pt(0.50f, 0.12f), pt(0.18f, 0.50f), pt(0.82f, 0.50f), c);
+        ui.draw_triangle_aa(pt(0.50f, 0.88f), pt(0.18f, 0.50f), pt(0.82f, 0.50f), c);
+    } else if (shape == "ring") {
+        ui.draw_arc_aa(pt(0.50f, 0.50f), s * 0.33f, sw * 1.15f, 0.0f, kTwoPi, c);
+        ui.draw_circle(pt(0.50f, 0.50f), s * 0.13f, c);
+    } else if (shape == "hex") {
+        ui.draw_arc_aa(pt(0.50f, 0.50f), s * 0.34f, sw, 0.0f, kTwoPi, c);
+        ui.draw_solid_rect({ox + 0.34f * s, oy + 0.34f * s, 0.32f * s, 0.32f * s}, s * 0.04f, c);
+    } else {
+        // Sleek spacecraft chevron silhouette
+        ui.draw_triangle_aa(pt(0.50f, 0.10f), pt(0.14f, 0.82f), pt(0.50f, 0.62f), c);
+        ui.draw_triangle_aa(pt(0.50f, 0.10f), pt(0.86f, 0.82f), pt(0.50f, 0.62f), c);
+        ui.draw_capsule_aa(pt(0.36f, 0.82f), pt(0.64f, 0.82f), sw * 0.85f, c);
     }
 }
 

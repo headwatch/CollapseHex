@@ -678,18 +678,19 @@ void EditorUiRenderer::draw_tab_buildings(GameState& state, WorldEditor& editor,
                                           float x, float y, float w, Vec2 mouse, bool clicked, EditorUiAction& act) {
     TileState* t = (editor.selected_tile >= 0 && editor.selected_tile < static_cast<TileId>(state.tiles.size()))
                  ? &state.tiles[editor.selected_tile] : nullptr;
-    if (!t || t->biome == Biome::Water) {
-        font.draw_text(tr("Select a land hex (LMB)", "Выберите сухопутный гекс (ЛКМ)"), x, y, 12, Color4::from_hex(0x0F172A), true);
+    if (!t) {
+        font.draw_text(tr("Select a hex (LMB)", "Выберите гекс (ЛКМ)"), x, y, 12, Color4::from_hex(0x0F172A), true);
         font.draw_text(tr("Buildings place free and instantly.", "Здания ставятся бесплатно и мгновенно."), x, y + 20, 10, Color4::from_hex(0x64748B));
         y += 48;
     } else {
         std::string ow = tr("Neutral", "Нейтральная");
         if (const auto* n = state.find_nation(t->owner)) ow = n->name;
         char hdr[128];
-        std::snprintf(hdr, sizeof(hdr), tr("Hex #%d • %s%s", "Гекс #%d • %s%s"), t->id, biome_name(t->biome), t->is_coastal ? tr(" (coast)", " (берег)") : "");
+        std::snprintf(hdr, sizeof(hdr), tr("Hex #%d • %s%s", "Гекс #%d • %s%s"), t->id, biome_name(t->biome),
+                      t->is_coastal ? tr(" (coast)", " (берег)") : "");
         font.draw_text(hdr, x, y, 12, Color4::from_hex(0x0F172A), true);
         font.draw_text(std::string(tr("Owner: ", "Владелец: ")) + ow, x, y + 17, 10,
-                       t->owner == kNeutralNation ? Color4::from_hex(0xB45309) : Color4::from_hex(0x475569), true);
+                       t->owner == kNeutralNation && t->biome != Biome::Water ? Color4::from_hex(0xB45309) : Color4::from_hex(0x475569), true);
         y += 38;
 
         // 3 slots with monochrome icon + trash remove
@@ -735,27 +736,42 @@ void EditorUiRenderer::draw_tab_buildings(GameState& state, WorldEditor& editor,
 
     font.draw_text(tr("Place building (click icon):", "Поставить постройку (клик по иконке):"), x, y, 11, Color4::from_hex(0x334155), true);
     y += 18;
-    float gap = 6.0f;
-    float iw = (w - gap * 4.0f) / 5.0f;
+    float gap = 5.0f;
+    float iw = (w - gap * 5.0f) / 6.0f;
     float ih = 48.0f;
+    bool adj_nation_water = false;
+    if (t && t->biome == Biome::Water) {
+        for (TileId nb : t->neighbors) {
+            if (nb >= 0 && nb < static_cast<TileId>(state.tiles.size()) &&
+                state.tiles[nb].biome != Biome::Water && state.tiles[nb].owner != kNeutralNation) {
+                adj_nation_water = true;
+                break;
+            }
+        }
+    }
     for (int i = 1; i < kBuildingTypeCount; ++i) {
         const auto& def = kBuildingDefs[i];
-        int col = (i - 1) % 5, row = (i - 1) / 5;
+        int col = (i - 1) % 6, row = (i - 1) / 6;
         Rect br{x + col * (iw + gap), y + row * (ih + gap), iw, ih};
-        bool avail = (t && t->biome != Biome::Water && t->owner != kNeutralNation &&
-                      (!def.requires_coastal || t->is_coastal));
+        bool avail = false;
+        if (t) {
+            if (def.water_only) avail = (t->biome == Biome::Water && adj_nation_water);
+            else avail = (t->biome != Biome::Water && t->owner != kNeutralNation && (!def.requires_coastal || t->is_coastal));
+        }
         bool sel = (editor.selected_building == def.type);
         bool hov = br.contains(mouse);
         ui.draw_solid_rect(br, 9.0f, sel ? Color4{1, 1, 1, 0.96f} : (avail ? Color4{0.96f, 0.98f, 1.0f, 0.72f} : Color4{0.90f, 0.92f, 0.95f, 0.40f}),
                            sel ? kIconMonoDark : Color4{1, 1, 1, avail ? 0.88f : 0.40f});
-        draw_building_icon(ui, def.type, {br.x + (br.w - 26) * 0.5f, br.y + 4, 26, 26},
+        draw_building_icon(ui, def.type, {br.x + (br.w - 24) * 0.5f, br.y + 4, 24, 24},
                            kIconMonoDark, avail ? 1.0f : 0.30f);
         font.draw_text_centered(state.get_building_short_code(def.type), br.x + br.w * 0.5f, br.y + br.h - 9, 8, Color4::from_hex(0x334155), true);
         if (hov) {
             has_tooltip_ = true; tooltip_anchor_ = br;
             tooltip_title_ = state.get_building_display_name(def.type);
             tooltip_desc_ = avail ? tr("Click to place in slot", "Клик — поставить в слот")
-                                  : (def.requires_coastal ? tr("Requires coastal hex", "Нужно побережье") : tr("Requires nation hex", "Нужен гекс страны"));
+                                  : (def.water_only ? tr("Water hex adjacent to owned coast", "Вода рядом с землёй страны")
+                                                    : (def.requires_coastal ? tr("Requires coastal hex", "Нужно побережье")
+                                                                            : tr("Requires nation hex", "Нужен гекс страны")));
         }
         if (clicked && hov) {
             editor.selected_building = def.type;

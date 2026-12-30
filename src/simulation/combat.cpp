@@ -13,23 +13,37 @@ float stack_attack_efficiency(float total_hex_size, float pen_mult) {
     if (total_hex_size <= kSoftStackCap || pm <= 0.001f) return total_hex_size;
     float excess = total_hex_size / kSoftStackCap;
     if (pm <= 1.0f) {
-        float penalized = kSoftStackCap * std::pow(excess, 0.35f);
+        float penalized = kSoftStackCap * std::pow(excess, 0.50f);
         return total_hex_size + (penalized - total_hex_size) * pm;
     }
-    return kSoftStackCap * std::pow(excess, std::max(0.10f, 0.35f / pm));
+    return kSoftStackCap * std::pow(excess, std::max(0.10f, 0.50f / pm));
 }
 
 float stack_defense_vulnerability(float total_hex_size, float pen_mult) {
     float pm = clamp_val(pen_mult, 0.0f, 2.5f);
     if (total_hex_size <= kSoftStackCap || pm <= 0.001f) return 1.0f;
     float over = (total_hex_size - kSoftStackCap) / kSoftStackCap;
-    return 1.0f + 0.55f * pm * std::pow(over, 0.85f);
+    return 1.0f + 0.35f * pm * std::pow(over, 0.85f);
 }
 
 float stack_move_energy_mult(float div_size, float pen_mult) {
     float pm = clamp_val(pen_mult, 0.0f, 2.5f);
     if (div_size <= kSoftStackCap || pm <= 0.001f) return 1.0f;
-    return 1.0f + (std::pow(div_size / kSoftStackCap, 1.65f) - 1.0f) * pm;
+    return 1.0f + (std::pow(div_size / kSoftStackCap, 1.42f) - 1.0f) * pm;
+}
+
+float stack_move_speed_mult(float total_hex_size, float pen_mult) {
+    float pm = clamp_val(pen_mult, 0.0f, 2.5f);
+    if (total_hex_size <= kSoftStackCap || pm <= 0.001f) return 1.0f;
+    float over = (total_hex_size - kSoftStackCap) / kSoftStackCap;
+    return clamp_val(1.0f / (1.0f + 0.25f * pm * std::pow(over, 0.80f)), 0.50f, 1.0f);
+}
+
+float stack_upkeep_energy_mult(float total_hex_size, float pen_mult) {
+    float pm = clamp_val(pen_mult, 0.0f, 2.5f);
+    if (total_hex_size <= kSoftStackCap || pm <= 0.001f) return 1.0f;
+    float over = (total_hex_size - kSoftStackCap) / kSoftStackCap;
+    return 1.0f + 0.35f * pm * std::pow(over, 1.15f);
 }
 
 float tile_stack_size(const GameState& state, TileId tile, NationId owner) {
@@ -576,10 +590,11 @@ bool update_combat_and_capture(GameState& state, float dt) {
             tile.capture_progress = 0.0f;
             tile.capture_contributions.clear();
             tile.stabilization_timer = kStabilizationDuration * clamp_val(state.rules.stabilization_cd_mult, 0.0f, 3.0f); // mandatory stabilization cooldown!
-            // Cancel enemy production queues on captured buildings
+            // Cancel enemy production queues & auto-prod settings on captured buildings
             for (auto& s : tile.slots) {
                 s.queue_count = 0;
                 s.prod_timer = 0.0f;
+                s.auto_produce = false;
             }
 
             // Immediately sever enemy logistics bridges and rebase/destroy units tied to the captured hex

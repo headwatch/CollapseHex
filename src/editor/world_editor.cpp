@@ -604,9 +604,47 @@ void WorldEditor::clear_all_borders(GameState& st) {
 bool WorldEditor::place_building(GameState& st, TileId tile, int slot_pref, BuildingType bt) {
     if (!is_valid_tile(st, tile)) return false;
     TileState& t = st.tiles[tile];
-    if (t.biome == Biome::Water || t.owner == kNeutralNation) return false;
     if (bt == BuildingType::None || static_cast<int>(bt) >= kBuildingTypeCount) return false;
-    if (get_building_def(bt).requires_coastal && !t.is_coastal) return false;
+    const auto& def = get_building_def(bt);
+
+    if (def.water_only) {
+        if (t.biome != Biome::Water) return false;
+        NationId mine_owner = kNeutralNation;
+        if (selected_nation != kNeutralNation && st.is_water_adjacent_to_nation(tile, selected_nation)) {
+            mine_owner = selected_nation;
+        } else {
+            for (TileId nb : t.neighbors) {
+                if (nb >= 0 && nb < static_cast<TileId>(st.tiles.size()) &&
+                    st.tiles[nb].biome != Biome::Water && st.tiles[nb].owner != kNeutralNation) {
+                    mine_owner = st.tiles[nb].owner;
+                    break;
+                }
+            }
+        }
+        if (mine_owner == kNeutralNation) return false;
+        int chosen = (slot_pref >= 0 && slot_pref < kMaxBuildingSlots &&
+                      t.slots[slot_pref].type == BuildingType::None) ? slot_pref : -1;
+        if (chosen < 0) {
+            for (int s = 0; s < kMaxBuildingSlots; ++s) {
+                if (t.slots[s].type == BuildingType::None) { chosen = s; break; }
+            }
+        }
+        if (chosen < 0 && slot_pref >= 0 && slot_pref < kMaxBuildingSlots) chosen = slot_pref;
+        if (chosen < 0) return false;
+        begin_stroke(st);
+        auto& sl = t.slots[chosen];
+        sl = BuildingSlot{};
+        sl.type = bt;
+        sl.slot_owner = mine_owner;
+        sl.build_progress = 1.0f;
+        sl.operational = true;
+        selected_tile = tile;
+        selected_slot = chosen;
+        return true;
+    }
+
+    if (t.biome == Biome::Water || t.owner == kNeutralNation) return false;
+    if (def.requires_coastal && !t.is_coastal) return false;
 
     int chosen = (slot_pref >= 0 && slot_pref < kMaxBuildingSlots &&
                   t.slots[slot_pref].type == BuildingType::None) ? slot_pref : -1;

@@ -1,4 +1,5 @@
 #include "app.hpp"
+#include "mods/mod_archive.hpp"
 #include "simulation/logistics.hpp"
 #include "simulation/pathfinding.hpp"
 
@@ -72,6 +73,9 @@ bool App::init(int width, int height, bool hidden) {
     sim_.set_mod_manager(&mod_mgr_);
 
     SDL_StartTextInput();
+    SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
+    ensure_user_dirs(settings_);
+    hud_.mod_panels = &mod_mgr_.panels_mut();
     lan_client_.set_mods_install_dir(settings_.mods_dir);
     lan_client_.start_discovery();
     reload_mods();
@@ -192,6 +196,75 @@ void App::handle_settings_action(const SettingsUiAction& sact) {
             is_lan_client_ = false;
             show_toast(tr("Disconnected (host mods declined)", "Отключено (моды хоста отклонены)"));
         }
+    }
+    if (sact.install_mod && !sact.install_mod_path.empty()) {
+        mods::ModDescriptor desc;
+        std::string err;
+        if (mods::install_mod_from_path(sact.install_mod_path, settings_.mods_dir, desc, &err)) {
+            settings_.set_mod_enabled(desc.id, true);
+            save_settings(settings_);
+            settings_ui_state_.install_mod_path_buf.clear();
+            reload_mods();
+            show_toast(std::string(tr("Installed & enabled: ", "Установлен и включён: ")) + desc.name);
+        } else {
+            show_toast(std::string(tr("Mod install failed: ", "Ошибка установки: ")) + err);
+        }
+    }
+    if (sact.open_mods_folder) {
+        if (!mods::open_folder_in_file_manager(settings_.mods_dir)) {
+            show_toast(std::string(tr("Mods folder: ", "Папка модов: ")) + settings_.mods_dir);
+        }
+    }
+    if (sact.create_console_mod) {
+        std::string err;
+        if (mods::create_starter_console_mod(settings_.mods_dir, &err)) {
+            settings_.set_mod_enabled("dev_console", true);
+            save_settings(settings_);
+            reload_mods();
+            show_toast(tr("Created Dev Console mod (press F9 or `)", "Создан мод-консоль (жми F9 или `)"));
+        } else {
+            show_toast(err);
+        }
+    }
+    if (sact.create_space_mod) {
+        std::string err;
+        if (mods::create_starter_space_mod(settings_.mods_dir, &err)) {
+            settings_.set_mod_enabled("space_frontiers", true);
+            save_settings(settings_);
+            reload_mods();
+            show_toast(tr("Created Space Frontiers mod (press F8)", "Создан мод космоса (жми F8)"));
+        } else {
+            show_toast(err);
+        }
+    }
+    if (sact.uninstall_mod && !sact.uninstall_mod_id.empty()) {
+        std::string err;
+        settings_.set_mod_enabled(sact.uninstall_mod_id, false);
+        if (mods::uninstall_mod(settings_.mods_dir, sact.uninstall_mod_id, &err)) {
+            save_settings(settings_);
+            reload_mods();
+            show_toast(tr("Mod removed", "Мод удалён"));
+        } else {
+            show_toast(err);
+        }
+    }
+    if (sact.confirm_drop_install && drop_install_pending_) {
+        mods::ModDescriptor desc;
+        std::string err;
+        if (mods::install_mod_from_path(drop_install_path_, settings_.mods_dir, desc, &err)) {
+            settings_.set_mod_enabled(desc.id, true);
+            save_settings(settings_);
+            reload_mods();
+            show_toast(std::string(tr("Installed & enabled: ", "Установлен и включён: ")) + desc.name);
+        } else {
+            show_toast(std::string(tr("Mod install failed: ", "Ошибка установки: ")) + err);
+        }
+        drop_install_pending_ = false;
+        drop_install_path_.clear();
+    }
+    if (sact.cancel_drop_install) {
+        drop_install_pending_ = false;
+        drop_install_path_.clear();
     }
 }
 
@@ -427,6 +500,11 @@ bool App::resolve_active_text_field(std::string*& out_str, TextInputSpec& out_sp
             out_spec.digits_only = true;
             return true;
         }
+        if (settings_ui_state_.editing_field == 5) {
+            out_str = &settings_ui_state_.install_mod_path_buf;
+            out_spec.max_bytes = 240;
+            return true;
+        }
         return false;
     }
     if (hud_.mode == AppMode::Editor) {
@@ -468,6 +546,17 @@ bool App::resolve_active_text_field(std::string*& out_str, TextInputSpec& out_sp
     if (hud_.editing_host_port) { out_str = &hud_.host_port_text; out_spec.max_bytes = 5; out_spec.digits_only = true; return true; }
     if (hud_.editing_host_password) { out_str = &hud_.host_password_text; out_spec.max_bytes = 32; out_spec.password = true; return true; }
     if (hud_.editing_join_password) { out_str = &hud_.join_password_text; out_spec.max_bytes = 32; out_spec.password = true; return true; }
+    if (!hud_.focused_mod_panel_id.empty()) {
+        if (auto* p = mod_mgr_.find_panel(hud_.focused_mod_panel_id)) {
+            for (auto& w : p->widgets) {
+                if (w.kind == mods::ModWidgetKind::Input && w.id == hud_.focused_mod_widget_id) {
+                    out_str = &w.value;
+                    out_spec.max_bytes = 180;
+                    return true;
+                }
+            }
+        }
+    }
     return false;
 }
 
@@ -1013,39 +1102,25 @@ bool App::pick_airport_pill_px(Vec2 mouse_px, TileId& out_tile, int& out_slot) c
 }
 
 DivisionId App::pick_friendly_division_px(Vec2 mouse_px, TileId /*picked_tile*/) const {
-    float vw = static_cast<float>(win_w_);
-    float vh = static_cast<float>(win_h_);
-    // STRICT pill box hit-test (no whole-hex fallback) so hexes under armies stay directly clickable!
-    std::unordered_map<TileId, int> tile_div_idx;
+    // STRICT hit-test against exact rendered division pills (and cluster pills for Ctrl+RMB rally-merge)
     DivisionId best_id = 0;
     float best_d2 = 1e9f;
-    for (const auto& d : sim_.state().divisions) {
-        int dl = d.displayed_light();
-        int dh = d.displayed_heavy();
-        if (d.embarked || d.owner != hud_.player_nation || (dl + dh) <= 0 || d.tile < 0) continue;
-        Vec3 pos = sim_.state().tiles[d.tile].center;
-        if (d.next_tile >= 0) pos = slerp_unit(pos, sim_.state().tiles[d.next_tile].center, d.move_progress);
-        float alt = (sim_.state().tiles[d.tile].biome == Biome::Highlands) ? 0.62f : 0.35f;
-        Vec2 px;
-        if (!cam_.project_to_screen(pos, alt, vw, vh, px)) continue;
-        int stack_i = tile_div_idx[d.tile]++;
-        px.y -= stack_i * 20.0f + 4.0f;
-        char label[32];
-        if (dl > 0 && dh > 0) {
-            std::snprintf(label, sizeof(label), "%dL/%dH", dl, dh);
-        } else if (dh > 0) {
-            std::snprintf(label, sizeof(label), "H %d", dh);
-        } else {
-            std::snprintf(label, sizeof(label), "%d", dl);
-        }
-        float w = std::max(34.0f, static_cast<float>(std::strlen(label)) * 7.0f + 16.0f);
-        Rect pill{px.x - w * 0.5f - 2.0f, px.y - 12.0f, w + 4.0f, 24.0f};
-        if (pill.contains(mouse_px)) {
-            float d2 = (mouse_px - px).len_sq();
-            if (d2 < best_d2) { best_d2 = d2; best_id = d.id; }
+    for (const auto& dh : world_renderer_.last_div_hits()) {
+        if (!dh.friendly) continue;
+        Rect hit{dh.rect.x - 2.0f, dh.rect.y - 2.0f, dh.rect.w + 4.0f, dh.rect.h + 4.0f};
+        if (hit.contains(mouse_px)) {
+            Vec2 c{dh.rect.x + dh.rect.w * 0.5f, dh.rect.y + dh.rect.h * 0.5f};
+            float d2 = (mouse_px - c).len_sq();
+            if (d2 < best_d2) { best_d2 = d2; best_id = dh.div_id; }
         }
     }
-    return best_id;
+    if (best_id != 0) return best_id;
+    for (const auto& ch : world_renderer_.last_cluster_hits()) {
+        if (!ch.friendly_div_ids.empty() && ch.rect.contains(mouse_px)) {
+            return ch.friendly_div_ids.front();
+        }
+    }
+    return 0;
 }
 
 void App::select_all_ships_on_screen_same_type(NavalUnitId ref_ship_id) {
@@ -1106,23 +1181,31 @@ void App::finish_box_selection(bool additive) {
     float y1 = std::max(lmb_press_px_.y, mouse_px_.y);
     float vw = static_cast<float>(win_w_);
     float vh = static_cast<float>(win_h_);
+    Rect box{x0, y0, std::max(1.0f, x1 - x0), std::max(1.0f, y1 - y0)};
+
+    auto rects_overlap = [](const Rect& a, const Rect& b) {
+        return !(a.x + a.w < b.x || b.x + b.w < a.x || a.y + a.h < b.y || b.y + b.h < a.y);
+    };
+    auto add_unique = [&](DivisionId id) -> bool {
+        if (std::find(hud_.selected_divisions.begin(), hud_.selected_divisions.end(), id) == hud_.selected_divisions.end()) {
+            hud_.selected_divisions.push_back(id);
+            return true;
+        }
+        return false;
+    };
 
     if (!additive) hud_.selected_divisions.clear();
-    std::unordered_map<TileId, int> tile_div_idx;
     int added = 0;
-    for (const auto& d : sim_.state().divisions) {
-        if (d.embarked || d.owner != hud_.player_nation || d.is_empty() || d.tile < 0) continue;
-        Vec3 pos = sim_.state().tiles[d.tile].center;
-        if (d.next_tile >= 0) pos = slerp_unit(pos, sim_.state().tiles[d.next_tile].center, d.move_progress);
-        float alt = (sim_.state().tiles[d.tile].biome == Biome::Highlands) ? 0.62f : 0.35f;
-        Vec2 px;
-        if (!cam_.project_to_screen(pos, alt, vw, vh, px)) continue;
-        int stack_i = tile_div_idx[d.tile]++;
-        px.y -= stack_i * 20.0f + 4.0f;
-        if (px.x >= x0 && px.x <= x1 && px.y >= y0 && px.y <= y1) {
-            if (std::find(hud_.selected_divisions.begin(), hud_.selected_divisions.end(), d.id) == hud_.selected_divisions.end()) {
-                hud_.selected_divisions.push_back(d.id);
-                ++added;
+    // Match exact rendered individual badges and cluster pills so collapsed divisions are ALWAYS included!
+    for (const auto& dh : world_renderer_.last_div_hits()) {
+        if (dh.friendly && rects_overlap(box, dh.rect)) {
+            if (add_unique(dh.div_id)) ++added;
+        }
+    }
+    for (const auto& ch : world_renderer_.last_cluster_hits()) {
+        if (rects_overlap(box, ch.rect)) {
+            for (DivisionId id : ch.friendly_div_ids) {
+                if (add_unique(id)) ++added;
             }
         }
     }
@@ -1297,8 +1380,57 @@ void App::handle_map_click_lmb(TileId tile, Vec2 mouse_px, bool shift, bool doub
         return;
     }
 
-    // Check friendly division pill strictly (does NOT swallow clicks on the rest of the hex!)
-    DivisionId clicked_div = pick_friendly_division_px(mouse_px, tile);
+    // Check collapsed >3 division cluster pills first (Double/Shift selects ALL in cluster; LMB toggles list)
+    for (const auto& ch : world_renderer_.last_cluster_hits()) {
+        if (ch.rect.contains(mouse_px)) {
+            if (double_click && !ch.friendly_div_ids.empty()) {
+                hud_.selected_divisions = ch.friendly_div_ids;
+                hud_.selected_ships.clear();
+                hud_.inspect_tile_override = false;
+                hud_.selected_tile = ch.tile;
+                return;
+            }
+            if (shift && !ch.friendly_div_ids.empty()) {
+                bool any_missing = false;
+                for (DivisionId id : ch.friendly_div_ids) {
+                    if (std::find(hud_.selected_divisions.begin(), hud_.selected_divisions.end(), id) == hud_.selected_divisions.end()) {
+                        hud_.selected_divisions.push_back(id);
+                        any_missing = true;
+                    }
+                }
+                if (!any_missing) {
+                    for (DivisionId id : ch.friendly_div_ids) {
+                        hud_.selected_divisions.erase(
+                            std::remove(hud_.selected_divisions.begin(), hud_.selected_divisions.end(), id),
+                            hud_.selected_divisions.end());
+                    }
+                }
+                hud_.selected_ships.clear();
+                hud_.inspect_tile_override = false;
+                hud_.selected_tile = ch.tile;
+                return;
+            }
+            if (hud_.expanded_div_menu_tile == ch.tile) {
+                hud_.expanded_div_menu_tile = kInvalidTile;
+            } else {
+                hud_.expanded_div_menu_tile = ch.tile;
+                hud_.expanded_div_menu_scroll = 0;
+                hud_.expanded_div_menu_anchor_px = {ch.rect.x + ch.rect.w * 0.5f, ch.rect.y + ch.rect.h * 0.5f};
+                hud_.selected_tile = ch.tile;
+            }
+            return;
+        }
+    }
+
+    // Check rendered friendly division pills strictly (does NOT swallow clicks on the rest of the hex!)
+    DivisionId clicked_div = 0;
+    for (const auto& dh : world_renderer_.last_div_hits()) {
+        if (dh.friendly && dh.rect.contains(mouse_px)) {
+            clicked_div = dh.div_id;
+            break;
+        }
+    }
+    if (clicked_div == 0) clicked_div = pick_friendly_division_px(mouse_px, tile);
     if (clicked_div != 0) {
         hud_.selected_ships.clear();
         hud_.inspect_tile_override = false;
@@ -1349,15 +1481,29 @@ void App::handle_map_click_lmb(TileId tile, Vec2 mouse_px, bool shift, bool doub
         hud_.show_comp_menu = false;
     }
     hud_.inspect_tile_override = false;
-    if (tile >= 0 && sim_.state().tiles[tile].biome != Biome::Water) {
-        hud_.selected_tile = tile;
-        hud_.selected_slot = 0;
-        // Auto-select first free slot if owned by player
+    if (tile >= 0) {
         const auto& ts = sim_.state().tiles[tile];
-        if (ts.owner == hud_.player_nation) {
-            for (int s = 0; s < kMaxBuildingSlots; ++s) {
-                if (ts.slots[s].type == BuildingType::None) { hud_.selected_slot = s; break; }
+        bool has_my_water_slot = false;
+        if (ts.biome == Biome::Water) {
+            for (const auto& sl : ts.slots) {
+                if (sl.type != BuildingType::None && sl.slot_owner == hud_.player_nation) {
+                    has_my_water_slot = true;
+                    break;
+                }
             }
+        }
+        bool selectable_water = (ts.biome == Biome::Water) &&
+                                (has_my_water_slot || sim_.state().is_water_adjacent_to_nation(tile, hud_.player_nation));
+        if (ts.biome != Biome::Water || selectable_water) {
+            hud_.selected_tile = tile;
+            hud_.selected_slot = 0;
+            if (ts.owner == hud_.player_nation || selectable_water) {
+                for (int s = 0; s < kMaxBuildingSlots; ++s) {
+                    if (ts.slots[s].type == BuildingType::None) { hud_.selected_slot = s; break; }
+                }
+            }
+        } else {
+            hud_.selected_tile = kInvalidTile;
         }
     } else {
         hud_.selected_tile = kInvalidTile;
@@ -1675,6 +1821,53 @@ void App::handle_hud_action(const HudAction& act) {
         }
         hud_.selected_ships.clear();
         hud_.inspect_tile_override = false;
+    }
+    if (act.select_single_division && act.select_single_div_id != 0) {
+        if (act.select_div_additive) {
+            auto it = std::find(hud_.selected_divisions.begin(), hud_.selected_divisions.end(), act.select_single_div_id);
+            if (it != hud_.selected_divisions.end()) hud_.selected_divisions.erase(it);
+            else hud_.selected_divisions.push_back(act.select_single_div_id);
+        } else {
+            hud_.selected_divisions = {act.select_single_div_id};
+        }
+        hud_.selected_ships.clear();
+        hud_.inspect_tile_override = false;
+    }
+    if (act.merge_tile_divisions && act.merge_tile_id >= 0) {
+        std::vector<DivisionId> ids;
+        for (const auto& d : sim_.state().divisions) {
+            if (!d.embarked && d.owner == hud_.player_nation && d.tile == act.merge_tile_id && !d.is_empty()) {
+                ids.push_back(d.id);
+            }
+        }
+        if (ids.size() >= 2) {
+            GameCommand cmd;
+            cmd.type = CommandType::RallyMergeDivisions;
+            cmd.anchor_div_id = ids.front();
+            cmd.div_ids = ids;
+            dispatch_command(cmd);
+            hud_.selected_divisions = {ids.front()};
+            show_toast(tr("Merging divisions on hex...", "Объединение дивизий на гексе..."));
+        }
+    }
+    if (act.switch_planet && !act.switch_planet_id.empty()) {
+        if (sim_.state().switch_active_planet(act.switch_planet_id)) {
+            world_renderer_.rebuild_static_mesh(sim_.state());
+            sim_.state().planet_mesh_dirty = false;
+            hud_.selected_tile = kInvalidTile;
+            hud_.selected_divisions.clear();
+            hud_.selected_ships.clear();
+            hud_.expanded_div_menu_tile = kInvalidTile;
+            show_toast(std::string(tr("Planet: ", "Планета: ")) + sim_.state().active_planet_name);
+        }
+    }
+    if (act.mod_ui_button) {
+        mod_mgr_.set_ui_context(hud_.player_nation, hud_.selected_tile);
+        mod_mgr_.dispatch_ui_button(sim_.state(), act.mod_panel_id, act.mod_widget_id);
+    }
+    if (act.mod_ui_submit) {
+        mod_mgr_.set_ui_context(hud_.player_nation, hud_.selected_tile);
+        mod_mgr_.dispatch_ui_submit(sim_.state(), act.mod_panel_id, act.mod_widget_id, act.mod_input_value);
     }
     if (act.open_editor) {
         enter_editor_mode(true, EditorTab::Generator);
@@ -2027,6 +2220,20 @@ void App::handle_events() {
             running_ = false;
             return;
         }
+        if (ev.type == SDL_DROPFILE && ev.drop.file) {
+            std::string dropped(ev.drop.file);
+            SDL_free(ev.drop.file);
+            mods::ModDescriptor desc;
+            std::string err;
+            if (mods::inspect_mod_source(dropped, desc, &err)) {
+                drop_install_pending_ = true;
+                drop_install_desc_ = desc;
+                drop_install_path_ = dropped;
+            } else {
+                show_toast(std::string(tr("Mod drop rejected: ", "Файл мода отклонён: ")) + err);
+            }
+            continue;
+        }
         if (ev.type == SDL_WINDOWEVENT &&
             (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || ev.window.event == SDL_WINDOWEVENT_RESIZED)) {
             SDL_GetWindowSize(window_, &win_w_, &win_h_);
@@ -2203,7 +2410,28 @@ void App::handle_events() {
                 hud_.editing_name = false; hud_.editing_ip = false; hud_.editing_save_name = false;
                 hud_.editing_saves_dir = false; hud_.editing_seed = false; hud_.editing_room_name = false;
                 hud_.editing_host_port = false; hud_.editing_host_password = false; hud_.editing_join_password = false;
+                hud_.focused_mod_panel_id.clear(); hud_.focused_mod_widget_id.clear();
                 text_edit_.blur();
+            } else if ((sym == SDLK_RETURN || sym == SDLK_KP_ENTER) && !hud_.focused_mod_panel_id.empty()) {
+                std::string submit_val;
+                if (auto* p = mod_mgr_.find_panel(hud_.focused_mod_panel_id)) {
+                    for (auto& w : p->widgets) {
+                        if (w.kind == mods::ModWidgetKind::Input && w.id == hud_.focused_mod_widget_id) {
+                            submit_val = w.value;
+                            w.value.clear();
+                            break;
+                        }
+                    }
+                }
+                mod_mgr_.set_ui_context(hud_.player_nation, hud_.selected_tile);
+                mod_mgr_.dispatch_ui_submit(sim_.state(), hud_.focused_mod_panel_id,
+                                            hud_.focused_mod_widget_id, submit_val);
+            } else if (hud_.mode == AppMode::Playing && !hud_.is_any_text_editing() && !kctrl && !kalt &&
+                       (sym == SDLK_F8 || sym == SDLK_F9 || sym == SDLK_F10 || sym == SDLK_BACKQUOTE)) {
+                const char* kn = (sym == SDLK_BACKQUOTE) ? "`"
+                               : (sym == SDLK_F8 ? "F8" : (sym == SDLK_F9 ? "F9" : "F10"));
+                mod_mgr_.set_ui_context(hud_.player_nation, hud_.selected_tile);
+                mod_mgr_.dispatch_key(sim_.state(), kn);
             } else if (sym == SDLK_F1 && hud_.mode == AppMode::Playing && !hud_.is_any_text_editing()) {
                 hud_.show_stats = !hud_.show_stats;
                 if (hud_.show_stats) { hud_.show_diplomacy = false; hud_.show_save_modal = false; hud_.show_session_settings = false; }
@@ -2237,7 +2465,10 @@ void App::handle_events() {
             } else if (sym == SDLK_TAB && hud_.mode == AppMode::Playing && !hud_.selected_divisions.empty()) {
                 hud_.show_comp_menu = !hud_.show_comp_menu;
             } else if (sym == SDLK_ESCAPE) {
-                if (hud_.targeting != TargetingMode::None) {
+                if (drop_install_pending_) {
+                    drop_install_pending_ = false;
+                    drop_install_path_.clear();
+                } else if (hud_.targeting != TargetingMode::None) {
                     hud_.targeting = TargetingMode::None;
                     hud_.territory_selected_tiles.clear();
                     hud_.territory_remove_mode = false;
@@ -2247,6 +2478,7 @@ void App::handle_events() {
                     hud_.demolish_confirm_tile = kInvalidTile;
                     hud_.demolish_confirm_timer = 0.0f;
                 }
+                else if (hud_.expanded_div_menu_tile != kInvalidTile) hud_.expanded_div_menu_tile = kInvalidTile;
                 else if (hud_.show_comp_menu) hud_.show_comp_menu = false;
                 else if (hud_.show_session_settings) hud_.show_session_settings = false;
                 else if (hud_.show_diplomacy) hud_.show_diplomacy = false;
@@ -2552,6 +2784,19 @@ void App::update(float dt) {
     if (hud_.mode == AppMode::Editor && editor_.consume_mesh_dirty()) {
         world_renderer_.rebuild_static_mesh(sim_.state());
     }
+    if (sim_.state().planet_mesh_dirty) {
+        sim_.state().planet_mesh_dirty = false;
+        world_renderer_.rebuild_static_mesh(sim_.state());
+        hud_.selected_tile = kInvalidTile;
+        hud_.selected_divisions.clear();
+        hud_.selected_ships.clear();
+        hud_.expanded_div_menu_tile = kInvalidTile;
+    }
+    if (settings_ui_state_.uninstall_confirm_timer > 0.0f) {
+        settings_ui_state_.uninstall_confirm_timer = std::max(0.0f, settings_ui_state_.uninstall_confirm_timer - dt);
+        if (settings_ui_state_.uninstall_confirm_timer <= 0.0f) settings_ui_state_.uninstall_confirm_id.clear();
+    }
+    mod_mgr_.set_ui_context(hud_.player_nation, hud_.selected_tile);
 
     cam_.update(dt);
 
@@ -2756,7 +3001,7 @@ void App::render_frame() {
     world_renderer_.render_world_markers(sim_.state(), cam_, ui_renderer_, font_, vw, vh, wri);
 
     modal_blocked_rects_.clear();
-    const bool modal_blocks = settings_ui_state_.open || lan_client_.has_pending_mod_prompt() || !preview_mod_warning_.empty();
+    const bool modal_blocks = settings_ui_state_.open || lan_client_.has_pending_mod_prompt() || !preview_mod_warning_.empty() || drop_install_pending_;
     const bool bg_clicked = modal_blocks ? false : lmb_clicked_;
     const bool bg_held = modal_blocks ? false : lmb_held_;
 
@@ -2772,6 +3017,72 @@ void App::render_frame() {
         }
         handle_editor_action(eact);
     } else {
+        if (hud_.expanded_div_menu_tile != kInvalidTile &&
+            hud_.expanded_div_menu_tile >= 0 &&
+            hud_.expanded_div_menu_tile < static_cast<TileId>(sim_.state().tiles.size())) {
+            const auto& st = sim_.state();
+            // Follow selected divisions seamlessly when they complete a step onto a new hex
+            bool any_here = false;
+            for (const auto& d : st.divisions) {
+                if (!d.embarked && !d.is_empty() && d.tile == hud_.expanded_div_menu_tile) {
+                    any_here = true;
+                    break;
+                }
+            }
+            if (!any_here && !hud_.selected_divisions.empty()) {
+                TileId common_t = kInvalidTile;
+                bool single_t = true;
+                for (DivisionId did : hud_.selected_divisions) {
+                    const auto* d = st.find_division(did);
+                    if (!d || d->embarked || d->is_empty()) continue;
+                    if (common_t == kInvalidTile) common_t = d->tile;
+                    else if (common_t != d->tile) { single_t = false; break; }
+                }
+                if (single_t && common_t >= 0 && common_t < static_cast<TileId>(st.tiles.size())) {
+                    hud_.expanded_div_menu_tile = common_t;
+                }
+            }
+            Vec3 avg_pos{0, 0, 0};
+            float avg_alt = 0.0f;
+            int cnt_sel = 0, cnt_all = 0;
+            Vec3 sel_pos{0, 0, 0};
+            float sel_alt = 0.0f;
+            for (const auto& d : st.divisions) {
+                if (d.embarked || d.is_empty() || d.tile != hud_.expanded_div_menu_tile) continue;
+                const auto& t0 = st.tiles[static_cast<size_t>(d.tile)];
+                float a0 = (t0.biome == Biome::Highlands) ? 0.62f : 0.35f;
+                Vec3 dp = t0.center;
+                float da = a0;
+                if (d.next_tile >= 0 && d.next_tile < static_cast<TileId>(st.tiles.size())) {
+                    const auto& t1 = st.tiles[static_cast<size_t>(d.next_tile)];
+                    float a1 = (t1.biome == Biome::Highlands) ? 0.62f : 0.35f;
+                    float mp = clamp_val(d.move_progress, 0.0f, 1.0f);
+                    dp = slerp_unit(t0.center, t1.center, mp);
+                    da = a0 + (a1 - a0) * mp;
+                }
+                avg_pos = avg_pos + dp;
+                avg_alt += da;
+                ++cnt_all;
+                if (std::find(hud_.selected_divisions.begin(), hud_.selected_divisions.end(), d.id) != hud_.selected_divisions.end()) {
+                    sel_pos = sel_pos + dp;
+                    sel_alt += da;
+                    ++cnt_sel;
+                }
+            }
+            Vec3 use_pos = st.tiles[static_cast<size_t>(hud_.expanded_div_menu_tile)].center;
+            float use_alt = (st.tiles[static_cast<size_t>(hud_.expanded_div_menu_tile)].biome == Biome::Highlands) ? 0.62f : 0.35f;
+            if (cnt_sel > 0 && sel_pos.len() > 1e-4f) {
+                use_pos = sel_pos.normalized();
+                use_alt = sel_alt / static_cast<float>(cnt_sel);
+            } else if (cnt_all > 0 && avg_pos.len() > 1e-4f) {
+                use_pos = avg_pos.normalized();
+                use_alt = avg_alt / static_cast<float>(cnt_all);
+            }
+            Vec2 sp{};
+            if (cam_.project_to_screen(use_pos, use_alt, vw, vh, sp)) {
+                hud_.expanded_div_menu_anchor_px = sp;
+            }
+        }
         HudAction act;
         hud_renderer_.render(sim_.state(), hud_, world_cfg_, ui_renderer_, font_, vw, vh,
                              mouse_px_, bg_clicked, bg_held, lan_host_, lan_client_,
@@ -2792,6 +3103,11 @@ void App::render_frame() {
                                             lan_client_.mod_download_progress(),
                                             ui_renderer_, font_, vw, vh, mouse_px_,
                                             lmb_clicked_, modal_blocked_rects_, sact);
+    }
+    if (drop_install_pending_) {
+        settings_ui_.draw_drop_install_modal(drop_install_desc_, drop_install_path_,
+                                             ui_renderer_, font_, vw, vh, mouse_px_,
+                                             lmb_clicked_, modal_blocked_rects_, sact);
     }
     handle_settings_action(sact);
 

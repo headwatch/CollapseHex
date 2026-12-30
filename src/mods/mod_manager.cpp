@@ -1,6 +1,9 @@
 #include "mods/mod_manager.hpp"
 #include "core/crypto.hpp"
+#include "map_gen/world_gen.hpp"
+#include "simulation/combat.hpp"
 #include "simulation/game_state.hpp"
+#include "simulation/logistics.hpp"
 
 extern "C" {
 #include "lauxlib.h"
@@ -73,6 +76,8 @@ BuildingType parse_vanilla_building(const std::string& s) {
     if (l == "seaport") return BuildingType::Seaport;
     if (l == "missilesilo" || l == "missile_silo" || l == "silo") return BuildingType::MissileSilo;
     if (l == "antiair" || l == "anti_air" || l == "aa") return BuildingType::AntiAir;
+    if (l == "storagedepot" || l == "storage_depot" || l == "depot" || l == "storage") return BuildingType::StorageDepot;
+    if (l == "seamine" || l == "sea_mine" || l == "mine_sea") return BuildingType::SeaMine;
     return BuildingType::None;
 }
 
@@ -126,6 +131,9 @@ bool parse_mod_json(const std::string& json_text,
         loaded.entry_script = entry;
         desc.caps |= ModCap_LuaScript;
     }
+    if (root.get_bool("console", false)) {
+        desc.caps |= ModCap_Console;
+    }
 
     if (const auto* bld = root.find("buildings"); bld && bld->is_array()) {
         if (!bld->arr_val.empty()) desc.caps |= ModCap_Buildings;
@@ -147,10 +155,40 @@ bool parse_mod_json(const std::string& json_text,
             e.factory_cap = std::clamp(static_cast<float>(item.get_number("factory_cap", 0.0)), 0.0f, 50.0f);
             e.wall_defense = std::clamp(static_cast<float>(item.get_number("wall_defense", 0.0)), 0.0f, 5.0f);
             e.requires_coastal = item.get_bool("requires_coastal", false);
+            e.water_only = item.get_bool("water_only", false);
             std::string col = item.get_string("color", "");
             if (!col.empty()) parse_hex_color(col, e.miniature_color);
             e.miniature_shape = to_lower(item.get_string("shape", "block"));
             loaded.buildings.push_back(std::move(e));
+        }
+    }
+
+    if (const auto* units = root.find("units"); units && units->is_array()) {
+        if (!units->arr_val.empty()) desc.caps |= ModCap_Units;
+        for (const auto& item : units->arr_val) {
+            if (!item.is_object()) continue;
+            ModUnitEntry u;
+            u.mod_id = desc.id;
+            u.id = item.get_string("id");
+            if (!is_safe_mod_id(u.id)) continue;
+            u.name = item.get_string("name", u.id).substr(0, 40);
+            u.short_code = item.get_string("short_code", "CU").substr(0, 4);
+            u.domain = to_lower(item.get_string("domain", "space"));
+            if (u.domain != "land" && u.domain != "sea" && u.domain != "air" && u.domain != "space") {
+                u.domain = "space";
+            }
+            u.metal_cost = std::clamp(static_cast<float>(item.get_number("metal_cost", 120.0)), 0.0f, 5000.0f);
+            u.energy_cost = std::clamp(static_cast<float>(item.get_number("energy_cost", 60.0)), 0.0f, 5000.0f);
+            u.max_hp = std::clamp(static_cast<float>(item.get_number("max_hp", 120.0)), 1.0f, 10000.0f);
+            u.speed = std::clamp(static_cast<float>(item.get_number("speed", 0.45)), 0.02f, 5.0f);
+            u.attack = std::clamp(static_cast<float>(item.get_number("attack", 16.0)), 0.0f, 500.0f);
+            u.attack_range = std::clamp(static_cast<float>(item.get_number("attack_range", 0.35)), 0.05f, 3.0f);
+            u.altitude = std::clamp(static_cast<float>(item.get_number("altitude", 5.5)), 0.2f, 12.0f);
+            u.can_travel_planets = item.get_bool("can_travel_planets", u.domain == "space");
+            std::string col = item.get_string("color", "#0ea5e9");
+            parse_hex_color(col, u.color);
+            u.shape = to_lower(item.get_string("shape", "ship"));
+            loaded.unit_types.push_back(std::move(u));
         }
     }
 
@@ -469,6 +507,837 @@ int l_set_menu_banner(lua_State* L) {
     return 0;
 }
 
+// ---------- Modding API v2: World, Nations, Units, Diplomacy ----------
+
+int l_get_player_nation(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    lua_pushinteger(L, mgr ? static_cast<lua_Integer>(mgr->ctx_player_nation()) : 1);
+    return 1;
+}
+
+int l_get_selected_tile(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    lua_pushinteger(L, mgr ? static_cast<lua_Integer>(mgr->ctx_selected_tile()) : kInvalidTile);
+    return 1;
+}
+
+int l_set_tile_owner(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    int tid = static_cast<int>(luaL_checkinteger(L, 1));
+    NationId ow = static_cast<NationId>(luaL_checkinteger(L, 2));
+    if (st && tid >= 0 && tid < static_cast<int>(st->tiles.size())) {
+        st->tiles[static_cast<size_t>(tid)].owner = ow;
+        recompute_supply_zones(*st);
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+int l_set_tile_biome(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    int tid = static_cast<int>(luaL_checkinteger(L, 1));
+    int b = std::clamp(static_cast<int>(luaL_checkinteger(L, 2)), 0, 2);
+    if (st && tid >= 0 && tid < static_cast<int>(st->tiles.size())) {
+        st->tiles[static_cast<size_t>(tid)].biome = static_cast<Biome>(b);
+        st->planet_mesh_dirty = true;
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+int l_set_tile_deposit(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    int tid = static_cast<int>(luaL_checkinteger(L, 1));
+    int dep = std::clamp(static_cast<int>(luaL_checkinteger(L, 2)), 0, 3);
+    if (st && tid >= 0 && tid < static_cast<int>(st->tiles.size())) {
+        st->tiles[static_cast<size_t>(tid)].deposit = static_cast<DepositRichness>(dep);
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+int l_get_tile_neighbors(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    int tid = static_cast<int>(luaL_checkinteger(L, 1));
+    lua_newtable(L);
+    if (st && tid >= 0 && tid < static_cast<int>(st->tiles.size())) {
+        const auto& nbs = st->tiles[static_cast<size_t>(tid)].neighbors;
+        for (size_t i = 0; i < nbs.size(); ++i) {
+            lua_pushinteger(L, nbs[i]);
+            lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+        }
+    }
+    return 1;
+}
+
+int l_build_instant(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    int tid = static_cast<int>(luaL_checkinteger(L, 1));
+    int slot = static_cast<int>(luaL_checkinteger(L, 2));
+    int bt_raw = static_cast<int>(luaL_checkinteger(L, 3));
+    if (st && tid >= 0 && tid < static_cast<int>(st->tiles.size()) &&
+        slot >= 0 && slot < kMaxBuildingSlots && bt_raw >= 1 && bt_raw < kMaxBuildingTypes) {
+        auto& sl = st->tiles[static_cast<size_t>(tid)].slots[slot];
+        sl = BuildingSlot{};
+        sl.type = static_cast<BuildingType>(bt_raw);
+        sl.slot_owner = static_cast<NationId>(luaL_optinteger(L, 4, st->tiles[static_cast<size_t>(tid)].owner));
+        sl.build_progress = 1.0f;
+        sl.operational = true;
+        recompute_supply_zones(*st);
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+int l_clear_slot(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    int tid = static_cast<int>(luaL_checkinteger(L, 1));
+    int slot = static_cast<int>(luaL_checkinteger(L, 2));
+    if (st && tid >= 0 && tid < static_cast<int>(st->tiles.size()) &&
+        slot >= 0 && slot < kMaxBuildingSlots) {
+        st->tiles[static_cast<size_t>(tid)].slots[slot] = BuildingSlot{};
+        recompute_supply_zones(*st);
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+int l_recompute_zones(lua_State* L) {
+    if (GameState* st = get_state_from_lua(L)) recompute_supply_zones(*st);
+    return 0;
+}
+
+int l_detonate_nuke(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    int tid = static_cast<int>(luaL_checkinteger(L, 1));
+    NationId att = static_cast<NationId>(luaL_optinteger(L, 2, 1));
+    if (st && tid >= 0 && tid < static_cast<int>(st->tiles.size())) {
+        detonate_nuke(*st, att, tid);
+        recompute_supply_zones(*st);
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+int l_list_nations(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    lua_newtable(L);
+    if (!st) return 1;
+    for (size_t i = 0; i < st->nations.size(); ++i) {
+        const auto& n = st->nations[i];
+        lua_newtable(L);
+        lua_pushinteger(L, n.id); lua_setfield(L, -2, "id");
+        lua_pushstring(L, n.name.c_str()); lua_setfield(L, -2, "name");
+        lua_pushboolean(L, n.alive ? 1 : 0); lua_setfield(L, -2, "alive");
+        lua_pushinteger(L, n.tile_count); lua_setfield(L, -2, "tiles");
+        lua_pushnumber(L, n.total_metal); lua_setfield(L, -2, "metal");
+        lua_pushnumber(L, n.total_energy); lua_setfield(L, -2, "energy");
+        lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+    }
+    return 1;
+}
+
+int l_set_nation_name(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    NationId id = static_cast<NationId>(luaL_checkinteger(L, 1));
+    const char* name = luaL_checkstring(L, 2);
+    if (st && name) {
+        if (auto* n = st->find_nation(id)) {
+            n->name = std::string(name).substr(0, 48);
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+int l_set_nation_color(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    NationId id = static_cast<NationId>(luaL_checkinteger(L, 1));
+    const char* hex = luaL_checkstring(L, 2);
+    Color4 c;
+    if (st && hex && parse_hex_color(hex, c)) {
+        if (auto* n = st->find_nation(id)) {
+            n->color = c;
+            n->color.a = 1.0f;
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+int l_set_resources(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    NationId id = static_cast<NationId>(luaL_checkinteger(L, 1));
+    float m = std::max(0.0f, static_cast<float>(luaL_checknumber(L, 2)));
+    float e = std::max(0.0f, static_cast<float>(luaL_checknumber(L, 3)));
+    if (st) {
+        if (auto* z = st->richest_zone(id)) {
+            z->metal = m;
+            z->energy = std::min(e, z->energy_cap);
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+int l_get_rules(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    lua_newtable(L);
+    if (!st) return 1;
+    lua_pushnumber(L, st->rules.economy_output_mult); lua_setfield(L, -2, "economy_output_mult");
+    lua_pushnumber(L, st->rules.economy_cost_mult); lua_setfield(L, -2, "economy_cost_mult");
+    lua_pushnumber(L, st->rules.capture_speed_mult); lua_setfield(L, -2, "capture_speed_mult");
+    lua_pushnumber(L, st->rules.doomstack_penalty_mult); lua_setfield(L, -2, "doomstack_penalty_mult");
+    lua_pushnumber(L, st->rules.wall_defense_mult); lua_setfield(L, -2, "wall_defense_mult");
+    return 1;
+}
+
+int l_set_rule(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    const char* key = luaL_checkstring(L, 1);
+    float val = static_cast<float>(luaL_checknumber(L, 2));
+    if (!st || !key) { lua_pushboolean(L, 0); return 1; }
+    std::string k(key);
+    bool ok = true;
+    if (k == "economy_output_mult") st->rules.economy_output_mult = clamp_val(val, 0.25f, 4.0f);
+    else if (k == "economy_cost_mult") st->rules.economy_cost_mult = clamp_val(val, 0.25f, 4.0f);
+    else if (k == "capture_speed_mult") st->rules.capture_speed_mult = clamp_val(val, 0.25f, 3.0f);
+    else if (k == "doomstack_penalty_mult") st->rules.doomstack_penalty_mult = clamp_val(val, 0.0f, 2.5f);
+    else if (k == "wall_defense_mult") st->rules.wall_defense_mult = clamp_val(val, 0.25f, 2.5f);
+    else ok = false;
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+int l_spawn_division(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    int tid = static_cast<int>(luaL_checkinteger(L, 1));
+    NationId owner = static_cast<NationId>(luaL_checkinteger(L, 2));
+    float l = std::max(0.0f, static_cast<float>(luaL_optnumber(L, 3, 10.0)));
+    float h = std::max(0.0f, static_cast<float>(luaL_optnumber(L, 4, 0.0)));
+    if (!st || tid < 0 || tid >= static_cast<int>(st->tiles.size()) ||
+        st->tiles[static_cast<size_t>(tid)].biome == Biome::Water || (l < 0.5f && h < 0.5f)) {
+        lua_pushinteger(L, 0);
+        return 1;
+    }
+    Division d;
+    d.id = st->next_div_id++;
+    d.owner = owner;
+    d.tile = tid;
+    d.light_count = l;
+    d.heavy_count = h;
+    st->divisions.push_back(d);
+    lua_pushinteger(L, static_cast<lua_Integer>(d.id));
+    return 1;
+}
+
+int l_list_divisions(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    lua_newtable(L);
+    if (!st) return 1;
+    for (size_t i = 0; i < st->divisions.size(); ++i) {
+        const auto& d = st->divisions[i];
+        lua_newtable(L);
+        lua_pushinteger(L, d.id); lua_setfield(L, -2, "id");
+        lua_pushinteger(L, d.owner); lua_setfield(L, -2, "owner");
+        lua_pushinteger(L, d.tile); lua_setfield(L, -2, "tile");
+        lua_pushnumber(L, d.light_count); lua_setfield(L, -2, "light");
+        lua_pushnumber(L, d.heavy_count); lua_setfield(L, -2, "heavy");
+        lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+    }
+    return 1;
+}
+
+int l_remove_division(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    DivisionId did = static_cast<DivisionId>(luaL_checkinteger(L, 1));
+    if (st) {
+        if (auto* d = st->find_division(did)) {
+            d->light_count = 0.0f;
+            d->heavy_count = 0.0f;
+            st->sanitize_divisions();
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+int l_spawn_ship(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    int tid = static_cast<int>(luaL_checkinteger(L, 1));
+    NationId owner = static_cast<NationId>(luaL_checkinteger(L, 2));
+    int type_i = std::clamp(static_cast<int>(luaL_optinteger(L, 3, 0)), 0, 2);
+    if (!st || tid < 0 || tid >= static_cast<int>(st->tiles.size()) ||
+        st->tiles[static_cast<size_t>(tid)].biome != Biome::Water) {
+        lua_pushinteger(L, 0);
+        return 1;
+    }
+    NavalUnit s;
+    s.id = st->next_naval_id++;
+    s.owner = owner;
+    s.type = static_cast<NavalUnitType>(type_i);
+    s.current_tile = tid;
+    s.max_hp = (s.type == NavalUnitType::Warship) ? 140.0f : 75.0f;
+    s.hp = s.max_hp;
+    st->naval_units.push_back(s);
+    lua_pushinteger(L, static_cast<lua_Integer>(s.id));
+    return 1;
+}
+
+int l_spawn_air(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    int tid = static_cast<int>(luaL_checkinteger(L, 1));
+    NationId owner = static_cast<NationId>(luaL_checkinteger(L, 2));
+    int type_i = std::clamp(static_cast<int>(luaL_optinteger(L, 3, 0)), 0, 2);
+    if (!st || tid < 0 || tid >= static_cast<int>(st->tiles.size())) {
+        lua_pushinteger(L, 0);
+        return 1;
+    }
+    AirUnit a;
+    a.id = st->next_air_id++;
+    a.owner = owner;
+    a.type = static_cast<AirUnitType>(type_i);
+    a.home_tile = tid;
+    a.pos_sphere = st->tiles[static_cast<size_t>(tid)].center;
+    st->air_units.push_back(a);
+    lua_pushinteger(L, static_cast<lua_Integer>(a.id));
+    return 1;
+}
+
+int l_register_unit_type(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    luaL_checktype(L, 1, LUA_TTABLE);
+    if (!st || st->mod_unit_types.size() >= 32) { lua_pushboolean(L, 0); return 1; }
+    ModUnitTypeDef u;
+    u.mod_id = get_mod_id_from_lua(L);
+    lua_getfield(L, 1, "id"); u.id = lua_isstring(L, -1) ? lua_tostring(L, -1) : ""; lua_pop(L, 1);
+    if (!is_safe_mod_id(u.id)) { lua_pushboolean(L, 0); return 1; }
+    lua_getfield(L, 1, "name"); if (lua_isstring(L, -1)) u.name = std::string(lua_tostring(L, -1)).substr(0, 40); lua_pop(L, 1);
+    if (u.name.empty()) u.name = u.id;
+    lua_getfield(L, 1, "domain"); if (lua_isstring(L, -1)) u.domain = to_lower(lua_tostring(L, -1)); lua_pop(L, 1);
+    lua_getfield(L, 1, "max_hp"); if (lua_isnumber(L, -1)) u.max_hp = std::max(1.0f, static_cast<float>(lua_tonumber(L, -1))); lua_pop(L, 1);
+    lua_getfield(L, 1, "speed"); if (lua_isnumber(L, -1)) u.speed = clamp_val(static_cast<float>(lua_tonumber(L, -1)), 0.02f, 5.0f); lua_pop(L, 1);
+    lua_getfield(L, 1, "attack"); if (lua_isnumber(L, -1)) u.attack = std::max(0.0f, static_cast<float>(lua_tonumber(L, -1))); lua_pop(L, 1);
+    lua_getfield(L, 1, "altitude"); if (lua_isnumber(L, -1)) u.altitude = clamp_val(static_cast<float>(lua_tonumber(L, -1)), 0.2f, 12.0f); lua_pop(L, 1);
+    lua_getfield(L, 1, "color"); if (lua_isstring(L, -1)) parse_hex_color(lua_tostring(L, -1), u.color); lua_pop(L, 1);
+    lua_getfield(L, 1, "shape"); if (lua_isstring(L, -1)) u.shape = to_lower(lua_tostring(L, -1)); lua_pop(L, 1);
+    for (auto& existing : st->mod_unit_types) {
+        if (existing.id == u.id) { existing = u; lua_pushboolean(L, 1); return 1; }
+    }
+    st->mod_unit_types.push_back(std::move(u));
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+int l_spawn_custom_unit(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    const char* type_id = luaL_checkstring(L, 1);
+    NationId owner = static_cast<NationId>(luaL_checkinteger(L, 2));
+    int tid = static_cast<int>(luaL_checkinteger(L, 3));
+    if (!st || !type_id || st->custom_units.size() >= 256 ||
+        tid < 0 || tid >= static_cast<int>(st->tiles.size())) {
+        lua_pushinteger(L, 0);
+        return 1;
+    }
+    const auto* def = st->find_unit_type(type_id);
+    if (!def) { lua_pushinteger(L, 0); return 1; }
+    CustomUnit u;
+    u.id = st->next_custom_unit_id++;
+    u.type_id = def->id;
+    u.owner = owner;
+    u.planet_id = st->active_planet_id;
+    u.tile = tid;
+    u.pos_sphere = st->tiles[static_cast<size_t>(tid)].center;
+    u.max_hp = def->max_hp;
+    u.hp = def->max_hp;
+    st->custom_units.push_back(std::move(u));
+    lua_pushinteger(L, static_cast<lua_Integer>(st->custom_units.back().id));
+    return 1;
+}
+
+int l_move_custom_unit(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    uint32_t uid = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    int target = static_cast<int>(luaL_checkinteger(L, 2));
+    if (st && target >= 0 && target < static_cast<int>(st->tiles.size())) {
+        if (auto* u = st->find_custom_unit(uid)) {
+            u->target_tile = target;
+            u->move_t = 0.0f;
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+int l_list_custom_units(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    lua_newtable(L);
+    if (!st) return 1;
+    for (size_t i = 0; i < st->custom_units.size(); ++i) {
+        const auto& u = st->custom_units[i];
+        lua_newtable(L);
+        lua_pushinteger(L, u.id); lua_setfield(L, -2, "id");
+        lua_pushstring(L, u.type_id.c_str()); lua_setfield(L, -2, "type_id");
+        lua_pushinteger(L, u.owner); lua_setfield(L, -2, "owner");
+        lua_pushstring(L, u.planet_id.c_str()); lua_setfield(L, -2, "planet_id");
+        lua_pushinteger(L, u.tile); lua_setfield(L, -2, "tile");
+        lua_pushnumber(L, u.hp); lua_setfield(L, -2, "hp");
+        lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+    }
+    return 1;
+}
+
+int l_remove_custom_unit(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    uint32_t uid = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    if (st) {
+        auto it = std::remove_if(st->custom_units.begin(), st->custom_units.end(),
+                                 [uid](const CustomUnit& u) { return u.id == uid; });
+        if (it != st->custom_units.end()) {
+            st->custom_units.erase(it, st->custom_units.end());
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+int l_set_war(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    NationId a = static_cast<NationId>(luaL_checkinteger(L, 1));
+    NationId b = static_cast<NationId>(luaL_checkinteger(L, 2));
+    bool war = (lua_toboolean(L, 3) != 0);
+    if (st) {
+        bool ok = war ? st->diplomacy.declare_war(*st, a, b) : st->diplomacy.make_peace(*st, a, b, 60.0f);
+        lua_pushboolean(L, ok ? 1 : 0);
+        return 1;
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+int l_set_ally(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    NationId a = static_cast<NationId>(luaL_checkinteger(L, 1));
+    NationId b = static_cast<NationId>(luaL_checkinteger(L, 2));
+    bool ally = (lua_toboolean(L, 3) != 0);
+    if (st) {
+        lua_pushboolean(L, st->diplomacy.set_alliance(*st, a, b, ally) ? 1 : 0);
+        return 1;
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+int l_set_relation(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    NationId a = static_cast<NationId>(luaL_checkinteger(L, 1));
+    NationId b = static_cast<NationId>(luaL_checkinteger(L, 2));
+    float val = clamp_val(static_cast<float>(luaL_checknumber(L, 3)), -100.0f, 100.0f);
+    if (st) {
+        if (auto* p = st->diplomacy.get_pair(a, b)) {
+            p->relation = val;
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+// ---------- ch.planets ----------
+
+int l_planets_create(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    luaL_checktype(L, 1, LUA_TTABLE);
+    if (!st || st->extra_planets.size() >= 8) { lua_pushboolean(L, 0); return 1; }
+    PlanetLayer pl;
+    lua_getfield(L, 1, "id"); if (lua_isstring(L, -1)) pl.id = lua_tostring(L, -1); lua_pop(L, 1);
+    if (!is_safe_mod_id(pl.id) || pl.id == st->active_planet_id) { lua_pushboolean(L, 0); return 1; }
+    for (const auto& ex : st->extra_planets) {
+        if (ex.id == pl.id) { lua_pushboolean(L, 1); return 1; }
+    }
+    lua_getfield(L, 1, "name"); pl.name = lua_isstring(L, -1) ? std::string(lua_tostring(L, -1)).substr(0, 48) : pl.id; lua_pop(L, 1);
+    lua_getfield(L, 1, "description"); if (lua_isstring(L, -1)) pl.description = std::string(lua_tostring(L, -1)).substr(0, 140); lua_pop(L, 1);
+    lua_getfield(L, 1, "surface_tint"); if (lua_isstring(L, -1)) parse_hex_color(lua_tostring(L, -1), pl.surface_tint); lua_pop(L, 1);
+    lua_getfield(L, 1, "atmo_tint"); if (lua_isstring(L, -1)) parse_hex_color(lua_tostring(L, -1), pl.atmosphere_tint); lua_pop(L, 1);
+
+    WorldGenConfig cfg;
+    cfg.freq_n = 6;
+    cfg.num_nations = 0;
+    cfg.water_fraction = 0.20f;
+    cfg.highland_fraction = 0.30f;
+    cfg.neutral_fraction = 1.0f;
+    cfg.seed = 900100ULL + static_cast<uint64_t>(st->extra_planets.size() * 777ULL);
+    lua_getfield(L, 1, "freq_n"); if (lua_isnumber(L, -1)) cfg.freq_n = std::clamp(static_cast<int>(lua_tointeger(L, -1)), 6, 12); lua_pop(L, 1);
+    lua_getfield(L, 1, "num_nations"); if (lua_isnumber(L, -1)) cfg.num_nations = std::clamp(static_cast<int>(lua_tointeger(L, -1)), 0, 16); lua_pop(L, 1);
+    lua_getfield(L, 1, "water_fraction"); if (lua_isnumber(L, -1)) cfg.water_fraction = clamp_val(static_cast<float>(lua_tonumber(L, -1)), 0.0f, 1.0f); lua_pop(L, 1);
+    lua_getfield(L, 1, "highland_fraction"); if (lua_isnumber(L, -1)) cfg.highland_fraction = clamp_val(static_cast<float>(lua_tonumber(L, -1)), 0.0f, 1.0f); lua_pop(L, 1);
+    lua_getfield(L, 1, "seed"); if (lua_isnumber(L, -1)) cfg.seed = static_cast<uint64_t>(std::max(0.0, lua_tonumber(L, -1))); lua_pop(L, 1);
+    cfg.seed_text = std::to_string(cfg.seed);
+
+    GeneratedWorld gw = generate_world(cfg);
+    pl.gen_cfg = cfg;
+    pl.freq_n = gw.mesh.freq_n;
+    pl.avg_tile_radius = gw.mesh.avg_tile_radius;
+    pl.tiles.resize(gw.mesh.tiles.size());
+    for (size_t i = 0; i < gw.mesh.tiles.size(); ++i) {
+        TileState ts;
+        ts.id = gw.mesh.tiles[i].id;
+        ts.center = gw.mesh.tiles[i].center;
+        ts.corners = gw.mesh.tiles[i].corners;
+        ts.neighbors = gw.mesh.tiles[i].neighbors;
+        ts.is_pentagon = gw.mesh.tiles[i].is_pentagon;
+        ts.biome = gw.biomes[i];
+        ts.elevation = gw.elevations[i];
+        ts.deposit = (i < gw.deposits.size()) ? gw.deposits[i] : DepositRichness::Normal;
+        ts.is_coastal = gw.is_coastal[i];
+        pl.tiles[i] = std::move(ts);
+    }
+    st->extra_planets.push_back(std::move(pl));
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+int l_planets_list(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    lua_newtable(L);
+    if (!st) return 1;
+    int idx = 1;
+    lua_newtable(L);
+    lua_pushstring(L, st->active_planet_id.c_str()); lua_setfield(L, -2, "id");
+    lua_pushstring(L, st->active_planet_name.c_str()); lua_setfield(L, -2, "name");
+    lua_pushinteger(L, static_cast<lua_Integer>(st->tiles.size())); lua_setfield(L, -2, "tiles");
+    lua_pushboolean(L, 1); lua_setfield(L, -2, "active");
+    lua_rawseti(L, -2, idx++);
+    for (const auto& pl : st->extra_planets) {
+        lua_newtable(L);
+        lua_pushstring(L, pl.id.c_str()); lua_setfield(L, -2, "id");
+        lua_pushstring(L, pl.name.c_str()); lua_setfield(L, -2, "name");
+        lua_pushinteger(L, static_cast<lua_Integer>(pl.tiles.size())); lua_setfield(L, -2, "tiles");
+        lua_pushboolean(L, 0); lua_setfield(L, -2, "active");
+        lua_rawseti(L, -2, idx++);
+    }
+    return 1;
+}
+
+int l_planets_active(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    lua_newtable(L);
+    if (!st) return 1;
+    lua_pushstring(L, st->active_planet_id.c_str()); lua_setfield(L, -2, "id");
+    lua_pushstring(L, st->active_planet_name.c_str()); lua_setfield(L, -2, "name");
+    lua_pushinteger(L, static_cast<lua_Integer>(st->tiles.size())); lua_setfield(L, -2, "tiles");
+    return 1;
+}
+
+int l_planets_switch_to(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    const char* pid = luaL_checkstring(L, 1);
+    lua_pushboolean(L, (st && pid && st->switch_active_planet(pid)) ? 1 : 0);
+    return 1;
+}
+
+int l_planets_launch_transit(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    luaL_checktype(L, 1, LUA_TTABLE);
+    if (!st || st->transits.size() >= 128) { lua_pushinteger(L, 0); return 1; }
+    InterplanetaryTransit tr;
+    tr.id = st->next_transit_id++;
+    tr.from_planet = st->active_planet_id;
+    lua_getfield(L, 1, "to"); if (lua_isstring(L, -1)) tr.to_planet = lua_tostring(L, -1); lua_pop(L, 1);
+    bool exists = (tr.to_planet == st->active_planet_id);
+    for (const auto& pl : st->extra_planets) if (pl.id == tr.to_planet) { exists = true; break; }
+    if (!exists) { lua_pushinteger(L, 0); return 1; }
+    lua_getfield(L, 1, "owner"); tr.owner = lua_isnumber(L, -1) ? static_cast<NationId>(lua_tointeger(L, -1)) : 1; lua_pop(L, 1);
+    lua_getfield(L, 1, "unit_type"); if (lua_isstring(L, -1)) tr.unit_type_id = lua_tostring(L, -1); lua_pop(L, 1);
+    lua_getfield(L, 1, "label"); if (lua_isstring(L, -1)) tr.label = std::string(lua_tostring(L, -1)).substr(0, 64); lua_pop(L, 1);
+    lua_getfield(L, 1, "light"); if (lua_isnumber(L, -1)) tr.light_count = std::max(0.0f, static_cast<float>(lua_tonumber(L, -1))); lua_pop(L, 1);
+    lua_getfield(L, 1, "heavy"); if (lua_isnumber(L, -1)) tr.heavy_count = std::max(0.0f, static_cast<float>(lua_tonumber(L, -1))); lua_pop(L, 1);
+    lua_getfield(L, 1, "metal"); if (lua_isnumber(L, -1)) tr.cargo_metal = std::max(0.0f, static_cast<float>(lua_tonumber(L, -1))); lua_pop(L, 1);
+    lua_getfield(L, 1, "energy"); if (lua_isnumber(L, -1)) tr.cargo_energy = std::max(0.0f, static_cast<float>(lua_tonumber(L, -1))); lua_pop(L, 1);
+    lua_getfield(L, 1, "target_tile"); if (lua_isnumber(L, -1)) tr.target_tile = static_cast<TileId>(lua_tointeger(L, -1)); lua_pop(L, 1);
+    lua_getfield(L, 1, "duration"); if (lua_isnumber(L, -1)) tr.duration = clamp_val(static_cast<float>(lua_tonumber(L, -1)), 0.5f, 300.0f); lua_pop(L, 1);
+    st->transits.push_back(tr);
+    lua_pushinteger(L, static_cast<lua_Integer>(tr.id));
+    return 1;
+}
+
+int l_planets_list_transits(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    lua_newtable(L);
+    if (!st) return 1;
+    for (size_t i = 0; i < st->transits.size(); ++i) {
+        const auto& tr = st->transits[i];
+        lua_newtable(L);
+        lua_pushinteger(L, tr.id); lua_setfield(L, -2, "id");
+        lua_pushstring(L, tr.from_planet.c_str()); lua_setfield(L, -2, "from");
+        lua_pushstring(L, tr.to_planet.c_str()); lua_setfield(L, -2, "to");
+        lua_pushstring(L, tr.label.c_str()); lua_setfield(L, -2, "label");
+        lua_pushnumber(L, tr.elapsed); lua_setfield(L, -2, "elapsed");
+        lua_pushnumber(L, tr.duration); lua_setfield(L, -2, "duration");
+        lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+    }
+    return 1;
+}
+
+// ---------- ch.ui ----------
+
+int l_ui_create_panel(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    const char* pid = luaL_checkstring(L, 1);
+    luaL_checktype(L, 2, LUA_TTABLE);
+    if (!mgr || !pid || !is_safe_mod_id(pid)) { lua_pushboolean(L, 0); return 1; }
+    std::string mod_id = get_mod_id_from_lua(L);
+    ModUiPanel* p = mgr->find_panel(pid);
+    if (!p) {
+        if (mgr->panels().size() >= 12) { lua_pushboolean(L, 0); return 1; }
+        ModUiPanel np;
+        np.id = pid;
+        np.mod_id = mod_id;
+        mgr->panels_mut().push_back(std::move(np));
+        p = &mgr->panels_mut().back();
+    }
+    p->mod_id = mod_id;
+    lua_getfield(L, 2, "title"); if (lua_isstring(L, -1)) p->title = std::string(lua_tostring(L, -1)).substr(0, 64); lua_pop(L, 1);
+    lua_getfield(L, 2, "x"); if (lua_isnumber(L, -1)) p->rect.x = static_cast<float>(lua_tonumber(L, -1)); lua_pop(L, 1);
+    lua_getfield(L, 2, "y"); if (lua_isnumber(L, -1)) p->rect.y = static_cast<float>(lua_tonumber(L, -1)); lua_pop(L, 1);
+    lua_getfield(L, 2, "w"); if (lua_isnumber(L, -1)) p->rect.w = clamp_val(static_cast<float>(lua_tonumber(L, -1)), 220.0f, 820.0f); lua_pop(L, 1);
+    lua_getfield(L, 2, "h"); if (lua_isnumber(L, -1)) p->rect.h = clamp_val(static_cast<float>(lua_tonumber(L, -1)), 140.0f, 640.0f); lua_pop(L, 1);
+    lua_getfield(L, 2, "hotkey"); if (lua_isstring(L, -1)) p->hotkey = std::string(lua_tostring(L, -1)).substr(0, 16); lua_pop(L, 1);
+    lua_getfield(L, 2, "visible"); if (lua_isboolean(L, -1)) p->visible = (lua_toboolean(L, -1) != 0); lua_pop(L, 1);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+int l_ui_set_visible(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    const char* pid = luaL_checkstring(L, 1);
+    bool vis = (lua_toboolean(L, 2) != 0);
+    if (mgr && pid) {
+        if (auto* p = mgr->find_panel(pid)) { p->visible = vis; lua_pushboolean(L, 1); return 1; }
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+int l_ui_is_visible(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    const char* pid = luaL_checkstring(L, 1);
+    if (mgr && pid) {
+        if (auto* p = mgr->find_panel(pid)) { lua_pushboolean(L, p->visible ? 1 : 0); return 1; }
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+int l_ui_toggle_panel(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    const char* pid = luaL_checkstring(L, 1);
+    if (mgr && pid) {
+        if (auto* p = mgr->find_panel(pid)) { p->visible = !p->visible; lua_pushboolean(L, p->visible ? 1 : 0); return 1; }
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+int l_ui_clear_widgets(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    const char* pid = luaL_checkstring(L, 1);
+    if (mgr && pid) {
+        if (auto* p = mgr->find_panel(pid)) p->widgets.clear();
+    }
+    return 0;
+}
+
+int l_ui_add_label(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    auto* p = mgr ? mgr->find_panel(luaL_checkstring(L, 1)) : nullptr;
+    if (!p || p->widgets.size() >= 32) return 0;
+    ModUiWidget w;
+    w.kind = ModWidgetKind::Label;
+    w.id = luaL_checkstring(L, 2);
+    w.text = std::string(luaL_checkstring(L, 3)).substr(0, 140);
+    if (lua_isstring(L, 4)) parse_hex_color(lua_tostring(L, 4), w.color);
+    p->widgets.push_back(std::move(w));
+    return 0;
+}
+
+int l_ui_add_button(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    auto* p = mgr ? mgr->find_panel(luaL_checkstring(L, 1)) : nullptr;
+    if (!p || p->widgets.size() >= 32) return 0;
+    ModUiWidget w;
+    w.kind = ModWidgetKind::Button;
+    w.id = luaL_checkstring(L, 2);
+    w.text = std::string(luaL_checkstring(L, 3)).substr(0, 64);
+    w.callback = luaL_checkstring(L, 4);
+    w.same_row = (lua_toboolean(L, 5) != 0);
+    w.color = Color4::from_hex(0x2563EB);
+    p->widgets.push_back(std::move(w));
+    return 0;
+}
+
+int l_ui_add_input(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    auto* p = mgr ? mgr->find_panel(luaL_checkstring(L, 1)) : nullptr;
+    if (!p || p->widgets.size() >= 32) return 0;
+    ModUiWidget w;
+    w.kind = ModWidgetKind::Input;
+    w.id = luaL_checkstring(L, 2);
+    w.placeholder = std::string(luaL_optstring(L, 3, "")).substr(0, 80);
+    w.callback = luaL_checkstring(L, 4);
+    p->widgets.push_back(std::move(w));
+    return 0;
+}
+
+int l_ui_add_log(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    auto* p = mgr ? mgr->find_panel(luaL_checkstring(L, 1)) : nullptr;
+    if (!p) return 0;
+    Color4 col = Color4::from_hex(0x0F172A);
+    if (lua_isstring(L, 3)) parse_hex_color(lua_tostring(L, 3), col);
+    p->log_lines.emplace_back(std::string(luaL_checkstring(L, 2)).substr(0, 180), col);
+    if (p->log_lines.size() > 160) p->log_lines.erase(p->log_lines.begin());
+    return 0;
+}
+
+int l_ui_clear_log(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    auto* p = mgr ? mgr->find_panel(luaL_checkstring(L, 1)) : nullptr;
+    if (p) p->log_lines.clear();
+    return 0;
+}
+
+// ---------- ch.input / ch.console / ch.storage ----------
+
+int l_input_bind_key(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    if (!mgr) return 0;
+    std::string key = to_lower(luaL_checkstring(L, 1));
+    std::string cb = luaL_checkstring(L, 2);
+    std::string mod_id = get_mod_id_from_lua(L);
+    for (auto& kb : mgr->key_bindings_mut()) {
+        if (kb.mod_id == mod_id && kb.key_name == key) { kb.callback = cb; return 0; }
+    }
+    if (mgr->key_bindings_mut().size() < 64) {
+        mgr->key_bindings_mut().push_back({mod_id, key, cb});
+    }
+    return 0;
+}
+
+int l_console_register(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    if (!mgr) return 0;
+    std::string name = to_lower(luaL_checkstring(L, 1));
+    std::string help = std::string(luaL_optstring(L, 2, "")).substr(0, 120);
+    std::string cb;
+    if (lua_isfunction(L, 3)) {
+        // Store anonymous Lua function in registry keyed by mod_id + command name
+        std::string reg_key = "_ch_cmd_" + get_mod_id_from_lua(L) + "_" + name;
+        lua_pushvalue(L, 3);
+        lua_setfield(L, LUA_REGISTRYINDEX, reg_key.c_str());
+        cb = "__REG__:" + reg_key;
+    } else if (lua_isstring(L, 3)) {
+        cb = lua_tostring(L, 3);
+    } else {
+        return 0;
+    }
+    std::string mod_id = get_mod_id_from_lua(L);
+    mgr->register_console_cap(mod_id);
+    for (auto& c : mgr->console_cmds_mut()) {
+        if (c.name == name) { c = {mod_id, name, help, cb}; return 0; }
+    }
+    if (mgr->console_cmds_mut().size() < 96) {
+        mgr->console_cmds_mut().push_back({mod_id, name, help, cb});
+    }
+    return 0;
+}
+
+int l_console_exec(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    GameState* st = get_state_from_lua(L);
+    const char* line = luaL_checkstring(L, 1);
+    lua_pushboolean(L, (mgr && st && line && mgr->exec_console_line(*st, line)) ? 1 : 0);
+    return 1;
+}
+
+int l_console_list(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    lua_newtable(L);
+    if (!mgr) return 1;
+    const auto& cmds = mgr->console_cmds_mut();
+    for (size_t i = 0; i < cmds.size(); ++i) {
+        lua_newtable(L);
+        lua_pushstring(L, cmds[i].name.c_str()); lua_setfield(L, -2, "name");
+        lua_pushstring(L, cmds[i].help.c_str()); lua_setfield(L, -2, "help");
+        lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+    }
+    return 1;
+}
+
+int l_console_log(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    if (mgr) {
+        mgr->console_history_mut().push_back(std::string(luaL_checkstring(L, 1)).substr(0, 180));
+        if (mgr->console_history_mut().size() > 160) mgr->console_history_mut().erase(mgr->console_history_mut().begin());
+    }
+    return 0;
+}
+
+int l_console_history(lua_State* L) {
+    ModManager* mgr = get_mgr_from_lua(L);
+    lua_newtable(L);
+    if (!mgr) return 1;
+    const auto& h = mgr->console_history();
+    for (size_t i = 0; i < h.size(); ++i) {
+        lua_pushstring(L, h[i].c_str());
+        lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+    }
+    return 1;
+}
+
+int l_storage_set(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    if (!st || st->mod_storage.size() >= 512) return 0;
+    std::string key = get_mod_id_from_lua(L) + ":" + std::string(luaL_checkstring(L, 1)).substr(0, 64);
+    st->mod_storage[key] = std::string(luaL_checkstring(L, 2)).substr(0, 256);
+    return 0;
+}
+
+int l_storage_get(lua_State* L) {
+    GameState* st = get_state_from_lua(L);
+    if (!st) { lua_pushnil(L); return 1; }
+    std::string key = get_mod_id_from_lua(L) + ":" + std::string(luaL_checkstring(L, 1)).substr(0, 64);
+    auto it = st->mod_storage.find(key);
+    if (it == st->mod_storage.end()) lua_pushnil(L);
+    else lua_pushstring(L, it->second.c_str());
+    return 1;
+}
+
 void open_safe_lua_libs(lua_State* L) {
     static const luaL_Reg kSafeLibs[] = {
         {LUA_GNAME, luaopen_base},
@@ -518,10 +1387,99 @@ void register_ch_api(lua_State* L, ModManager* mgr, std::vector<ModToast>* toast
         {"toast", l_toast},
         {"grant_resources", l_grant_resources},
         {"set_menu_banner", l_set_menu_banner},
+        {"get_player_nation", l_get_player_nation},
+        {"get_selected_tile", l_get_selected_tile},
+        {"set_tile_owner", l_set_tile_owner},
+        {"set_tile_biome", l_set_tile_biome},
+        {"set_tile_deposit", l_set_tile_deposit},
+        {"get_tile_neighbors", l_get_tile_neighbors},
+        {"build_instant", l_build_instant},
+        {"clear_slot", l_clear_slot},
+        {"recompute_zones", l_recompute_zones},
+        {"detonate_nuke", l_detonate_nuke},
+        {"list_nations", l_list_nations},
+        {"set_nation_name", l_set_nation_name},
+        {"set_nation_color", l_set_nation_color},
+        {"set_resources", l_set_resources},
+        {"get_rules", l_get_rules},
+        {"set_rule", l_set_rule},
+        {"spawn_division", l_spawn_division},
+        {"list_divisions", l_list_divisions},
+        {"remove_division", l_remove_division},
+        {"spawn_ship", l_spawn_ship},
+        {"spawn_air", l_spawn_air},
+        {"register_unit_type", l_register_unit_type},
+        {"spawn_custom_unit", l_spawn_custom_unit},
+        {"move_custom_unit", l_move_custom_unit},
+        {"list_custom_units", l_list_custom_units},
+        {"remove_custom_unit", l_remove_custom_unit},
+        {"set_war", l_set_war},
+        {"set_ally", l_set_ally},
+        {"set_relation", l_set_relation},
         {nullptr, nullptr}
     };
     lua_newtable(L);
     luaL_setfuncs(L, kChFuncs, 0);
+
+    static const luaL_Reg kPlanetFuncs[] = {
+        {"create", l_planets_create},
+        {"list", l_planets_list},
+        {"active", l_planets_active},
+        {"switch_to", l_planets_switch_to},
+        {"launch_transit", l_planets_launch_transit},
+        {"list_transits", l_planets_list_transits},
+        {nullptr, nullptr}
+    };
+    lua_newtable(L);
+    luaL_setfuncs(L, kPlanetFuncs, 0);
+    lua_setfield(L, -2, "planets");
+
+    static const luaL_Reg kUiFuncs[] = {
+        {"create_panel", l_ui_create_panel},
+        {"set_visible", l_ui_set_visible},
+        {"is_visible", l_ui_is_visible},
+        {"toggle_panel", l_ui_toggle_panel},
+        {"clear_widgets", l_ui_clear_widgets},
+        {"add_label", l_ui_add_label},
+        {"add_button", l_ui_add_button},
+        {"add_input", l_ui_add_input},
+        {"add_log", l_ui_add_log},
+        {"clear_log", l_ui_clear_log},
+        {nullptr, nullptr}
+    };
+    lua_newtable(L);
+    luaL_setfuncs(L, kUiFuncs, 0);
+    lua_setfield(L, -2, "ui");
+
+    static const luaL_Reg kInputFuncs[] = {
+        {"bind_key", l_input_bind_key},
+        {nullptr, nullptr}
+    };
+    lua_newtable(L);
+    luaL_setfuncs(L, kInputFuncs, 0);
+    lua_setfield(L, -2, "input");
+
+    static const luaL_Reg kConsoleFuncs[] = {
+        {"register", l_console_register},
+        {"exec", l_console_exec},
+        {"list", l_console_list},
+        {"log", l_console_log},
+        {"history", l_console_history},
+        {nullptr, nullptr}
+    };
+    lua_newtable(L);
+    luaL_setfuncs(L, kConsoleFuncs, 0);
+    lua_setfield(L, -2, "console");
+
+    static const luaL_Reg kStorageFuncs[] = {
+        {"set", l_storage_set},
+        {"get", l_storage_get},
+        {nullptr, nullptr}
+    };
+    lua_newtable(L);
+    luaL_setfuncs(L, kStorageFuncs, 0);
+    lua_setfield(L, -2, "storage");
+
     lua_setglobal(L, "ch");
 }
 
@@ -611,7 +1569,7 @@ bool inspect_mod_directory(const std::string& dir_path, ModDescriptor& out_desc,
         }
         total_bytes += bytes.size();
         if (total_bytes > kMaxModTotalBytes) {
-            if (out_err) *out_err = "Mod exceeds total size limit (16 MB)";
+            if (out_err) *out_err = "Mod exceeds total size limit (32 MB)";
             return false;
         }
         if (rel == "mod.json") {
@@ -706,7 +1664,7 @@ bool unpack_and_install_mod_bundle(const std::string& mods_root,
         }
         total += f.bytes.size();
         if (total > kMaxModTotalBytes) {
-            if (out_err) *out_err = "Mod bundle exceeds 16 MB total size limit";
+            if (out_err) *out_err = "Mod bundle exceeds 32 MB total size limit";
             return false;
         }
         if (f.rel_path == "mod.json") {
@@ -806,9 +1764,13 @@ void ModManager::unload_all() {
     custom_buildings_ = {};
     custom_building_count_ = 0;
     vanilla_overrides_.clear();
+    all_unit_types_.clear();
     all_effects_.clear();
     all_sounds_.clear();
     all_planets_.clear();
+    panels_.clear();
+    key_bindings_.clear();
+    console_cmds_.clear();
     merged_ui_ = ModUiTheme{};
     merged_net_ = ModNetDefaults{};
     tick_accum_ = 0.0f;
@@ -871,6 +1833,8 @@ void ModManager::scan_and_load(const std::string& mods_dir,
                 ++custom_building_count_;
             }
         }
+        // Merge custom unit types
+        for (const auto& u : mod.unit_types) all_unit_types_.push_back(u);
         // Merge VFX
         for (const auto& fx : mod.effects) all_effects_.push_back(fx);
         // Merge sounds
@@ -943,6 +1907,7 @@ void ModManager::apply_to_game_state(GameState& st) const {
             dst.factory_cap = src.factory_cap;
             dst.wall_defense = src.wall_defense;
             dst.requires_coastal = src.requires_coastal;
+            dst.water_only = src.water_only;
             dst.miniature_color = src.miniature_color;
             dst.miniature_shape = src.miniature_shape;
         } else {
@@ -968,6 +1933,28 @@ void ModManager::apply_to_game_state(GameState& st) const {
         dst.factory_cap = ov.factory_cap;
         dst.wall_defense = ov.wall_defense;
         dst.requires_coastal = ov.requires_coastal;
+        dst.water_only = ov.water_only;
+    }
+
+    st.mod_unit_types.clear();
+    for (const auto& u : all_unit_types_) {
+        ModUnitTypeDef rt;
+        rt.id = u.id;
+        rt.name = u.name;
+        rt.short_code = u.short_code;
+        rt.domain = u.domain;
+        rt.metal_cost = u.metal_cost;
+        rt.energy_cost = u.energy_cost;
+        rt.max_hp = u.max_hp;
+        rt.speed = u.speed;
+        rt.attack = u.attack;
+        rt.attack_range = u.attack_range;
+        rt.altitude = u.altitude;
+        rt.can_travel_planets = u.can_travel_planets;
+        rt.color = u.color;
+        rt.shape = u.shape;
+        rt.mod_id = u.mod_id;
+        st.mod_unit_types.push_back(std::move(rt));
     }
 
     st.mod_vfx_defs.clear();
@@ -1104,6 +2091,125 @@ void ModManager::hook_on_nuke_detonate(GameState& st, TileId target, NationId at
     call_hook("on_nuke_detonate", st, 2, [target, attacker](lua_State* L) {
         lua_pushinteger(L, target);
         lua_pushinteger(L, attacker);
+    });
+}
+
+ModUiPanel* ModManager::find_panel(const std::string& id) {
+    for (auto& p : panels_) {
+        if (p.id == id) return &p;
+    }
+    return nullptr;
+}
+
+void ModManager::register_console_cap(const std::string& mod_id) {
+    for (auto& d : available_) if (d.id == mod_id) d.caps |= ModCap_Console;
+    for (auto& m : loaded_) if (m.desc.id == mod_id) m.desc.caps |= ModCap_Console;
+}
+
+bool ModManager::call_mod_func(const std::string& mod_id, const std::string& func_name, GameState& st,
+                               int nargs, const std::function<void(lua_State*)>& push_args) {
+    for (LuaVm* vm : vms_) {
+        if (!vm || !vm->L || vm->mod_id != mod_id) continue;
+        lua_State* L = vm->L;
+        lua_pushlightuserdata(L, &st);
+        lua_setfield(L, LUA_REGISTRYINDEX, "_ch_state");
+        if (func_name.rfind("__REG__:", 0) == 0) {
+            lua_getfield(L, LUA_REGISTRYINDEX, func_name.c_str() + 8);
+        } else {
+            lua_getglobal(L, func_name.c_str());
+        }
+        if (!lua_isfunction(L, -1)) {
+            lua_pop(L, 1);
+            return false;
+        }
+        if (push_args) push_args(L);
+        lua_sethook(L, &lua_instruction_limit_hook, LUA_MASKCOUNT, kLuaMaxInstructionsPerHook);
+        if (lua_pcall(L, nargs, 0, 0) != LUA_OK) {
+            const char* msg = lua_tostring(L, -1);
+            errors_.push_back(vm->mod_id + " " + func_name + ": " + (msg ? msg : "error"));
+            lua_pop(L, 1);
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool ModManager::dispatch_key(GameState& st, const std::string& key_name) {
+    std::string low = to_lower(key_name);
+    bool handled = false;
+    for (auto& p : panels_) {
+        if (!p.hotkey.empty() && to_lower(p.hotkey) == low) {
+            p.visible = !p.visible;
+            handled = true;
+        }
+    }
+    for (const auto& kb : key_bindings_) {
+        if (kb.key_name == low) {
+            call_mod_func(kb.mod_id, kb.callback, st, 0);
+            handled = true;
+        }
+    }
+    return handled;
+}
+
+bool ModManager::dispatch_ui_button(GameState& st, const std::string& panel_id, const std::string& widget_id) {
+    auto* p = find_panel(panel_id);
+    if (!p) return false;
+    for (const auto& w : p->widgets) {
+        if (w.id == widget_id && w.kind == ModWidgetKind::Button) {
+            return call_mod_func(p->mod_id, w.callback, st, 0);
+        }
+    }
+    return false;
+}
+
+bool ModManager::dispatch_ui_submit(GameState& st, const std::string& panel_id,
+                                    const std::string& widget_id, const std::string& value) {
+    auto* p = find_panel(panel_id);
+    if (!p) return false;
+    for (const auto& w : p->widgets) {
+        if (w.id == widget_id && w.kind == ModWidgetKind::Input) {
+            return call_mod_func(p->mod_id, w.callback, st, 1, [&value](lua_State* L) {
+                lua_pushstring(L, value.c_str());
+            });
+        }
+    }
+    return false;
+}
+
+bool ModManager::exec_console_line(GameState& st, const std::string& line) {
+    size_t start = line.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos) return false;
+    std::string trimmed = line.substr(start);
+    size_t sp = trimmed.find_first_of(" \t");
+    std::string cmd = to_lower(sp == std::string::npos ? trimmed : trimmed.substr(0, sp));
+    std::string args = (sp == std::string::npos) ? "" : trimmed.substr(sp + 1);
+    size_t astart = args.find_first_not_of(" \t");
+    if (astart != std::string::npos) args = args.substr(astart);
+    else args.clear();
+
+    for (const auto& c : console_cmds_) {
+        if (c.name == cmd) {
+            return call_mod_func(c.mod_id, c.callback, st, 1, [&args](lua_State* L) {
+                lua_pushstring(L, args.c_str());
+            });
+        }
+    }
+    return false;
+}
+
+void ModManager::hook_on_planet_arrival(GameState& st, const InterplanetaryTransit& tr) {
+    if (vms_.empty()) return;
+    call_hook("on_planet_arrival", st, 1, [&tr](lua_State* L) {
+        lua_newtable(L);
+        lua_pushinteger(L, tr.id); lua_setfield(L, -2, "id");
+        lua_pushstring(L, tr.from_planet.c_str()); lua_setfield(L, -2, "from");
+        lua_pushstring(L, tr.to_planet.c_str()); lua_setfield(L, -2, "to");
+        lua_pushinteger(L, tr.owner); lua_setfield(L, -2, "owner");
+        lua_pushstring(L, tr.label.c_str()); lua_setfield(L, -2, "label");
+        lua_pushnumber(L, tr.light_count); lua_setfield(L, -2, "light");
+        lua_pushnumber(L, tr.heavy_count); lua_setfield(L, -2, "heavy");
     });
 }
 

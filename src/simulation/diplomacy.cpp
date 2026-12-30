@@ -1,10 +1,12 @@
 #include "simulation/diplomacy.hpp"
 #include "simulation/game_state.hpp"
 #include "simulation/logistics.hpp"
+#include "simulation/pathfinding.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <queue>
 
 namespace ch {
 
@@ -19,27 +21,6 @@ float nation_power(const GameState& state, NationId id) {
     const Nation* n = state.find_nation(id);
     if (!n) return 1.0f;
     return std::max(1.0f, n->tile_count * 4.0f + n->total_light * 1.0f + n->total_heavy * 2.5f + n->total_metal_rate * 2.0f);
-}
-
-void transfer_resources(GameState& state, NationId from, NationId to, float metal, float energy) {
-    if (!std::isfinite(metal)) metal = 0.0f;
-    if (!std::isfinite(energy)) energy = 0.0f;
-    if (metal <= 0.0f && energy <= 0.0f) return;
-    SupplyZone* src_z = state.richest_zone(from);
-    SupplyZone* dst_z = state.richest_zone(to);
-    if (!src_z || !dst_z) return;
-    if (metal > 0.0f) {
-        float amt = std::min(src_z->metal, metal);
-        src_z->metal -= amt;
-        dst_z->metal += amt;
-    }
-    if (energy > 0.0f) {
-        float amt = std::min(src_z->energy, energy);
-        float room = std::max(0.0f, dst_z->energy_cap - dst_z->energy);
-        float xfer = std::min(amt, room);
-        src_z->energy -= xfer;
-        dst_z->energy += xfer;
-    }
 }
 
 int count_shared_border_edges(const GameState& state, NationId a, NationId b, int* out_border_divs = nullptr) {
@@ -88,8 +69,10 @@ int count_shared_border_edges(const GameState& state, NationId a, NationId b, in
 void DiplomacyState::init_for_nations(const std::vector<Nation>& nations) {
     pairs.clear();
     proposals.clear();
+    obligations.clear();
     recent_events.clear();
     next_proposal_id = 1;
+    next_obligation_id = 1;
     for (size_t i = 0; i < nations.size(); ++i) {
         for (size_t j = i + 1; j < nations.size(); ++j) {
             DiploPair dp;
@@ -515,6 +498,7 @@ int transfer_territory_tiles(GameState& state, NationId giver, NationId receiver
         for (auto& sl : t.slots) {
             sl.queue_count = 0;
             sl.prod_timer = 0.0f;
+            sl.auto_produce = false;
         }
     }
 
@@ -823,8 +807,7 @@ AiEvalResult DiplomacyState::evaluate_ai_proposal(GameState& state, const DiploP
 
         case ProposalType::UltimatumTribute: {
             adjust_relation(p.from, p.to, -22.0f);
-            const auto* z = state.richest_zone(p.to);
-            if (ratio >= 1.45f && z && z->metal >= p.metal * 0.8f) {
+            if (ratio >= 1.45f) {
                 apply_accepted_proposal(state, p);
                 return AiEvalResult::Accept;
             }
@@ -1002,13 +985,26 @@ bool DiplomacyState::apply_accepted_proposal(GameState& state, const DiploPropos
             return true;
         }
 
-        case ProposalType::PeaceTreaty:
+        case ProposalType::PeaceTreaty: {
+            bool ok = make_peace(state, p.from, p.to, 120.0f);
             if (p.metal > 0.0f || p.energy > 0.0f) {
-                // If counter-offer from AI, accepter (p.to) pays the tribute demanded by p.from
-                if (p.is_counter) transfer_resources(state, p.to, p.from, p.metal, p.energy);
-                else transfer_resources(state, p.from, p.to, p.metal, p.energy);
+                NationId payer = p.is_counter ? p.to : p.from;
+                NationId payee = p.is_counter ? p.from : p.to;
+                TileId st_t = kInvalidTile, dt_t = kInvalidTile;
+                TransferChannel ch = find_resource_transfer_channel(state, payer, payee, &st_t, &dt_t);
+                SupplyZone* sz = (st_t >= 0 && state.tiles[static_cast<size_t>(st_t)].biome != Biome::Water)
+                    ? state.find_zone(state.tiles[static_cast<size_t>(st_t)].zone_id)
+                    : state.richest_zone(payer);
+                if (!sz) sz = state.richest_zone(payer);
+                bool has_funds = sz && sz->metal + 0.01f >= p.metal && sz->energy + 0.01f >= p.energy;
+                if (ch != TransferChannel::None && has_funds) {
+                    execute_diplomatic_transfer(state, payer, payee, p.metal, p.energy);
+                } else {
+                    add_obligation(state, payer, payee, p.metal, p.energy, 180.0f, false);
+                }
             }
-            return make_peace(state, p.from, p.to, 120.0f);
+            return ok;
+        }
 
         case ProposalType::Alliance:
             return set_alliance(state, p.from, p.to, true);
@@ -1018,10 +1014,29 @@ bool DiplomacyState::apply_accepted_proposal(GameState& state, const DiploPropos
             return declare_war(state, p.to, p.third_nation);
 
         case ProposalType::UltimatumTribute: {
-            transfer_resources(state, p.to, p.from, p.metal, p.energy);
-            std::string msg = nation_name_safe(state, p.to) + " уступила дань " + nation_name_safe(state, p.from);
-            push_event(msg);
-            state.push_history(HistoryCategory::Diplomacy, p.from, msg);
+            TileId st_t = kInvalidTile, dt_t = kInvalidTile;
+            TransferChannel ch = find_resource_transfer_channel(state, p.to, p.from, &st_t, &dt_t);
+            SupplyZone* sz = (st_t >= 0 && state.tiles[static_cast<size_t>(st_t)].biome != Biome::Water)
+                ? state.find_zone(state.tiles[static_cast<size_t>(st_t)].zone_id)
+                : state.richest_zone(p.to);
+            if (!sz) sz = state.richest_zone(p.to);
+            bool has_funds = sz && sz->metal + 0.01f >= p.metal && sz->energy + 0.01f >= p.energy;
+            if (ch != TransferChannel::None && has_funds) {
+                execute_diplomatic_transfer(state, p.to, p.from, p.metal, p.energy);
+                dp->nap_timer = std::max(dp->nap_timer, 60.0f);
+                std::string msg = nation_name_safe(state, p.to) + tr(" paid ultimatum tribute to ", " выплатила дань по ультиматуму ") +
+                                  nation_name_safe(state, p.from) + " (" + transfer_channel_name(ch) + ")";
+                push_event(msg);
+                state.push_history(HistoryCategory::Diplomacy, p.from, msg);
+            } else {
+                add_obligation(state, p.to, p.from, p.metal, p.energy, 180.0f, true);
+                dp->nap_timer = std::max(dp->nap_timer, 15.0f);
+                std::string msg = nation_name_safe(state, p.to) +
+                                  tr(" accepted ultimatum deadline (180s) to deliver to ", " приняла ультиматум (180с на доставку) для ") +
+                                  nation_name_safe(state, p.from);
+                push_event(msg);
+                state.push_history(HistoryCategory::Diplomacy, p.from, msg);
+            }
             return true;
         }
 
@@ -1158,6 +1173,249 @@ void DiplomacyState::tick(GameState& state, float dt) {
     for (auto [att, def] : expired_ultimatums) {
         declare_war(state, att, def);
     }
+
+    // Tick active resource delivery obligations (auto-fulfill once channel + funds exist, else breach!)
+    std::vector<ResourceObligation> breached;
+    for (size_t i = 0; i < obligations.size(); ) {
+        auto& ob = obligations[i];
+        const Nation* nf = state.find_nation(ob.from);
+        const Nation* nt = state.find_nation(ob.to);
+        if (!nf || !nt || !nf->alive || !nt->alive || are_at_war(ob.from, ob.to)) {
+            obligations.erase(obligations.begin() + static_cast<ptrdiff_t>(i));
+            continue;
+        }
+        ob.time_remaining = std::max(0.0f, ob.time_remaining - dt);
+
+        TileId st_t = kInvalidTile, dt_t = kInvalidTile;
+        TransferChannel ch = find_resource_transfer_channel(state, ob.from, ob.to, &st_t, &dt_t);
+        SupplyZone* sz = (st_t >= 0 && state.tiles[static_cast<size_t>(st_t)].biome != Biome::Water)
+            ? state.find_zone(state.tiles[static_cast<size_t>(st_t)].zone_id)
+            : state.richest_zone(ob.from);
+        if (!sz) sz = state.richest_zone(ob.from);
+        bool has_funds = sz && sz->metal + 0.01f >= ob.metal && sz->energy + 0.01f >= ob.energy;
+
+        if (ch != TransferChannel::None && has_funds) {
+            float m_sent = 0.0f, e_sent = 0.0f;
+            execute_diplomatic_transfer(state, ob.from, ob.to, ob.metal, ob.energy, &ch, &m_sent, &e_sent);
+            if (ob.from_ultimatum) {
+                if (auto* dp = get_pair(ob.from, ob.to)) dp->nap_timer = std::max(dp->nap_timer, 60.0f);
+            }
+            char msg[192];
+            std::snprintf(msg, sizeof(msg), tr("%s delivered %.0fM %.0fE to %s (%s)", "%s доставила %.0fМ %.0fЭ -> %s (%s)"),
+                          nf->name.c_str(), m_sent, e_sent, nt->name.c_str(), transfer_channel_name(ch));
+            push_event(msg);
+            state.push_history(HistoryCategory::Diplomacy, ob.from, msg);
+            obligations.erase(obligations.begin() + static_cast<ptrdiff_t>(i));
+            continue;
+        }
+        if (ob.time_remaining <= 0.0f) {
+            breached.push_back(ob);
+            obligations.erase(obligations.begin() + static_cast<ptrdiff_t>(i));
+            continue;
+        }
+        ++i;
+    }
+    for (const auto& ob : breached) {
+        if (auto* dp = get_pair(ob.from, ob.to)) {
+            dp->nap_timer = 0.0f;
+            dp->grievance = clamp_val(dp->grievance - 30.0f, -100.0f, 0.0f);
+        }
+        adjust_relation(ob.from, ob.to, -30.0f);
+        std::string msg = nation_name_safe(state, ob.from) +
+                          tr(" missed delivery deadline to ", " сорвала срок доставки для ") +
+                          nation_name_safe(state, ob.to) + "!";
+        push_event(msg);
+        state.push_history(HistoryCategory::Diplomacy, ob.to, msg);
+        if (ob.from_ultimatum) {
+            declare_war(state, ob.to, ob.from);
+        }
+    }
+}
+
+uint32_t DiplomacyState::add_obligation(GameState& state, NationId from, NationId to,
+                                        float metal, float energy, float deadline_sec, bool from_ultimatum) {
+    if (from == to || from == kNeutralNation || to == kNeutralNation) return 0;
+    float dur = clamp_val(deadline_sec, 10.0f, 900.0f);
+    for (auto& existing : obligations) {
+        if (existing.from == from && existing.to == to && existing.from_ultimatum == from_ultimatum) {
+            existing.metal = std::max(0.0f, metal);
+            existing.energy = std::max(0.0f, energy);
+            existing.total_time = dur;
+            existing.time_remaining = dur;
+            return existing.id;
+        }
+    }
+    if (obligations.size() >= 64) return 0;
+    ResourceObligation ob;
+    ob.id = next_obligation_id++;
+    ob.from = from;
+    ob.to = to;
+    ob.metal = std::max(0.0f, metal);
+    ob.energy = std::max(0.0f, energy);
+    ob.total_time = dur;
+    ob.time_remaining = dur;
+    ob.from_ultimatum = from_ultimatum;
+    char lb[160];
+    std::snprintf(lb, sizeof(lb), from_ultimatum
+                  ? tr("Ultimatum: %.0fM %.0fE to %s", "Ультиматум: %.0fМ %.0fЭ -> %s")
+                  : tr("Indemnity: %.0fM %.0fE to %s", "Выплата: %.0fМ %.0fЭ -> %s"),
+                  ob.metal, ob.energy, nation_name_safe(state, to).c_str());
+    ob.label = lb;
+    obligations.push_back(std::move(ob));
+    return obligations.back().id;
+}
+
+const char* transfer_channel_name(TransferChannel ch) {
+    switch (ch) {
+        case TransferChannel::LandConnected: return tr("Land Border", "Сухопутная связь");
+        case TransferChannel::CargoAir:      return tr("Cargo Plane", "Груз. авиация");
+        case TransferChannel::CargoSea:      return tr("Cargo Ship", "Груз. флот");
+        default:                             return tr("None", "Нет канала");
+    }
+}
+
+TransferChannel find_resource_transfer_channel(const GameState& state, NationId from, NationId to,
+                                               TileId* out_src_tile, TileId* out_dst_tile) {
+    if (from == to || from == kNeutralNation || to == kNeutralNation) return TransferChannel::None;
+    const auto n_tiles = static_cast<TileId>(state.tiles.size());
+    if (n_tiles <= 0) return TransferChannel::None;
+
+    // 1. Land connection (through own tiles, destination tiles, or nations allowing transit access)
+    std::vector<uint8_t> visited(static_cast<size_t>(n_tiles), 0);
+    std::vector<TileId> origin_tile(static_cast<size_t>(n_tiles), kInvalidTile);
+    std::queue<TileId> q;
+    for (const auto& t : state.tiles) {
+        if (t.biome != Biome::Water && t.owner == from) {
+            visited[static_cast<size_t>(t.id)] = 1;
+            origin_tile[static_cast<size_t>(t.id)] = t.id;
+            q.push(t.id);
+        }
+    }
+    while (!q.empty()) {
+        TileId cur = q.front();
+        q.pop();
+        for (TileId nb : state.tiles[static_cast<size_t>(cur)].neighbors) {
+            if (nb < 0 || nb >= n_tiles || visited[static_cast<size_t>(nb)]) continue;
+            const auto& nt = state.tiles[static_cast<size_t>(nb)];
+            if (nt.biome == Biome::Water || nt.owner == kNeutralNation) continue;
+            if (nt.owner == to) {
+                if (out_src_tile) *out_src_tile = origin_tile[static_cast<size_t>(cur)];
+                if (out_dst_tile) *out_dst_tile = nb;
+                return TransferChannel::LandConnected;
+            }
+            if (nt.owner == from || state.diplomacy.can_enter_territory(from, nt.owner)) {
+                visited[static_cast<size_t>(nb)] = 1;
+                origin_tile[static_cast<size_t>(nb)] = origin_tile[static_cast<size_t>(cur)];
+                q.push(nb);
+            }
+        }
+    }
+
+    // 2. Cargo Plane homed at an operational Airport of `from`
+    TileId to_land = kInvalidTile;
+    if (const auto* tn = state.find_nation(to)) {
+        if (tn->capital_tile >= 0 && tn->capital_tile < n_tiles &&
+            state.tiles[static_cast<size_t>(tn->capital_tile)].owner == to &&
+            state.tiles[static_cast<size_t>(tn->capital_tile)].biome != Biome::Water) {
+            to_land = tn->capital_tile;
+        }
+    }
+    if (to_land == kInvalidTile) {
+        for (const auto& t : state.tiles) {
+            if (t.biome != Biome::Water && t.owner == to) { to_land = t.id; break; }
+        }
+    }
+    if (to_land != kInvalidTile) {
+        for (const auto& a : state.air_units) {
+            if (a.owner != from || a.type != AirUnitType::CargoPlane || a.state == AirState::Destroyed) continue;
+            if (a.home_tile >= 0 && a.home_tile < n_tiles &&
+                state.tiles[static_cast<size_t>(a.home_tile)].owner == from &&
+                state.tiles[static_cast<size_t>(a.home_tile)].has_operational(BuildingType::Airport)) {
+                if (out_src_tile) *out_src_tile = a.home_tile;
+                if (out_dst_tile) *out_dst_tile = to_land;
+                return TransferChannel::CargoAir;
+            }
+        }
+    }
+
+    // 3. Cargo Ship on Water reachable to any coastal Water hex adjacent to `to`
+    std::vector<std::pair<TileId, TileId>> target_coasts; // (water_tile, land_tile)
+    for (const auto& t : state.tiles) {
+        if (t.biome == Biome::Water || t.owner != to || !t.is_coastal) continue;
+        for (TileId nb : t.neighbors) {
+            if (nb >= 0 && nb < n_tiles && state.tiles[static_cast<size_t>(nb)].biome == Biome::Water) {
+                target_coasts.emplace_back(nb, t.id);
+                break;
+            }
+        }
+    }
+    if (!target_coasts.empty()) {
+        for (const auto& sh : state.naval_units) {
+            if (sh.owner != from || sh.type != NavalUnitType::CargoShip || sh.hp <= 0.0f) continue;
+            if (sh.current_tile < 0 || sh.current_tile >= n_tiles ||
+                state.tiles[static_cast<size_t>(sh.current_tile)].biome != Biome::Water) continue;
+            for (const auto& [wt, lt] : target_coasts) {
+                if (sh.current_tile == wt || !find_naval_path(state, sh.current_tile, wt).empty()) {
+                    if (out_src_tile) *out_src_tile = sh.current_tile;
+                    if (out_dst_tile) *out_dst_tile = lt;
+                    return TransferChannel::CargoSea;
+                }
+            }
+        }
+    }
+    return TransferChannel::None;
+}
+
+bool execute_diplomatic_transfer(GameState& state, NationId from, NationId to,
+                                 float metal, float energy,
+                                 TransferChannel* out_ch,
+                                 float* out_m_sent, float* out_e_sent) {
+    if (!std::isfinite(metal)) metal = 0.0f;
+    if (!std::isfinite(energy)) energy = 0.0f;
+    if (metal <= 0.0f && energy <= 0.0f) return false;
+    TileId src_t = kInvalidTile, dst_t = kInvalidTile;
+    TransferChannel ch = find_resource_transfer_channel(state, from, to, &src_t, &dst_t);
+    if (ch == TransferChannel::None) return false;
+    if (out_ch) *out_ch = ch;
+
+    SupplyZone* src_z = (src_t >= 0 && state.tiles[static_cast<size_t>(src_t)].biome != Biome::Water)
+        ? state.find_zone(state.tiles[static_cast<size_t>(src_t)].zone_id)
+        : state.find_adjacent_owned_zone(src_t, from);
+    if (!src_z) src_z = state.richest_zone(from);
+    SupplyZone* dst_z = (dst_t >= 0 && state.tiles[static_cast<size_t>(dst_t)].biome != Biome::Water)
+        ? state.find_zone(state.tiles[static_cast<size_t>(dst_t)].zone_id)
+        : state.richest_zone(to);
+    if (!dst_z) dst_z = state.richest_zone(to);
+    if (!src_z || !dst_z) return false;
+
+    float m_sent = 0.0f, e_sent = 0.0f;
+    if (metal > 0.0f) {
+        float m_room = std::max(dst_z->metal, dst_z->metal_cap) - dst_z->metal;
+        m_sent = clamp_val(metal, 0.0f, std::min(src_z->metal, std::max(0.0f, m_room)));
+        if (m_sent <= 0.01f && src_z->metal > 0.01f) {
+            m_sent = std::min(src_z->metal, metal); // Allow tribute even if receiver depot full
+        }
+        src_z->metal -= m_sent;
+        dst_z->metal += m_sent;
+    }
+    if (energy > 0.0f) {
+        float e_room = std::max(0.0f, dst_z->energy_cap - dst_z->energy);
+        e_sent = clamp_val(energy, 0.0f, std::min(src_z->energy, e_room));
+        src_z->energy -= e_sent;
+        dst_z->energy += e_sent;
+    }
+    if (m_sent < 0.01f && e_sent < 0.01f) return false;
+
+    if (out_m_sent) *out_m_sent = m_sent;
+    if (out_e_sent) *out_e_sent = e_sent;
+    if ((ch == TransferChannel::CargoAir || ch == TransferChannel::CargoSea) &&
+        src_t >= 0 && dst_t >= 0) {
+        Color4 vc = (ch == TransferChannel::CargoAir) ? Color4::from_hex(0x0284C7) : Color4::from_hex(0x059669);
+        state.push_vfx(VfxType::SupplyDrop,
+                       state.tiles[static_cast<size_t>(src_t)].center,
+                       state.tiles[static_cast<size_t>(dst_t)].center, vc, 1.3f);
+    }
+    return true;
 }
 
 void DiplomacyState::write_to(ByteWriter& w) const {

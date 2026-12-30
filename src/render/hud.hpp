@@ -100,6 +100,18 @@ struct HudAction {
     bool cycle_peer_nation = false;
     uint32_t target_peer_id = 0;
     bool select_tile_divisions = false;
+    bool select_single_division = false;
+    DivisionId select_single_div_id = 0;
+    bool select_div_additive = false;
+    bool merge_tile_divisions = false;
+    TileId merge_tile_id = kInvalidTile;
+    bool switch_planet = false;
+    std::string switch_planet_id;
+    bool mod_ui_button = false;
+    std::string mod_panel_id;
+    std::string mod_widget_id;
+    bool mod_ui_submit = false;
+    std::string mod_input_value;
 
     bool toggle_stats = false;
     bool toggle_diplomacy = false;
@@ -208,6 +220,12 @@ struct HudState {
     bool inspect_tile_override = false;
     std::vector<DivisionId> selected_divisions;
     std::vector<NavalUnitId> selected_ships;
+    TileId expanded_div_menu_tile = kInvalidTile;
+    int expanded_div_menu_scroll = 0;
+    Vec2 expanded_div_menu_anchor_px{640.0f, 360.0f};
+    std::string focused_mod_panel_id;
+    std::string focused_mod_widget_id;
+    std::vector<mods::ModUiPanel>* mod_panels = nullptr;
 
     TargetingMode targeting = TargetingMode::None;
     NationId territory_target_nation = 0;
@@ -233,7 +251,8 @@ struct HudState {
     bool is_any_text_editing() const {
         return editing_name || editing_ip || editing_save_name || editing_saves_dir ||
                editing_seed || editing_room_name || editing_host_port ||
-               editing_host_password || editing_join_password;
+               editing_host_password || editing_join_password ||
+               !focused_mod_panel_id.empty();
     }
 };
 
@@ -305,6 +324,18 @@ private:
 
     void draw_tooltip(const HudState& hud, UiGlassRenderer& ui, FontRenderer& font,
                       float view_w, float view_h);
+
+    void draw_expanded_div_menu(const GameState& state, HudState& hud,
+                                UiGlassRenderer& ui, FontRenderer& font,
+                                float view_w, float view_h, Vec2 mouse, bool clicked, HudAction& act);
+
+    void draw_planet_switcher(const GameState& state, HudState& hud,
+                              UiGlassRenderer& ui, FontRenderer& font,
+                              float view_w, Vec2 mouse, bool clicked, HudAction& act);
+
+    void draw_mod_panels(const GameState& state, HudState& hud,
+                         UiGlassRenderer& ui, FontRenderer& font,
+                         float view_w, float view_h, Vec2 mouse, bool clicked, bool lmb_held, HudAction& act);
 };
 
 } // namespace ch

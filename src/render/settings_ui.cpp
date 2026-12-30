@@ -185,50 +185,103 @@ bool SettingsUiRenderer::draw_settings_modal(AppSettings& settings, SettingsUiSt
         const auto& errs = mod_mgr.errors();
 
         char hdr[128];
-        std::snprintf(hdr, sizeof(hdr), tr("Found: %zu | Loaded: %zu | Sandbox: Lua 5.4 (8 MB / 200k ops)",
-                                           "Найдено: %zu | Активно: %zu | Песочница: Lua 5.4 (8 МБ / 200k ops)"),
+        std::snprintf(hdr, sizeof(hdr), tr("Found: %zu | Loaded: %zu | Lua 5.4 (16 MB / 500k ops)",
+                                           "Найдено: %zu | Активно: %zu | Lua 5.4 (16 МБ / 500k ops)"),
                       avail.size(), mod_mgr.loaded_mods().size());
-        font.draw_text(hdr, cx, cy + 4.0f, 12, sub);
-        if (ui.draw_button(font, {cx + cw - 165.0f, cy - 2.0f, 165.0f, 26.0f},
-                           tr("Rescan & Reload Mods", "Пересканировать моды"),
+        font.draw_text(hdr, cx, cy + 4.0f, 11, sub);
+        if (ui.draw_button(font, {cx + cw - 128.0f, cy - 2.0f, 128.0f, 24.0f},
+                           tr("Hot Reload", "Обновить"),
                            mouse, clicked, false, true, Color4::from_hex(0x2563EB), 11)) {
             act.reload_mods = true;
             consumed = true;
         }
-        cy += 34.0f;
+        cy += 28.0f;
+
+        // One-click install bar + quick starter mod generators + open folder
+        bool iclk = false;
+        TextInputSpec ispec;
+        ispec.max_bytes = 240;
+        ispec.placeholder = tr("Path to .zip / .collexmod / mod folder (or drag & drop)",
+                               "Путь к .zip / .collexmod / папке мода (или перетащите файл)");
+        draw_settings_input(ui, font, {cx, cy, cw - 124.0f, 26.0f}, st.install_mod_path_buf, st.editing_field == 5, mouse, clicked, lmb_held, ispec, iclk);
+        if (iclk) { st.editing_field = 5; consumed = true; }
+        if (ui.draw_button(font, {cx + cw - 118.0f, cy, 118.0f, 26.0f},
+                           tr("Install", "Установить"), mouse, clicked, false,
+                           !st.install_mod_path_buf.empty(), Color4::from_hex(0x059669), 11)) {
+            act.install_mod = true;
+            act.install_mod_path = st.install_mod_path_buf;
+            consumed = true;
+        }
+        cy += 31.0f;
+
+        float qbw = (cw - 12.0f) / 3.0f;
+        if (ui.draw_button(font, {cx, cy, qbw, 24.0f}, tr("Open Mods Folder", "Открыть папку модов"),
+                           mouse, clicked, false, true, Color4::from_hex(0x475569), 10)) {
+            act.open_mods_folder = true;
+            consumed = true;
+        }
+        if (ui.draw_button(font, {cx + qbw + 6.0f, cy, qbw, 24.0f}, tr("+ Console Mod", "+ Мод-консоль"),
+                           mouse, clicked, false, true, Color4::from_hex(0x0284C7), 10)) {
+            act.create_console_mod = true;
+            consumed = true;
+        }
+        if (ui.draw_button(font, {cx + (qbw + 6.0f) * 2.0f, cy, qbw, 24.0f}, tr("+ Space Mod", "+ Мод космоса"),
+                           mouse, clicked, false, true, Color4::from_hex(0x0284C7), 10)) {
+            act.create_space_mod = true;
+            consumed = true;
+        }
+        cy += 30.0f;
 
         if (avail.empty()) {
             ui.draw_solid_rect({cx, cy, cw, 92.0f}, 8.0f, Color4{0.93f, 0.96f, 0.99f, 0.85f}, Color4{0.12f, 0.16f, 0.22f, 0.12f});
-            font.draw_text(tr("No mods found in mods directory", "В папке модов пока нет модов"), cx + 16.0f, cy + 18.0f, 14, ink, true);
-            font.draw_text(settings.mods_dir, cx + 16.0f, cy + 42.0f, 11, sub);
-            font.draw_text(tr("Place each mod inside its own subfolder containing mod.json.", "Поместите каждый мод в подпапку с файлом mod.json."), cx + 16.0f, cy + 62.0f, 11, sub);
+            font.draw_text(tr("No mods installed yet", "Моды ещё не установлены"), cx + 16.0f, cy + 16.0f, 14, ink, true);
+            font.draw_text(settings.mods_dir, cx + 16.0f, cy + 39.0f, 11, sub);
+            font.draw_text(tr("Drag & drop a .zip/.collexmod or folder onto this window, or try a starter mod above.",
+                              "Перетащите .zip/.collexmod или папку в окно игры, либо создайте готовый пример выше."),
+                           cx + 16.0f, cy + 60.0f, 11, sub);
             cy += 104.0f;
         } else {
-            int max_show = 4;
+            int max_show = 3;
             int max_scroll = std::max(0, static_cast<int>(avail.size()) - max_show);
             st.mods_scroll = std::clamp(st.mods_scroll, 0, max_scroll);
             for (int i = st.mods_scroll; i < static_cast<int>(avail.size()) && i < st.mods_scroll + max_show; ++i) {
                 const auto& m = avail[static_cast<size_t>(i)];
                 bool en = settings.is_mod_enabled(m.id);
-                Rect card{cx, cy, cw, 64.0f};
+                Rect card{cx, cy, cw, 62.0f};
                 ui.draw_solid_rect(card, 8.0f, en ? Color4::from_hex(0xEFF6FF, 0.95f) : Color4{0.95f, 0.96f, 0.98f, 0.82f},
                                    en ? Color4::from_hex(0x3B82F6, 0.7f) : Color4{0.12f, 0.16f, 0.22f, 0.14f});
-                font.draw_text(m.name + " v" + m.version, card.x + 12.0f, card.y + 8.0f, 13, ink, true);
+                font.draw_text(m.name + " v" + m.version, card.x + 12.0f, card.y + 7.0f, 13, ink, true);
                 std::string meta = "by " + m.author + " | " + mods::mod_caps_badges(m.caps) +
                                    " | " + std::to_string(std::max<uint32_t>(1, m.total_bytes / 1024)) + " KB";
-                font.draw_text(meta, card.x + 12.0f, card.y + 27.0f, 11, sub);
+                font.draw_text(meta, card.x + 12.0f, card.y + 26.0f, 10, sub);
                 std::string sha_short = "SHA256: " + m.sha256.substr(0, 16) + "...";
-                font.draw_text(sha_short, card.x + 12.0f, card.y + 44.0f, 10, Color4::from_hex(0x94A3B8));
+                font.draw_text(sha_short, card.x + 12.0f, card.y + 42.0f, 10, Color4::from_hex(0x94A3B8));
 
-                if (ui.draw_button(font, {card.x + card.w - 114.0f, card.y + 17.0f, 100.0f, 30.0f},
+                bool armed = (st.uninstall_confirm_id == m.id && st.uninstall_confirm_timer > 0.0f);
+                if (ui.draw_button(font, {card.x + card.w - 196.0f, card.y + 16.0f, 82.0f, 28.0f},
+                                   armed ? tr("Confirm?", "Точно?") : tr("Remove", "Удалить"),
+                                   mouse, clicked, armed, true, Color4::from_hex(0xDC2626), 11)) {
+                    if (armed) {
+                        act.uninstall_mod = true;
+                        act.uninstall_mod_id = m.id;
+                        st.uninstall_confirm_id.clear();
+                        st.uninstall_confirm_timer = 0.0f;
+                    } else {
+                        st.uninstall_confirm_id = m.id;
+                        st.uninstall_confirm_timer = 3.5f;
+                    }
+                    consumed = true;
+                }
+
+                if (ui.draw_button(font, {card.x + card.w - 106.0f, card.y + 16.0f, 94.0f, 28.0f},
                                    en ? tr("Enabled", "Включён") : tr("Enable", "Включить"),
-                                   mouse, clicked, en, true, en ? Color4::from_hex(0x10B981) : Color4::from_hex(0x64748B), 12)) {
+                                   mouse, clicked, en, true, en ? Color4::from_hex(0x10B981) : Color4::from_hex(0x64748B), 11)) {
                     act.toggle_mod = true;
                     act.toggle_mod_id = m.id;
                     act.mod_new_enabled = !en;
                     consumed = true;
                 }
-                cy += 70.0f;
+                cy += 68.0f;
             }
             if (max_scroll > 0) {
                 if (ui.draw_button(font, {cx, cy, 70.0f, 22.0f}, tr("Prev", "Назад"), mouse, clicked, false, st.mods_scroll > 0, Color4::from_hex(0x64748B), 11)) {
@@ -335,6 +388,49 @@ bool SettingsUiRenderer::draw_mod_warning_modal(const std::vector<mods::ModDescr
                        downloading ? tr("Downloading...", "Загрузка...") : tr("Download & Install", "Скачать и установить"),
                        mouse, clicked, !downloading, !downloading, Color4::from_hex(0xD97706), 13)) {
         act.approve_host_mods = true;
+        consumed = true;
+    }
+    return consumed;
+}
+
+bool SettingsUiRenderer::draw_drop_install_modal(const mods::ModDescriptor& pending_desc,
+                                                 const std::string& source_path,
+                                                 UiGlassRenderer& ui, FontRenderer& font,
+                                                 float view_w, float view_h, Vec2 mouse, bool clicked,
+                                                 std::vector<Rect>& blocked_rects, SettingsUiAction& act) {
+    bool consumed = false;
+    ui.draw_solid_rect({0, 0, view_w, view_h}, 0.0f, {0.06f, 0.09f, 0.14f, 0.44f});
+    float mw = std::min(580.0f, view_w - 40.0f);
+    float mh = 260.0f;
+    Rect modal{(view_w - mw) * 0.5f, (view_h - mh) * 0.5f, mw, mh};
+    blocked_rects.push_back(modal);
+    if (clicked && modal.contains(mouse)) consumed = true;
+
+    ui.draw_glass_panel(modal, 16.0f, {0.98f, 0.99f, 1.0f, 0.96f}, Color4::from_hex(0x2563EB, 0.78f), 0.30f);
+    font.draw_text(tr("Install Mod Package", "Установка пакета мода"), modal.x + 22.0f, modal.y + 18.0f, 17, Color4::from_hex(0x0F172A), true);
+    font.draw_text(pending_desc.name + " (" + pending_desc.id + ") v" + pending_desc.version,
+                   modal.x + 22.0f, modal.y + 54.0f, 14, Color4::from_hex(0x1E293B), true);
+    font.draw_text("by " + pending_desc.author + " | " + mods::mod_caps_badges(pending_desc.caps) +
+                   " | " + std::to_string(std::max<uint32_t>(1, pending_desc.total_bytes / 1024)) + " KB",
+                   modal.x + 22.0f, modal.y + 78.0f, 11, Color4::from_hex(0x475569));
+    font.draw_text(source_path, modal.x + 22.0f, modal.y + 104.0f, 10, Color4::from_hex(0x64748B));
+    font.draw_text(tr("Lua scripts run sandboxed (16 MB RAM / no io, os, debug).",
+                      "Скрипты Lua работают в песочнице (16 МБ / без io, os, debug)."),
+                   modal.x + 22.0f, modal.y + 132.0f, 11, Color4::from_hex(0xB45309));
+    if (!pending_desc.description.empty()) {
+        font.draw_text(pending_desc.description, modal.x + 22.0f, modal.y + 158.0f, 11, Color4::from_hex(0x334155));
+    }
+
+    float by = modal.y + modal.h - 48.0f;
+    if (ui.draw_button(font, {modal.x + 22.0f, by, 140.0f, 32.0f}, tr("Cancel", "Отмена"),
+                       mouse, clicked, false, true, Color4::from_hex(0x64748B), 13)) {
+        act.cancel_drop_install = true;
+        consumed = true;
+    }
+    if (ui.draw_button(font, {modal.x + modal.w - 216.0f, by, 194.0f, 32.0f},
+                       tr("Install & Enable", "Установить и включить"),
+                       mouse, clicked, true, true, Color4::from_hex(0x059669), 13)) {
+        act.confirm_drop_install = true;
         consumed = true;
     }
     return consumed;

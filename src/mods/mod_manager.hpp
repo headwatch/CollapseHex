@@ -16,16 +16,18 @@ struct lua_State;
 
 namespace ch {
 struct GameState;
+struct InterplanetaryTransit;
+struct ModUnitTypeDef;
 }
 
 namespace ch::mods {
 
 constexpr int kMaxCustomBuildings = 6;
-constexpr size_t kMaxModFiles = 64;
+constexpr size_t kMaxModFiles = 128;
 constexpr size_t kMaxModSingleFileBytes = 8u * 1024u * 1024u;
-constexpr size_t kMaxModTotalBytes = 16u * 1024u * 1024u;
-constexpr size_t kLuaMemoryCapBytes = 8u * 1024u * 1024u;
-constexpr int kLuaMaxInstructionsPerHook = 200000;
+constexpr size_t kMaxModTotalBytes = 32u * 1024u * 1024u;
+constexpr size_t kLuaMemoryCapBytes = 16u * 1024u * 1024u;
+constexpr int kLuaMaxInstructionsPerHook = 500000;
 
 enum ModCaps : uint32_t {
     ModCap_None      = 0u,
@@ -36,6 +38,8 @@ enum ModCaps : uint32_t {
     ModCap_Planets   = 1u << 4,
     ModCap_Network   = 1u << 5,
     ModCap_LuaScript = 1u << 6,
+    ModCap_Units     = 1u << 7,
+    ModCap_Console   = 1u << 8,
 };
 
 inline std::string mod_caps_badges(uint32_t caps) {
@@ -47,11 +51,13 @@ inline std::string mod_caps_badges(uint32_t caps) {
         }
     };
     add(ModCap_Buildings, "[Buildings]");
+    add(ModCap_Units,     "[Units]");
     add(ModCap_Effects,   "[Effects]");
     add(ModCap_Audio,     "[Audio]");
     add(ModCap_UI,        "[UI]");
     add(ModCap_Planets,   "[Planets]");
     add(ModCap_Network,   "[Net]");
+    add(ModCap_Console,   "[Console]");
     add(ModCap_LuaScript, "[Lua]");
     if (out.empty()) out = "[Data]";
     return out;
@@ -83,8 +89,27 @@ struct ModBuildingEntry {
     float factory_cap = 0.0f;
     float wall_defense = 0.0f;
     bool requires_coastal = false;
+    bool water_only = false;
     Color4 miniature_color{0.35f, 0.48f, 0.62f, 1.0f};
     std::string miniature_shape = "block"; // "block", "tower", "dome", "spire"
+    std::string mod_id;
+};
+
+struct ModUnitEntry {
+    std::string id;
+    std::string name;
+    std::string short_code = "CU";
+    std::string domain = "space"; // "land", "sea", "air", "space"
+    float metal_cost = 120.0f;
+    float energy_cost = 60.0f;
+    float max_hp = 120.0f;
+    float speed = 0.45f;
+    float attack = 16.0f;
+    float attack_range = 0.35f;
+    float altitude = 5.5f;
+    bool can_travel_planets = false;
+    Color4 color{0.15f, 0.39f, 0.92f, 1.0f};
+    std::string shape = "ship";
     std::string mod_id;
 };
 
@@ -139,6 +164,7 @@ struct LoadedMod {
     ModDescriptor desc;
     std::string entry_script;
     std::vector<ModBuildingEntry> buildings;
+    std::vector<ModUnitEntry> unit_types;
     std::vector<ModVfxDef> effects;
     std::vector<ModSoundEntry> sounds;
     ModUiTheme ui;
@@ -165,6 +191,56 @@ struct ModBundle {
 struct ModToast {
     std::string text;
     std::string mod_id;
+};
+
+enum class ModWidgetKind : uint8_t {
+    Label = 0,
+    Button = 1,
+    Input = 2,
+    RowBreak = 3
+};
+
+struct ModUiWidget {
+    ModWidgetKind kind = ModWidgetKind::Label;
+    std::string id;
+    std::string text;
+    std::string placeholder;
+    std::string value;
+    std::string callback;
+    Color4 color{0.06f, 0.09f, 0.16f, 1.0f};
+    bool same_row = false;
+};
+
+struct ModUiRect {
+    float x = 20.0f;
+    float y = 80.0f;
+    float w = 420.0f;
+    float h = 280.0f;
+};
+
+struct ModUiPanel {
+    std::string id;
+    std::string mod_id;
+    std::string title;
+    ModUiRect rect{};
+    bool visible = false;
+    std::string hotkey;
+    std::vector<ModUiWidget> widgets;
+    std::vector<std::pair<std::string, Color4>> log_lines;
+    int log_scroll = 0;
+};
+
+struct ModKeyBinding {
+    std::string mod_id;
+    std::string key_name;
+    std::string callback;
+};
+
+struct ModConsoleCmd {
+    std::string mod_id;
+    std::string name;
+    std::string help;
+    std::string callback;
 };
 
 bool is_safe_mod_id(const std::string& id);
@@ -221,11 +297,34 @@ public:
     // Vanilla building overrides populated into GameState / UI helpers.
     const std::vector<ModBuildingEntry>& vanilla_overrides() const { return vanilla_overrides_; }
 
-    // Applies loaded custom buildings, vanilla overrides, and VFX defs onto a GameState.
+    // Applies loaded custom buildings, custom units, vanilla overrides, and VFX defs onto a GameState.
     void apply_to_game_state(GameState& st) const;
 
     // Returns pending toast notifications pushed by Lua scripts and clears the queue.
     std::vector<ModToast> drain_toasts();
+
+    // Runtime UI context for Lua callbacks (selected tile & local player nation).
+    void set_ui_context(NationId player_nation, TileId selected_tile) {
+        ctx_player_nation_ = player_nation;
+        ctx_selected_tile_ = selected_tile;
+    }
+    NationId ctx_player_nation() const { return ctx_player_nation_; }
+    TileId ctx_selected_tile() const { return ctx_selected_tile_; }
+
+    // Mod UI panels, key bindings & console commands.
+    std::vector<ModUiPanel>& panels_mut() { return panels_; }
+    const std::vector<ModUiPanel>& panels() const { return panels_; }
+    std::vector<ModKeyBinding>& key_bindings_mut() { return key_bindings_; }
+    std::vector<ModConsoleCmd>& console_cmds_mut() { return console_cmds_; }
+    std::vector<std::string>& console_history_mut() { return console_history_; }
+    const std::vector<std::string>& console_history() const { return console_history_; }
+    ModUiPanel* find_panel(const std::string& id);
+    void register_console_cap(const std::string& mod_id);
+
+    bool dispatch_key(GameState& st, const std::string& key_name);
+    bool dispatch_ui_button(GameState& st, const std::string& panel_id, const std::string& widget_id);
+    bool dispatch_ui_submit(GameState& st, const std::string& panel_id, const std::string& widget_id, const std::string& value);
+    bool exec_console_line(GameState& st, const std::string& line);
 
     // Sandboxed Lua 5.4 lifecycle hooks.
     void hook_on_load(GameState& st);
@@ -235,10 +334,11 @@ public:
     void hook_on_tile_captured(GameState& st, TileId tile, NationId new_owner, NationId old_owner);
     void hook_on_nuke_detonate(GameState& st, TileId target, NationId attacker);
     void hook_on_war_declared(GameState& st, NationId a, NationId b);
+    void hook_on_planet_arrival(GameState& st, const InterplanetaryTransit& tr);
 
-    // Public helper for verifying Lua error reporting in tests.
     size_t lua_vm_count() const { return vms_.size(); }
     std::string& menu_banner_mut() { return merged_ui_.menu_banner; }
+    std::vector<ModToast>& toasts_mut() { return toasts_; }
 
 private:
     struct LuaVm {
@@ -252,6 +352,8 @@ private:
     bool init_lua_vm(const LoadedMod& mod, GameState* opt_state);
     void call_hook(const char* hook_name, GameState& st, int nargs,
                    const std::function<void(lua_State*)>& push_args = nullptr);
+    bool call_mod_func(const std::string& mod_id, const std::string& func_name, GameState& st,
+                       int nargs, const std::function<void(lua_State*)>& push_args = nullptr);
 
     std::string mods_dir_;
     std::vector<ModDescriptor> available_;
@@ -263,9 +365,16 @@ private:
     std::array<ModBuildingEntry, kMaxCustomBuildings> custom_buildings_{};
     int custom_building_count_ = 0;
     std::vector<ModBuildingEntry> vanilla_overrides_;
+    std::vector<ModUnitEntry> all_unit_types_;
     std::vector<ModVfxDef> all_effects_;
     std::vector<ModSoundEntry> all_sounds_;
     std::vector<ModPlanetPreset> all_planets_;
+    std::vector<ModUiPanel> panels_;
+    std::vector<ModKeyBinding> key_bindings_;
+    std::vector<ModConsoleCmd> console_cmds_;
+    std::vector<std::string> console_history_;
+    NationId ctx_player_nation_ = 1;
+    TileId ctx_selected_tile_ = kInvalidTile;
     ModUiTheme merged_ui_;
     ModNetDefaults merged_net_;
     float tick_accum_ = 0.0f;

@@ -106,7 +106,7 @@ inline void write_command(ByteWriter& w, const GameCommand& c) {
 
 inline bool read_command(ByteReader& r, GameCommand& c) {
     uint8_t raw_type = r.u8();
-    if (!r.ok() || raw_type < 1 || raw_type > 29) return false;
+    if (!r.ok() || raw_type < 1 || raw_type > 30) return false;
     c.type = static_cast<CommandType>(raw_type);
     c.tile = r.i32();
     c.target_tile = r.i32();
@@ -332,6 +332,7 @@ inline void write_snapshot(ByteWriter& w, const GameState& st) {
                 w.u16(static_cast<uint16_t>(sl.queue_count));
                 w.u16(static_cast<uint16_t>(sl.warhead_count));
                 w.f32(sl.nuke_cooldown);
+                w.u16(sl.slot_owner);
             }
         }
     }
@@ -365,8 +366,10 @@ inline void write_snapshot(ByteWriter& w, const GameState& st) {
     w.u32(static_cast<uint32_t>(st.zones.size()));
     for (const auto& z : st.zones) {
         w.u32(z.id);
+        w.u16(z.local_index);
         w.u16(z.nation_id);
         w.f32(z.metal);
+        w.f32(z.metal_cap);
         w.f32(z.energy);
         w.f32(z.energy_cap);
         w.f32(z.raw_extracted_rate);
@@ -539,6 +542,63 @@ inline void write_snapshot(ByteWriter& w, const GameState& st) {
         w.u16(ev.nation_id);
         w.str(ev.text);
     }
+
+    // Active planet & compact custom unit / transit snapshot
+    w.str(st.active_planet_id);
+    uint8_t cu_cnt = static_cast<uint8_t>(std::min<size_t>(st.custom_units.size(), 128));
+    w.u8(cu_cnt);
+    for (uint8_t i = 0; i < cu_cnt; ++i) {
+        const auto& u = st.custom_units[i];
+        w.u32(u.id);
+        w.str(u.type_id);
+        w.u16(u.owner);
+        w.str(u.planet_id);
+        w.i32(u.tile);
+        w.i32(u.target_tile);
+        w.vec3(u.pos_sphere);
+        w.f32(u.hp);
+        w.f32(u.max_hp);
+    }
+    w.u8(static_cast<uint8_t>(std::min<size_t>(st.transits.size(), 64)));
+
+    // Schema v13+ snapshot tail: sparse auto-production settings & active resource obligations
+    std::vector<std::pair<TileId, int>> ap_slots;
+    for (const auto& t : st.tiles) {
+        for (int s = 0; s < kMaxBuildingSlots; ++s) {
+            const auto& sl = t.slots[s];
+            if (sl.auto_produce || sl.auto_unit_type != 0 || sl.auto_limit != 0 || sl.auto_metal_reserve > 0.0f) {
+                ap_slots.emplace_back(t.id, s);
+            }
+        }
+    }
+    uint16_t ap_cnt = static_cast<uint16_t>(std::min<size_t>(ap_slots.size(), 2000));
+    w.u16(ap_cnt);
+    for (uint16_t i = 0; i < ap_cnt; ++i) {
+        TileId tid = ap_slots[i].first;
+        int s = ap_slots[i].second;
+        const auto& sl = st.tiles[static_cast<size_t>(tid)].slots[s];
+        w.i32(tid);
+        w.u8(static_cast<uint8_t>(s));
+        w.u8((sl.auto_produce ? 1 : 0));
+        w.u8(sl.auto_unit_type);
+        w.u8(sl.auto_limit);
+        w.f32(sl.auto_metal_reserve);
+    }
+    w.u32(st.diplomacy.next_obligation_id);
+    uint8_t ob_cnt = static_cast<uint8_t>(std::min<size_t>(st.diplomacy.obligations.size(), 64));
+    w.u8(ob_cnt);
+    for (uint8_t i = 0; i < ob_cnt; ++i) {
+        const auto& ob = st.diplomacy.obligations[i];
+        w.u32(ob.id);
+        w.u16(ob.from);
+        w.u16(ob.to);
+        w.f32(ob.metal);
+        w.f32(ob.energy);
+        w.f32(ob.time_remaining);
+        w.f32(ob.total_time);
+        w.u8(ob.from_ultimatum ? 1 : 0);
+        w.str(ob.label);
+    }
 }
 
 inline bool read_snapshot(ByteReader& r, GameState& st) {
@@ -608,6 +668,7 @@ inline bool read_snapshot(ByteReader& r, GameState& st) {
                 sl.queue_count = r.u16();
                 sl.warhead_count = r.u16();
                 sl.nuke_cooldown = r.f32();
+                sl.slot_owner = r.u16();
             }
         }
     }
@@ -646,9 +707,11 @@ inline bool read_snapshot(ByteReader& r, GameState& st) {
     for (uint32_t i = 0; i < zc; ++i) {
         auto& z = st.zones[i];
         z.id = r.u32();
+        z.local_index = std::max<uint16_t>(1, r.u16());
         z.nation_id = r.u16();
         z.tiles.clear();
         z.metal = r.f32();
+        z.metal_cap = std::max(kBaseMetalCap, r.f32());
         z.energy = r.f32();
         z.energy_cap = r.f32();
         z.raw_extracted_rate = r.f32();
@@ -847,6 +910,64 @@ inline bool read_snapshot(ByteReader& r, GameState& st) {
         ev.category = (cat <= 3) ? static_cast<HistoryCategory>(cat) : HistoryCategory::Diplomacy;
         ev.nation_id = r.u16();
         ev.text = r.str();
+    }
+
+    if (r.remaining() > 0) {
+        std::string ap = r.str();
+        if (!ap.empty()) st.active_planet_id = ap;
+        uint8_t cu_cnt = r.u8();
+        if (r.ok() && cu_cnt <= 128) {
+            st.custom_units.resize(cu_cnt);
+            for (uint8_t i = 0; i < cu_cnt; ++i) {
+                auto& u = st.custom_units[i];
+                u.id = r.u32();
+                u.type_id = r.str();
+                u.owner = r.u16();
+                u.planet_id = r.str();
+                u.tile = r.i32();
+                u.target_tile = r.i32();
+                u.pos_sphere = r.vec3();
+                u.hp = r.f32();
+                u.max_hp = r.f32();
+            }
+            (void)r.u8();
+        }
+    }
+    if (r.remaining() > 0) {
+        uint16_t ap_cnt = r.u16();
+        if (!r.ok() || ap_cnt > 2000) return false;
+        for (uint16_t i = 0; i < ap_cnt; ++i) {
+            TileId tid = r.i32();
+            uint8_t s = r.u8();
+            uint8_t flags = r.u8();
+            uint8_t ut = r.u8();
+            uint8_t lim = r.u8();
+            float res = std::max(0.0f, r.f32());
+            if (!r.ok()) return false;
+            if (tid >= 0 && tid < static_cast<TileId>(st.tiles.size()) && s < kMaxBuildingSlots) {
+                auto& sl = st.tiles[static_cast<size_t>(tid)].slots[s];
+                sl.auto_produce = (flags & 1) != 0;
+                sl.auto_unit_type = std::min<uint8_t>(ut, 2);
+                sl.auto_limit = std::min<uint8_t>(lim, 50);
+                sl.auto_metal_reserve = clamp_val(res, 0.0f, 10000.0f);
+            }
+        }
+        st.diplomacy.next_obligation_id = r.u32();
+        uint8_t ob_cnt = r.u8();
+        if (!r.ok() || ob_cnt > 64) return false;
+        st.diplomacy.obligations.resize(ob_cnt);
+        for (uint8_t i = 0; i < ob_cnt; ++i) {
+            auto& ob = st.diplomacy.obligations[i];
+            ob.id = r.u32();
+            ob.from = r.u16();
+            ob.to = r.u16();
+            ob.metal = std::max(0.0f, r.f32());
+            ob.energy = std::max(0.0f, r.f32());
+            ob.time_remaining = std::max(0.0f, r.f32());
+            ob.total_time = std::max(1.0f, r.f32());
+            ob.from_ultimatum = (r.u8() != 0);
+            ob.label = r.str();
+        }
     }
     st.sanitize_divisions();
     return r.ok();

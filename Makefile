@@ -12,6 +12,7 @@ HEADLESS_SRCS := \
 	src/core/settings.cpp \
 	src/mods/json_lite.cpp \
 	src/mods/mod_manager.cpp \
+	src/mods/mod_archive.cpp \
 	src/map_gen/goldberg.cpp \
 	src/map_gen/world_gen.cpp \
 	src/simulation/pathfinding.cpp \

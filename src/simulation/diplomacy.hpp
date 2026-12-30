@@ -121,10 +121,31 @@ inline const char* proposal_type_name(ProposalType t) {
     return tr("Proposal", "Предложение");
 }
 
+enum class TransferChannel : uint8_t {
+    None = 0,
+    LandConnected = 1,
+    CargoAir = 2,
+    CargoSea = 3
+};
+
+struct ResourceObligation {
+    uint32_t id = 0;
+    NationId from = 0;
+    NationId to = 0;
+    float metal = 0.0f;
+    float energy = 0.0f;
+    float time_remaining = 180.0f;
+    float total_time = 180.0f;
+    bool from_ultimatum = true;
+    std::string label;
+};
+
 struct DiplomacyState {
     std::vector<DiploPair> pairs;
     std::vector<DiploProposal> proposals;
     uint32_t next_proposal_id = 1;
+    std::vector<ResourceObligation> obligations;
+    uint32_t next_obligation_id = 1;
     std::vector<std::string> recent_events;
 
     void init_for_nations(const std::vector<Nation>& nations);
@@ -163,6 +184,8 @@ struct DiplomacyState {
 
     std::string build_summary(const GameState& state, const DiploProposal& p) const;
     uint32_t add_proposal(GameState& state, DiploProposal p);
+    uint32_t add_obligation(GameState& state, NationId from, NationId to,
+                            float metal, float energy, float deadline_sec, bool from_ultimatum);
 
     // Evaluates a proposal targeted at an AI nation (may accept, decline, or push a counter-offer to sender)
     AiEvalResult evaluate_ai_proposal(GameState& state, const DiploProposal& p);
@@ -176,5 +199,13 @@ struct DiplomacyState {
 
 int transfer_territory_tiles(GameState& state, NationId giver, NationId receiver,
                              const std::vector<TileId>& tiles);
+
+TransferChannel find_resource_transfer_channel(const GameState& state, NationId from, NationId to,
+                                               TileId* out_src_tile = nullptr, TileId* out_dst_tile = nullptr);
+const char* transfer_channel_name(TransferChannel ch);
+bool execute_diplomatic_transfer(GameState& state, NationId from, NationId to,
+                                 float metal, float energy,
+                                 TransferChannel* out_ch = nullptr,
+                                 float* out_m_sent = nullptr, float* out_e_sent = nullptr);
 
 } // namespace ch

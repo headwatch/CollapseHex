@@ -428,6 +428,176 @@ void write_full_state(ByteWriter& w, const GameState& st) {
     w.f32(st.polar_ocean_bias);
     w.f32(0.0f); // Legacy river_density slot preserved for v11 compatibility.
     w.f32(st.deposit_richness_bias);
+
+    // Schema v12 additions: metal caps, water slot owners, multi-planet state, mod storage, custom units & transits
+    for (const auto& z : st.zones) {
+        w.f32(z.metal_cap);
+    }
+    struct SlotOwnerEntry { TileId tile; uint8_t slot; NationId owner; };
+    std::vector<SlotOwnerEntry> slot_owners;
+    for (const auto& t : st.tiles) {
+        for (uint8_t s = 0; s < kMaxBuildingSlots; ++s) {
+            if (t.slots[s].slot_owner != kNeutralNation) {
+                slot_owners.push_back({t.id, s, t.slots[s].slot_owner});
+            }
+        }
+    }
+    w.u32(static_cast<uint32_t>(slot_owners.size()));
+    for (const auto& so : slot_owners) {
+        w.i32(so.tile);
+        w.u8(so.slot);
+        w.u16(so.owner);
+    }
+    w.str(st.active_planet_id);
+    w.str(st.active_planet_name);
+    w.color4(st.active_planet_surface_tint);
+    w.color4(st.active_planet_atmo_tint);
+    w.u32(st.next_custom_unit_id);
+    w.u32(st.next_transit_id);
+
+    uint16_t ms_cnt = static_cast<uint16_t>(std::min<size_t>(st.mod_storage.size(), 512));
+    w.u16(ms_cnt);
+    uint16_t ms_written = 0;
+    for (const auto& kv : st.mod_storage) {
+        if (ms_written >= ms_cnt) break;
+        w.str(kv.first);
+        w.str(kv.second);
+        ++ms_written;
+    }
+
+    uint16_t cu_cnt = static_cast<uint16_t>(std::min<size_t>(st.custom_units.size(), 256));
+    w.u16(cu_cnt);
+    for (uint16_t i = 0; i < cu_cnt; ++i) {
+        const auto& u = st.custom_units[i];
+        w.u32(u.id);
+        w.str(u.type_id);
+        w.u16(u.owner);
+        w.str(u.planet_id);
+        w.i32(u.tile);
+        w.i32(u.target_tile);
+        w.vec3(u.pos_sphere);
+        w.f32(u.move_t);
+        w.f32(u.hp);
+        w.f32(u.max_hp);
+        w.f32(u.attack_cd);
+        w.f32(u.cargo_metal);
+        w.f32(u.cargo_energy);
+        w.f32(u.cargo_light);
+        w.f32(u.cargo_heavy);
+        w.str(u.custom_tag);
+    }
+
+    uint16_t tr_cnt = static_cast<uint16_t>(std::min<size_t>(st.transits.size(), 128));
+    w.u16(tr_cnt);
+    for (uint16_t i = 0; i < tr_cnt; ++i) {
+        const auto& tr = st.transits[i];
+        w.u32(tr.id);
+        w.str(tr.from_planet);
+        w.str(tr.to_planet);
+        w.u16(tr.owner);
+        w.str(tr.unit_type_id);
+        w.str(tr.label);
+        w.f32(tr.light_count);
+        w.f32(tr.heavy_count);
+        w.f32(tr.cargo_metal);
+        w.f32(tr.cargo_energy);
+        w.i32(tr.target_tile);
+        w.f32(tr.elapsed);
+        w.f32(tr.duration);
+    }
+
+    uint8_t ep_cnt = static_cast<uint8_t>(std::min<size_t>(st.extra_planets.size(), 8));
+    w.u8(ep_cnt);
+    for (uint8_t pi = 0; pi < ep_cnt; ++pi) {
+        const auto& pl = st.extra_planets[pi];
+        w.str(pl.id);
+        w.str(pl.name);
+        w.str(pl.description);
+        w.color4(pl.atmosphere_tint);
+        w.color4(pl.surface_tint);
+        w.i32(pl.freq_n);
+        w.f32(pl.avg_tile_radius);
+        w.u32(static_cast<uint32_t>(pl.tiles.size()));
+        for (const auto& t : pl.tiles) {
+            w.i32(t.id);
+            w.vec3(t.center);
+            w.u8(static_cast<uint8_t>(t.corners.size()));
+            for (const auto& c : t.corners) w.vec3(c);
+            w.u8(static_cast<uint8_t>(t.neighbors.size()));
+            for (TileId nb : t.neighbors) w.i32(nb);
+            w.u8((t.is_pentagon ? 1 : 0) | (t.is_coastal ? 2 : 0));
+            w.u8(static_cast<uint8_t>(t.biome));
+            w.u8(static_cast<uint8_t>(t.deposit));
+            w.f32(t.elevation);
+            w.u16(t.owner);
+            w.u32(t.zone_id);
+            for (int s = 0; s < kMaxBuildingSlots; ++s) {
+                const auto& sl = t.slots[s];
+                w.u8(static_cast<uint8_t>(sl.type));
+                w.u16(sl.slot_owner);
+                w.f32(sl.build_progress);
+                w.u8(sl.operational ? 1 : 0);
+            }
+        }
+        w.u32(static_cast<uint32_t>(pl.zones.size()));
+        for (const auto& z : pl.zones) {
+            w.u32(z.id);
+            w.u16(z.nation_id);
+            w.f32(z.metal);
+            w.f32(z.metal_cap);
+            w.f32(z.energy);
+            w.f32(z.energy_cap);
+        }
+        w.u32(static_cast<uint32_t>(pl.divisions.size()));
+        for (const auto& d : pl.divisions) {
+            w.u32(d.id);
+            w.u16(d.owner);
+            w.i32(d.tile);
+            w.f32(d.light_count);
+            w.f32(d.heavy_count);
+        }
+    }
+
+    // Schema v13+: stable per-nation zone local_index, sparse auto-prod slot settings & obligations
+    w.u32(static_cast<uint32_t>(st.zones.size()));
+    for (const auto& z : st.zones) {
+        w.u32(z.id);
+        w.u16(z.local_index);
+    }
+    std::vector<std::pair<TileId, int>> ap_slots;
+    for (const auto& t : st.tiles) {
+        for (int s = 0; s < kMaxBuildingSlots; ++s) {
+            const auto& sl = t.slots[s];
+            if (sl.auto_produce || sl.auto_unit_type != 0 || sl.auto_limit != 0 || sl.auto_metal_reserve > 0.0f) {
+                ap_slots.emplace_back(t.id, s);
+            }
+        }
+    }
+    w.u32(static_cast<uint32_t>(ap_slots.size()));
+    for (const auto& [tid, s] : ap_slots) {
+        const auto& sl = st.tiles[static_cast<size_t>(tid)].slots[s];
+        w.i32(tid);
+        w.u8(static_cast<uint8_t>(s));
+        w.u8(sl.auto_produce ? 1 : 0);
+        w.u8(sl.auto_unit_type);
+        w.u8(sl.auto_limit);
+        w.f32(sl.auto_metal_reserve);
+    }
+    w.u32(st.diplomacy.next_obligation_id);
+    uint32_t ob_cnt = static_cast<uint32_t>(std::min<size_t>(st.diplomacy.obligations.size(), 128));
+    w.u32(ob_cnt);
+    for (uint32_t i = 0; i < ob_cnt; ++i) {
+        const auto& ob = st.diplomacy.obligations[i];
+        w.u32(ob.id);
+        w.u16(ob.from);
+        w.u16(ob.to);
+        w.f32(ob.metal);
+        w.f32(ob.energy);
+        w.f32(ob.time_remaining);
+        w.f32(ob.total_time);
+        w.u8(ob.from_ultimatum ? 1 : 0);
+        w.str(ob.label);
+    }
 }
 
 bool read_full_state(ByteReader& r, GameState& st, uint32_t schema_version) {
@@ -484,7 +654,11 @@ bool read_full_state(ByteReader& r, GameState& st, uint32_t schema_version) {
         t.scorch_timer = r.f32();
         for (int s = 0; s < kMaxBuildingSlots; ++s) {
             auto& sl = t.slots[s];
-            sl.type = static_cast<BuildingType>(r.u8());
+            uint8_t raw_bt = r.u8();
+            if (schema_version < 12 && raw_bt >= 11 && raw_bt <= 16) {
+                raw_bt = static_cast<uint8_t>(raw_bt + 2); // Map legacy Custom1..6 past StorageDepot/SeaMine.
+            }
+            sl.type = static_cast<BuildingType>(raw_bt);
             sl.build_progress = r.f32();
             sl.operational = (r.u8() != 0);
             sl.prod_timer = r.f32();
@@ -857,7 +1031,238 @@ bool read_full_state(ByteReader& r, GameState& st, uint32_t schema_version) {
         if (!r.ok()) return false;
     }
 
+    if (schema_version >= 12) {
+        for (auto& z : tmp.zones) {
+            z.metal_cap = std::max(kBaseMetalCap, r.f32());
+        }
+        uint32_t so_cnt = r.u32();
+        if (!r.ok() || so_cnt > 30000) return false;
+        for (uint32_t i = 0; i < so_cnt; ++i) {
+            TileId tid = r.i32();
+            uint8_t s = r.u8();
+            NationId ow = r.u16();
+            if (tid >= 0 && tid < static_cast<TileId>(tmp.tiles.size()) && s < kMaxBuildingSlots) {
+                tmp.tiles[static_cast<size_t>(tid)].slots[s].slot_owner = ow;
+            }
+        }
+        tmp.active_planet_id = r.str();
+        if (tmp.active_planet_id.empty()) tmp.active_planet_id = "home";
+        tmp.active_planet_name = r.str();
+        if (tmp.active_planet_name.empty()) tmp.active_planet_name = "Homeworld";
+        tmp.active_planet_surface_tint = r.color4();
+        tmp.active_planet_atmo_tint = r.color4();
+        tmp.next_custom_unit_id = std::max<uint32_t>(1, r.u32());
+        tmp.next_transit_id = std::max<uint32_t>(1, r.u32());
+
+        uint16_t ms_cnt = r.u16();
+        if (!r.ok() || ms_cnt > 512) return false;
+        tmp.mod_storage.clear();
+        for (uint16_t i = 0; i < ms_cnt; ++i) {
+            std::string k = r.str();
+            std::string v = r.str();
+            if (!r.ok()) return false;
+            tmp.mod_storage[k] = v;
+        }
+
+        uint16_t cu_cnt = r.u16();
+        if (!r.ok() || cu_cnt > 256) return false;
+        tmp.custom_units.resize(cu_cnt);
+        for (uint16_t i = 0; i < cu_cnt; ++i) {
+            auto& u = tmp.custom_units[i];
+            u.id = r.u32();
+            u.type_id = r.str();
+            u.owner = r.u16();
+            u.planet_id = r.str();
+            u.tile = r.i32();
+            u.target_tile = r.i32();
+            u.pos_sphere = r.vec3();
+            u.move_t = r.f32();
+            u.hp = r.f32();
+            u.max_hp = r.f32();
+            u.attack_cd = r.f32();
+            u.cargo_metal = r.f32();
+            u.cargo_energy = r.f32();
+            u.cargo_light = r.f32();
+            u.cargo_heavy = r.f32();
+            u.custom_tag = r.str();
+        }
+
+        uint16_t tr_cnt = r.u16();
+        if (!r.ok() || tr_cnt > 128) return false;
+        tmp.transits.resize(tr_cnt);
+        for (uint16_t i = 0; i < tr_cnt; ++i) {
+            auto& tr = tmp.transits[i];
+            tr.id = r.u32();
+            tr.from_planet = r.str();
+            tr.to_planet = r.str();
+            tr.owner = r.u16();
+            tr.unit_type_id = r.str();
+            tr.label = r.str();
+            tr.light_count = r.f32();
+            tr.heavy_count = r.f32();
+            tr.cargo_metal = r.f32();
+            tr.cargo_energy = r.f32();
+            tr.target_tile = r.i32();
+            tr.elapsed = r.f32();
+            tr.duration = std::max(0.1f, r.f32());
+        }
+
+        uint8_t ep_cnt = r.u8();
+        if (!r.ok() || ep_cnt > 8) return false;
+        tmp.extra_planets.resize(ep_cnt);
+        for (uint8_t pi = 0; pi < ep_cnt; ++pi) {
+            auto& pl = tmp.extra_planets[pi];
+            pl.id = r.str();
+            pl.name = r.str();
+            pl.description = r.str();
+            pl.atmosphere_tint = r.color4();
+            pl.surface_tint = r.color4();
+            pl.freq_n = r.i32();
+            pl.avg_tile_radius = r.f32();
+            uint32_t ptc = r.u32();
+            if (!r.ok() || ptc > 10000) return false;
+            pl.tiles.resize(ptc);
+            for (uint32_t ti = 0; ti < ptc; ++ti) {
+                auto& t = pl.tiles[ti];
+                t.id = r.i32();
+                t.center = r.vec3();
+                uint8_t cc = r.u8();
+                if (cc < 3 || cc > 10) return false;
+                t.corners.resize(cc);
+                for (uint8_t k = 0; k < cc; ++k) t.corners[k] = r.vec3();
+                uint8_t nc = r.u8();
+                if (nc < 3 || nc > 10) return false;
+                t.neighbors.resize(nc);
+                for (uint8_t k = 0; k < nc; ++k) t.neighbors[k] = r.i32();
+                uint8_t fl = r.u8();
+                t.is_pentagon = (fl & 1) != 0;
+                t.is_coastal = (fl & 2) != 0;
+                t.biome = static_cast<Biome>(r.u8());
+                t.deposit = static_cast<DepositRichness>(std::min<uint8_t>(r.u8(), 3));
+                t.elevation = r.f32();
+                t.owner = r.u16();
+                t.zone_id = r.u32();
+                for (int s = 0; s < kMaxBuildingSlots; ++s) {
+                    auto& sl = t.slots[s];
+                    sl.type = static_cast<BuildingType>(r.u8());
+                    sl.slot_owner = r.u16();
+                    sl.build_progress = r.f32();
+                    sl.operational = (r.u8() != 0);
+                }
+            }
+            uint32_t pzc = r.u32();
+            if (!r.ok() || pzc > 2000) return false;
+            pl.zones.resize(pzc);
+            for (uint32_t zi = 0; zi < pzc; ++zi) {
+                auto& z = pl.zones[zi];
+                z.id = r.u32();
+                z.nation_id = r.u16();
+                z.metal = r.f32();
+                z.metal_cap = std::max(kBaseMetalCap, r.f32());
+                z.energy = r.f32();
+                z.energy_cap = std::max(kBaseEnergyCap, r.f32());
+            }
+            for (const auto& t : pl.tiles) {
+                if (t.zone_id != 0) {
+                    for (auto& z : pl.zones) {
+                        if (z.id == t.zone_id) { z.tiles.push_back(t.id); break; }
+                    }
+                }
+            }
+            uint32_t pdc = r.u32();
+            if (!r.ok() || pdc > 5000) return false;
+            pl.divisions.resize(pdc);
+            for (uint32_t di = 0; di < pdc; ++di) {
+                auto& d = pl.divisions[di];
+                d.id = r.u32();
+                d.owner = r.u16();
+                d.tile = r.i32();
+                d.light_count = r.f32();
+                d.heavy_count = r.f32();
+            }
+        }
+        if (!r.ok()) return false;
+    } else {
+        for (auto& z : tmp.zones) {
+            float m_cap = kBaseMetalCap;
+            for (TileId tid : z.tiles) {
+                const auto& tz = tmp.tiles[static_cast<size_t>(tid)];
+                m_cap += tz.count_operational(BuildingType::Mine) * kMineMetalCapBonus;
+                m_cap += tz.count_operational(BuildingType::Factory) * kFactoryMetalCapBonus;
+                m_cap += tz.count_operational(BuildingType::StorageDepot) * kDepotMetalCapBonus;
+            }
+            z.metal_cap = m_cap;
+        }
+    }
+
     // Water-only naval invariant safeguard when loading older v1/v2 saves
+    if (schema_version >= 13 && r.remaining() > 0) {
+        uint32_t zi_cnt = r.u32();
+        if (!r.ok() || zi_cnt > 5000) return false;
+        for (uint32_t i = 0; i < zi_cnt; ++i) {
+            ZoneId zid = r.u32();
+            uint16_t lidx = std::max<uint16_t>(1, r.u16());
+            if (auto* z = tmp.find_zone(zid)) z->local_index = lidx;
+        }
+        uint32_t ap_cnt = r.u32();
+        if (!r.ok() || ap_cnt > 10000) return false;
+        for (uint32_t i = 0; i < ap_cnt; ++i) {
+            TileId tid = r.i32();
+            uint8_t s = r.u8();
+            uint8_t flags = r.u8();
+            uint8_t ut = r.u8();
+            uint8_t lim = r.u8();
+            float res = std::max(0.0f, r.f32());
+            if (!r.ok()) return false;
+            if (tid >= 0 && tid < static_cast<TileId>(tmp.tiles.size()) && s < kMaxBuildingSlots) {
+                auto& sl = tmp.tiles[static_cast<size_t>(tid)].slots[s];
+                sl.auto_produce = (flags & 1) != 0;
+                sl.auto_unit_type = std::min<uint8_t>(ut, 2);
+                sl.auto_limit = std::min<uint8_t>(lim, 50);
+                sl.auto_metal_reserve = clamp_val(res, 0.0f, 10000.0f);
+            }
+        }
+        tmp.diplomacy.next_obligation_id = r.u32();
+        uint32_t ob_cnt = r.u32();
+        if (!r.ok() || ob_cnt > 128) return false;
+        tmp.diplomacy.obligations.resize(ob_cnt);
+        for (uint32_t i = 0; i < ob_cnt; ++i) {
+            auto& ob = tmp.diplomacy.obligations[i];
+            ob.id = r.u32();
+            ob.from = r.u16();
+            ob.to = r.u16();
+            ob.metal = std::max(0.0f, r.f32());
+            ob.energy = std::max(0.0f, r.f32());
+            ob.time_remaining = std::max(0.0f, r.f32());
+            ob.total_time = std::max(1.0f, r.f32());
+            ob.from_ultimatum = (r.u8() != 0);
+            ob.label = r.str();
+        }
+    } else {
+        // Assign stable default local_index for legacy saves (< v13): capital = 1, rest 2..N
+        std::unordered_map<NationId, uint16_t> next_idx;
+        for (auto& z : tmp.zones) {
+            const Nation* nat = tmp.find_nation(z.nation_id);
+            bool has_cap = nat && nat->capital_tile >= 0 &&
+                           std::find(z.tiles.begin(), z.tiles.end(), nat->capital_tile) != z.tiles.end();
+            if (has_cap) {
+                z.local_index = 1;
+            } else {
+                uint16_t& cur = next_idx[z.nation_id];
+                if (cur < 1) cur = 1;
+                z.local_index = ++cur;
+            }
+        }
+        for (const auto& n : tmp.nations) {
+            int cnt = 0;
+            SupplyZone* only = nullptr;
+            for (auto& z : tmp.zones) {
+                if (z.nation_id == n.id) { ++cnt; only = &z; }
+            }
+            if (cnt == 1 && only) only->local_index = 1;
+        }
+    }
+
     for (auto& sh : tmp.naval_units) {
         if (sh.current_tile < 0 || sh.current_tile >= static_cast<TileId>(tmp.tiles.size()) ||
             tmp.tiles[sh.current_tile].biome != Biome::Water) {

@@ -3,6 +3,8 @@
 #include "simulation/combat.hpp"
 #include "simulation/pathfinding.hpp"
 
+#include <SDL2/SDL.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -33,6 +35,64 @@ std::string fmt_clock(float sec) {
     char buf[24];
     std::snprintf(buf, sizeof(buf), "%02d:%02d", s / 60, s % 60);
     return buf;
+}
+
+std::string format_region_badge(const SupplyZone& z, bool short_lbl) {
+    char buf[48];
+    uint16_t idx = std::max<uint16_t>(1, z.local_index);
+    if (!z.is_isolated) {
+        return short_lbl ? tr("Main", "Осн.") : tr("MAIN REGION", "ОСН. РЕГИОН");
+    }
+    if (short_lbl) {
+        std::snprintf(buf, sizeof(buf), tr("R%u", "Р%u"), idx);
+    } else if (idx == 1) {
+        return tr("REGION 1", "РЕГИОН 1");
+    } else {
+        std::snprintf(buf, sizeof(buf), tr("REGION %u · ISOL.", "РЕГИОН %u · ИЗОЛ."), idx);
+    }
+    return buf;
+}
+
+int raw_processing_pct(float raw_rate, float fac_cap) {
+    if (raw_rate <= 0.05f) return (fac_cap > 0.05f) ? 100 : 0;
+    return static_cast<int>(std::round(clamp_val(fac_cap / raw_rate, 0.0f, 1.0f) * 100.0f));
+}
+
+Color4 raw_status_color(float raw_rate, float fac_cap) {
+    if (raw_rate <= 0.05f) return Color4::from_hex(0x78716C);
+    if (fac_cap + 0.05f < raw_rate * 0.65f) return Color4::from_hex(0x713F12);
+    if (fac_cap + 0.05f < raw_rate) return Color4::from_hex(0xB45309);
+    if (fac_cap > raw_rate * 1.25f) return Color4::from_hex(0xA16207);
+    return Color4::from_hex(0x854D0E);
+}
+
+std::vector<std::string> wrap_text_lines(FontRenderer& font, const std::string& text,
+                                         int size, bool bold, float max_w) {
+    std::vector<std::string> lines;
+    if (text.empty()) return lines;
+    if (font.measure_text(text, size, bold).x <= max_w) {
+        lines.push_back(text);
+        return lines;
+    }
+    std::string cur;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        while (pos < text.size() && text[pos] == ' ') ++pos;
+        if (pos >= text.size()) break;
+        size_t end = text.find(' ', pos);
+        if (end == std::string::npos) end = text.size();
+        std::string word = text.substr(pos, end - pos);
+        pos = end;
+        std::string cand = cur.empty() ? word : (cur + " " + word);
+        if (!cur.empty() && font.measure_text(cand, size, bold).x > max_w) {
+            lines.push_back(cur);
+            cur = word;
+        } else {
+            cur = std::move(cand);
+        }
+    }
+    if (!cur.empty()) lines.push_back(std::move(cur));
+    return lines;
 }
 
 std::pair<std::string, uint16_t> parse_ip_port(const std::string& text) {
@@ -86,6 +146,13 @@ bool HudRenderer::render(const GameState& state, HudState& hud,
         if (hud.show_comp_menu) {
             draw_comp_modal(state, hud, ui, font, view_w, view_h, mouse, clicked, out_action);
         }
+        if (!state.extra_planets.empty()) {
+            draw_planet_switcher(state, hud, ui, font, view_w, mouse, clicked, out_action);
+        }
+        if (hud.expanded_div_menu_tile != kInvalidTile) {
+            draw_expanded_div_menu(state, hud, ui, font, view_w, view_h, mouse, clicked, out_action);
+        }
+        draw_mod_panels(state, hud, ui, font, view_w, view_h, mouse, clicked, lmb_held, out_action);
 
         // Targeting banner (or interactive Territory Selection toolbar)
         if (is_territory_targeting(hud.targeting)) {
@@ -1095,6 +1162,41 @@ void HudRenderer::draw_top_bar(const GameState& state, HudState& hud,
         font.draw_text(tr("Global:", "Общие:"), x, cy - 6, 10, Color4::from_hex(0x475569), true);
         x += olw;
 
+        // Global Raw Resource & Factory processing pill (placed LEFT of Metal in warm yellow)
+        int raw_pct = raw_processing_pct(me->total_raw_rate, me->total_factory_cap);
+        Color4 rcol = raw_status_color(me->total_raw_rate, me->total_factory_cap);
+        bool raw_waste = (me->total_raw_rate > 0.1f && me->total_factory_cap + 0.05f < me->total_raw_rate);
+        char rbuf[48];
+        std::snprintf(rbuf, sizeof(rbuf), tr("Raw %.1f/%.1f (%d%%)", "Сырьё %.1f/%.1f (%d%%)"),
+                      me->total_raw_rate, me->total_factory_cap, raw_pct);
+        float raw_w = font.measure_text(rbuf, 10, true).x + 14;
+        if (x + raw_w < bar.x + bar.w - 360.0f) {
+            Rect rpill{x, cy - 11, raw_w, 22};
+            ui.draw_solid_rect(rpill, 11.0f,
+                               raw_waste ? Color4::from_hex(0xFEF08A, 0.94f) : Color4::from_hex(0xFEF9C3, 0.92f),
+                               raw_waste ? Color4::from_hex(0xD97706, 0.82f) : Color4::from_hex(0xEAB308, 0.78f));
+            font.draw_text_centered(rbuf, x + raw_w * 0.5f, cy, 10, rcol, true);
+            if (rpill.contains(mouse)) {
+                hud.has_tooltip = true; hud.tooltip_anchor = rpill;
+                hud.tooltip_title = tr("Raw Ore & Factory Processing", "Сырьё и переработка фабриками");
+                char cb[96];
+                std::snprintf(cb, sizeof(cb), tr("Mines: %.1f/s | Factories: %.1f/s | Used: %d%%",
+                                                 "Шахты: %.1f/с | Фабрики: %.1f/с | Перераб.: %d%%"),
+                              me->total_raw_rate, me->total_factory_cap, raw_pct);
+                hud.tooltip_cost = cb;
+                hud.tooltip_desc = raw_waste
+                                 ? tr("Some raw ore is wasted! Build Factories to convert more into Metal.",
+                                      "Часть сырья простаивает! Постройте Фабрики для переработки в Металл.")
+                                 : (me->total_factory_cap > me->total_raw_rate * 1.15f
+                                    ? tr("Spare factory capacity available. Build Mines (best on Highlands).",
+                                         "Есть свободная мощность фабрик. Постройте Шахты (выгоднее на горах).")
+                                    : tr("Extraction and factory processing are well balanced.",
+                                         "Добыча и переработка сбалансированы."));
+                hud.tooltip_reason.clear();
+            }
+            x += raw_w + 6;
+        }
+
         std::string m_str = std::string(tr("M ", "М ")) + fmt_int(me->total_metal) + " (" + fmt_rate(me->total_metal_rate) + ")";
         float mw = font.measure_text(m_str, 11, true).x + 16;
         Rect mpill{x, cy - 12, mw, 24};
@@ -1281,6 +1383,40 @@ void HudRenderer::draw_incoming_proposals(const GameState& state, HudState& hud,
         }
         y += 84.0f;
     }
+
+    // Active resource delivery obligations (ultimatums / peace indemnities) involving player
+    for (const auto& ob : state.diplomacy.obligations) {
+        if (ob.from != hud.player_nation && ob.to != hud.player_nation) continue;
+        if (shown >= 4) break;
+        ++shown;
+        bool i_owe = (ob.from == hud.player_nation);
+        TransferChannel ch = find_resource_transfer_channel(state, ob.from, ob.to);
+        Rect card{view_w - 318.0f, y, 304.0f, 64.0f};
+        blocked_rects_.push_back(card);
+        ui.draw_glass_panel(card, 12.0f,
+                            i_owe ? Color4{1.0f, 0.95f, 0.89f, 0.90f} : Color4{0.93f, 0.98f, 0.96f, 0.88f},
+                            i_owe ? Color4::from_hex(0xD97706, 0.85f) : Color4::from_hex(0x10B981, 0.72f), 0.14f);
+        font.draw_text(ob.label, card.x + 12.0f, card.y + 8.0f, 10, Color4::from_hex(0x0F172A), true);
+        char tm[24];
+        std::snprintf(tm, sizeof(tm), "%s", fmt_clock(ob.time_remaining).c_str());
+        font.draw_text_right(tm, card.x + card.w - 10.0f, card.y + 8.0f, 10,
+                             i_owe ? Color4::from_hex(0xB91C1C) : Color4::from_hex(0x065F46), true);
+        ui.draw_progress_bar({card.x + 12.0f, card.y + 27.0f, card.w - 24.0f, 4.0f},
+                             clamp_val(ob.time_remaining / std::max(1.0f, ob.total_time), 0.0f, 1.0f),
+                             i_owe ? Color4::from_hex(0xEA580C) : Color4::from_hex(0x10B981));
+        std::string hint;
+        if (ch == TransferChannel::None) {
+            hint = i_owe
+                 ? tr("Build Cargo Plane/Ship or connect border!", "Нужен груз. самолёт/корабль или граница!")
+                 : tr("Awaiting debtor delivery channel", "Ожидание канала доставки должника");
+        } else {
+            hint = std::string(tr("Channel: ", "Канал: ")) + transfer_channel_name(ch) +
+                   tr(" (need Metal/Energy)", " (нужны ресурсы)");
+        }
+        font.draw_text(hint, card.x + 12.0f, card.y + 38.0f, 9,
+                       ch == TransferChannel::None ? Color4::from_hex(0x9A3412) : Color4::from_hex(0x334155), true);
+        y += 72.0f;
+    }
 }
 
 void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
@@ -1430,21 +1566,34 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
 
     const TileState* sel_tile = nullptr;
     const SupplyZone* local_z = nullptr;
+    bool sel_is_coastal_water = false;
     if (hud.selected_tile >= 0 && hud.selected_tile < static_cast<TileId>(state.tiles.size())) {
         sel_tile = &state.tiles[hud.selected_tile];
         if (sel_tile->biome != Biome::Water) {
             local_z = state.find_zone(sel_tile->zone_id);
         } else {
-            sel_tile = nullptr;
+            bool has_my_slot = false;
+            for (const auto& sl : sel_tile->slots) {
+                if (sl.type != BuildingType::None && sl.slot_owner == hud.player_nation) {
+                    has_my_slot = true;
+                    break;
+                }
+            }
+            if (has_my_slot || state.is_water_adjacent_to_nation(sel_tile->id, hud.player_nation)) {
+                sel_is_coastal_water = true;
+                local_z = state.find_adjacent_owned_zone(sel_tile->id, hud.player_nation);
+            } else {
+                sel_tile = nullptr;
+            }
         }
     }
 
     bool showing_divs = (valid_divs > 0 && !hud.inspect_tile_override);
     bool showing_ships = (!sel_ships.empty() && !hud.inspect_tile_override && !showing_divs);
 
-    // Determine active own region strip (shown whenever player selects own hex OR division on own hex!)
+    // Determine active own region strip (shown whenever player selects own hex, coastal mine water hex, or own division!)
     const SupplyZone* region_z = nullptr;
-    if (sel_tile && sel_tile->owner == hud.player_nation && local_z) {
+    if (sel_tile && local_z && (sel_tile->owner == hud.player_nation || sel_is_coastal_water)) {
         region_z = local_z;
     } else if (showing_divs && first_div && first_div->tile >= 0 && first_div->tile < static_cast<TileId>(state.tiles.size())) {
         const TileState& dt = state.tiles[first_div->tile];
@@ -1463,9 +1612,7 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
                                             : Color4::from_hex(0x0EA5E9, 0.50f));
         ui.draw_glass_panel(rb, 0.0f, rbg, rbd, 0.0f);
 
-        char badge[64];
-        std::snprintf(badge, sizeof(badge), tr("REGION #%u%s", "РЕГИОН #%u%s"), region_z->id,
-                      region_z->is_isolated ? tr(" | ISOL.", " • ИЗОЛ.") : "");
+        std::string badge = format_region_badge(*region_z, false);
         float bw = font.measure_text(badge, 10, true).x + 16.0f;
         Color4 bc = e_low ? Color4::from_hex(0xDC2626)
                   : (region_z->is_isolated ? Color4::from_hex(0xD97706) : Color4::from_hex(0x0284C7));
@@ -1473,15 +1620,38 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
         font.draw_text_centered(badge, rb.x + 10.0f + bw * 0.5f, rb.y + 18.0f, 10, {1, 1, 1, 1}, true);
 
         float rx_i = rb.x + 18.0f + bw;
-        char mb[80];
+        char tc[96];
+        std::snprintf(tc, sizeof(tc), tr("Hexes: %zu%s", "Гексов: %zu%s"), region_z->tiles.size(),
+                      region_z->is_isolated ? tr("  |  Isolated pool!", "  •  Отдельный пул!") : tr("  |  Shared pool", "  •  Единый пул"));
+        float tc_w = font.measure_text(tc, 10, true).x;
+
+        // Local Raw indicator placed LEFT of Metal in a warm yellowish pill
+        int r_pct = raw_processing_pct(region_z->raw_extracted_rate, region_z->factory_cap_rate);
+        bool r_waste = (region_z->raw_extracted_rate > 0.1f && region_z->factory_cap_rate + 0.05f < region_z->raw_extracted_rate);
+        char rawb[64];
+        std::snprintf(rawb, sizeof(rawb), tr("Raw: %.1f/%.1f (%d%%)", "Сырьё: %.1f/%.1f (%d%%)"),
+                      region_z->raw_extracted_rate, region_z->factory_cap_rate, r_pct);
+        float raw_rw = font.measure_text(rawb, 10, true).x + 12.0f;
+        if (rx_i + raw_rw + 12.0f < rb.x + rb.w - tc_w - 12.0f) {
+            Rect rr{rx_i, rb.y + 7.0f, raw_rw, 22.0f};
+            ui.draw_solid_rect(rr, 7.0f,
+                               r_waste ? Color4::from_hex(0xFEF08A, 0.94f) : Color4::from_hex(0xFEF9C3, 0.92f),
+                               r_waste ? Color4::from_hex(0xD97706, 0.82f) : Color4::from_hex(0xEAB308, 0.78f));
+            font.draw_text_centered(rawb, rr.x + rr.w * 0.5f, rr.y + 11.0f, 10,
+                                    raw_status_color(region_z->raw_extracted_rate, region_z->factory_cap_rate), true);
+            rx_i += raw_rw + 12.0f;
+        }
+
+        char mb[96];
         if (std::abs(region_z->inbound_metal_rate) > 0.05f) {
-            std::snprintf(mb, sizeof(mb), tr("M: %.0f (%+.1f/s, log %+.1f)", "М: %.0f (%+.1f/с, лог %+.1f)"),
-                          region_z->metal, region_z->metal_net_rate, region_z->inbound_metal_rate);
+            std::snprintf(mb, sizeof(mb), tr("M: %.0f/%.0f (%+.1f/s, log %+.1f)", "М: %.0f/%.0f (%+.1f/с, лог %+.1f)"),
+                          region_z->metal, region_z->metal_cap, region_z->metal_net_rate, region_z->inbound_metal_rate);
         } else {
-            std::snprintf(mb, sizeof(mb), tr("M: %.0f (%+.1f/s)", "М: %.0f (%+.1f/с)"), region_z->metal, region_z->metal_net_rate);
+            std::snprintf(mb, sizeof(mb), tr("M: %.0f/%.0f (%+.1f/s)", "М: %.0f/%.0f (%+.1f/с)"),
+                          region_z->metal, region_z->metal_cap, region_z->metal_net_rate);
         }
         font.draw_text(mb, rx_i, rb.y + 10.0f, 11, Color4::from_hex(0x0F172A), true);
-        rx_i += font.measure_text(mb, 11, true).x + 18.0f;
+        rx_i += font.measure_text(mb, 11, true).x + 14.0f;
 
         float r_enet = region_z->energy_prod_rate - region_z->energy_upkeep_rate;
         char eb[96];
@@ -1496,26 +1666,37 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
         font.draw_text(eb, rx_i, rb.y + 10.0f, 11,
                        e_low ? Color4::from_hex(0xB91C1C) : Color4::from_hex(0x065F46), true);
 
-        char tc[96];
-        std::snprintf(tc, sizeof(tc), tr("Hexes: %zu%s", "Гексов: %zu%s"), region_z->tiles.size(),
-                      region_z->is_isolated ? tr("  |  Isolated pool!", "  •  Отдельный пул!") : tr("  |  Shared pool", "  •  Единый пул"));
         font.draw_text_right(tc, rb.x + rb.w - 12.0f, rb.y + 11.0f, 10,
                              region_z->is_isolated ? Color4::from_hex(0x92400E) : Color4::from_hex(0x475569), true);
 
         if (rb.contains(mouse)) {
             hud.has_tooltip = true; hud.tooltip_anchor = rb;
-            hud.tooltip_title = std::string(tr("Local Resources: Region #", "Раздельные ресурсы: Регион #")) + std::to_string(region_z->id);
-            char cb[96];
-            std::snprintf(cb, sizeof(cb), tr("Raw: %.1f/s  |  Factories: %.1f/s", "Сырьё: %.1f/с  •  Фабрики: %.1f/с"),
-                          region_z->raw_extracted_rate, region_z->factory_cap_rate);
+            hud.tooltip_title = std::string(tr("Local Resources: ", "Раздельные ресурсы: ")) + format_region_badge(*region_z, false);
+            char cb[112];
+            std::snprintf(cb, sizeof(cb), tr("Raw: %.1f/s  |  Factories: %.1f/s  |  Processed: %d%%",
+                                             "Сырьё: %.1f/с  •  Фабрики: %.1f/с  •  Перераб.: %d%%"),
+                          region_z->raw_extracted_rate, region_z->factory_cap_rate, r_pct);
             hud.tooltip_cost = cb;
             hud.tooltip_desc = tr("Building and upkeep spend ONLY this region's pool (top bar shows total).",
                                   "Строительство и содержание тратят ресурсы ТОЛЬКО этого региона (сверху — сумма всех).");
+            hud.tooltip_reason.clear();
         }
     }
 
     if (showing_divs) {
         float eff_s = tot_l + 2.0f * tot_h;
+        float max_hex_eff = eff_s;
+        for (DivisionId did : hud.selected_divisions) {
+            if (const auto* d = state.find_division(did)) {
+                if (!d->embarked && !d->is_empty() && d->tile >= 0) {
+                    max_hex_eff = std::max(max_hex_eff, tile_stack_size(state, d->tile, d->owner));
+                }
+            }
+        }
+        float stack_val = std::max(eff_s, max_hex_eff);
+        float pm = state.rules.doomstack_penalty_mult;
+        bool penalized = (stack_val > kSoftStackCap && pm > 0.001f);
+
         char hdr[96];
         std::snprintf(hdr, sizeof(hdr), tr("Selected divisions: %d", "Выбрано дивизий: %d"), valid_divs);
         font.draw_text(hdr, lx + 4, iy + 2, 13, Color4::from_hex(0x0F172A), true);
@@ -1531,17 +1712,54 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
             }
         }
 
-        char stats[128];
-        std::snprintf(stats, sizeof(stats), "Лёгкие: %d  •  Тяжёлые: %d  •  Размер: %.0f", tot_l, tot_h, eff_s);
-        font.draw_text(stats, lx + 4, iy + 24, 11, Color4::from_hex(0x334155));
-
-        ui.draw_progress_bar({lx + 4, iy + 45, left_w - 14, 6},
-                             clamp_val(eff_s / kSoftStackCap, 0.0f, 1.0f),
-                             eff_s > kSoftStackCap ? Color4::from_hex(0xEF4444) : Color4::from_hex(0x10B981));
-        if (eff_s > kSoftStackCap) {
-            font.draw_text("Штраф думстака (>60) — разделите армию!", lx + 4, iy + 55, 10, Color4::from_hex(0xC2410C), true);
+        char stats[144];
+        if (max_hex_eff > eff_s + 0.5f) {
+            std::snprintf(stats, sizeof(stats),
+                          tr("Light: %d  |  Heavy: %d  |  Sel: %.0f  |  Hex: %.0f/60",
+                             "Лёгкие: %d  •  Тяжёлые: %d  •  Выбр: %.0f  •  Гекс: %.0f/60"),
+                          tot_l, tot_h, eff_s, max_hex_eff);
         } else {
-            font.draw_text("ПКМ: ход • Shift+ПКМ: очередь • Alt+ПКМ: фронт • Ctrl+ПКМ: слить", lx + 4, iy + 55, 9, Color4::from_hex(0x64748B));
+            std::snprintf(stats, sizeof(stats),
+                          tr("Light: %d  |  Heavy: %d  |  Size: %.0f/60",
+                             "Лёгкие: %d  •  Тяжёлые: %d  •  Размер: %.0f/60"),
+                          tot_l, tot_h, eff_s);
+        }
+        font.draw_text(stats, lx + 4, iy + 24, 10, Color4::from_hex(0x334155));
+
+        Rect sbar{lx + 4, iy + 45, left_w - 14, 6};
+        ui.draw_progress_bar(sbar, clamp_val(stack_val / kSoftStackCap, 0.0f, 1.0f),
+                             penalized ? Color4::from_hex(0xDC2626) : Color4::from_hex(0x10B981));
+        Rect pen_hit{lx + 2, iy + 41, left_w - 10, 30};
+        if (penalized) {
+            int atk_pct = static_cast<int>(std::round(100.0f * stack_attack_efficiency(stack_val, pm) / stack_val));
+            int dmg_add = static_cast<int>(std::round((stack_defense_vulnerability(stack_val, pm) - 1.0f) * 100.0f));
+            float upk_m = stack_upkeep_energy_mult(stack_val, pm);
+            int spd_pct = static_cast<int>(std::round(stack_move_speed_mult(stack_val, pm) * 100.0f));
+            char pbuf[128];
+            std::snprintf(pbuf, sizeof(pbuf),
+                          tr("PENALTY: Atk %d%% | Dmg +%d%% | Upk ×%.1f | Spd %d%%",
+                             "ШТРАФ: Атк %d%% • Потери +%d%% • Э ×%.1f • Скор %d%%"),
+                          atk_pct, dmg_add, upk_m, spd_pct);
+            font.draw_text(pbuf, lx + 4, iy + 55, 9, Color4::from_hex(0xDC2626), true);
+            if (pen_hit.contains(mouse)) {
+                hud.has_tooltip = true; hud.tooltip_anchor = sbar;
+                hud.tooltip_title = tr("Hex Overstack Penalty (>60)", "Штраф скопления на гексе (>60)");
+                char cb[128];
+                std::snprintf(cb, sizeof(cb), tr("Hex size: %.0f / 60 | Multiplier: ×%.1f", "Размер на гексе: %.0f / 60 • Множ.: ×%.1f"),
+                              stack_val, pm);
+                hud.tooltip_cost = cb;
+                char dbuf[192];
+                std::snprintf(dbuf, sizeof(dbuf),
+                              tr("Attack %d%%, incoming damage +%d%%, upkeep & move Energy ×%.1f, move speed %d%%. Split forces across adjacent hexes!",
+                                 "Атака %d%%, получаемые потери +%d%%, содержание и энергия хода ×%.1f, скорость %d%%. Разделите силы по соседним гексам!"),
+                              atk_pct, dmg_add, upk_m, spd_pct);
+                hud.tooltip_desc = dbuf;
+                hud.tooltip_reason.clear();
+            }
+        } else {
+            font.draw_text(tr("RMB: move | Shift+RMB: queue | Alt+RMB: front | Ctrl+RMB: merge",
+                              "ПКМ: ход • Shift+ПКМ: очередь • Alt+ПКМ: фронт • Ctrl+ПКМ: слить"),
+                           lx + 4, iy + 55, 9, Color4::from_hex(0x64748B));
         }
 
         // STRICT: Air transport only available if division stands ON the exact Airport hex!
@@ -1769,20 +1987,58 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
         }
     } else if (sel_tile) {
         int tile_my_divs = 0;
+        int tile_all_divs = 0;
+        float tile_my_eff = 0.0f;
         for (const auto& d : state.divisions) {
-            if (!d.embarked && d.owner == hud.player_nation && d.tile == sel_tile->id && !d.is_empty()) {
-                ++tile_my_divs;
+            if (!d.embarked && d.tile == sel_tile->id && !d.is_empty()) {
+                ++tile_all_divs;
+                if (d.owner == hud.player_nation) {
+                    ++tile_my_divs;
+                    tile_my_eff += d.effective_size();
+                }
             }
         }
         float right_edge = lx + left_w - 2.0f;
+        if (tile_all_divs > 0) {
+            Rect lb{right_edge - 50.0f, iy - 2.0f, 50.0f, 20.0f};
+            char lbuf[24];
+            std::snprintf(lbuf, sizeof(lbuf), "%s %d", tr("List", "Сп."), tile_all_divs);
+            if (ui.draw_button(font, lb, lbuf, mouse, clicked,
+                               hud.expanded_div_menu_tile == sel_tile->id, true,
+                               tile_my_eff > kSoftStackCap ? Color4::from_hex(0xD97706) : Color4::from_hex(0x475569), 9)) {
+                hud.expanded_div_menu_tile = (hud.expanded_div_menu_tile == sel_tile->id) ? kInvalidTile : sel_tile->id;
+                hud.expanded_div_menu_scroll = 0;
+            }
+            right_edge -= 54.0f;
+        }
         if (tile_my_divs > 0) {
-            char dpb[32];
-            std::snprintf(dpb, sizeof(dpb), tr("Divs (%d)", "Дивизии (%d)"), tile_my_divs);
-            Rect db{right_edge - 92.0f, iy - 2.0f, 92.0f, 20.0f};
-            if (ui.draw_button(font, db, dpb, mouse, clicked, false, true, Color4::from_hex(0x2563EB), 9)) {
+            float pm = state.rules.doomstack_penalty_mult;
+            bool over = (tile_my_eff > kSoftStackCap && pm > 0.001f);
+            char dpb[36];
+            std::snprintf(dpb, sizeof(dpb), over ? tr("Divs (%d)!", "Дивизии (%d)!") : tr("Divs (%d)", "Дивизии (%d)"), tile_my_divs);
+            Rect db{right_edge - 88.0f, iy - 2.0f, 88.0f, 20.0f};
+            if (ui.draw_button(font, db, dpb, mouse, clicked, false, true,
+                               over ? Color4::from_hex(0xDC2626) : Color4::from_hex(0x2563EB), 9)) {
                 act.select_tile_divisions = true;
             }
-            right_edge -= 98.0f;
+            if (over && db.contains(mouse)) {
+                int atk_pct = static_cast<int>(std::round(100.0f * stack_attack_efficiency(tile_my_eff, pm) / tile_my_eff));
+                int dmg_add = static_cast<int>(std::round((stack_defense_vulnerability(tile_my_eff, pm) - 1.0f) * 100.0f));
+                float upk_m = stack_upkeep_energy_mult(tile_my_eff, pm);
+                int spd_pct = static_cast<int>(std::round(stack_move_speed_mult(tile_my_eff, pm) * 100.0f));
+                hud.has_tooltip = true; hud.tooltip_anchor = db;
+                hud.tooltip_title = tr("Hex Overstack Penalty (>60)", "Штраф скопления на гексе (>60)");
+                char cb[96];
+                std::snprintf(cb, sizeof(cb), tr("Hex force size: %.0f / 60", "Сила на гексе: %.0f / 60"), tile_my_eff);
+                hud.tooltip_cost = cb;
+                char dbuf[160];
+                std::snprintf(dbuf, sizeof(dbuf), tr("Atk %d%% | Dmg +%d%% | Upk ×%.1f | Spd %d%%",
+                                                     "Атк %d%% • Потери +%d%% • Э ×%.1f • Скор %d%%"),
+                              atk_pct, dmg_add, upk_m, spd_pct);
+                hud.tooltip_desc = dbuf;
+                hud.tooltip_reason.clear();
+            }
+            right_edge -= 94.0f;
         }
 
         std::string right_lbl;
@@ -1792,9 +2048,10 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
             std::snprintf(sb, sizeof(sb), tr("CD: %.1fs", "КД: %.1fс"), sel_tile->stabilization_timer);
             right_lbl = sb;
             right_col = Color4::from_hex(0xB45309);
-        } else if (local_z && sel_tile->owner == hud.player_nation) {
+        } else if (local_z && (sel_tile->owner == hud.player_nation || sel_is_coastal_water)) {
+            std::string rl = format_region_badge(*local_z, true);
             char zb[64];
-            std::snprintf(zb, sizeof(zb), tr("R#%u: %.0fM %.0fE", "З#%u: %.0fМ %.0fЭ"), local_z->id, local_z->metal, local_z->energy);
+            std::snprintf(zb, sizeof(zb), tr("%s: %.0fM %.0fE", "%s: %.0fМ %.0fЭ"), rl.c_str(), local_z->metal, local_z->energy);
             right_lbl = zb;
             right_col = local_z->is_isolated ? Color4::from_hex(0xB45309) : Color4::from_hex(0x475569);
         }
@@ -1806,19 +2063,23 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
         std::string hdr_str;
         {
             std::string dep_str;
-            if (sel_tile->deposit != DepositRichness::Normal) {
+            if (!sel_is_coastal_water && sel_tile->deposit != DepositRichness::Normal) {
                 dep_str = std::string(" | ") + deposit_richness_short(sel_tile->deposit);
             }
             std::string own_part;
-            if (sel_tile->owner != hud.player_nation) {
+            if (!sel_is_coastal_water && sel_tile->owner != hud.player_nation) {
                 const auto* nat = state.find_nation(sel_tile->owner);
                 own_part = std::string(" | ") + (nat ? nat->name : std::string(tr("Neut.", "Нейтр.")));
             }
             char hbuf[160];
-            std::snprintf(hbuf, sizeof(hbuf), "#%d | %s%s%s%s",
-                          sel_tile->id, biome_name(sel_tile->biome),
-                          sel_tile->is_coastal ? tr(" (coast)", " (берег)") : "",
-                          dep_str.c_str(), own_part.c_str());
+            if (sel_is_coastal_water) {
+                std::snprintf(hbuf, sizeof(hbuf), tr("#%d | Water (coast)", "#%d | Вода (у берега)"), sel_tile->id);
+            } else {
+                std::snprintf(hbuf, sizeof(hbuf), "#%d | %s%s%s%s",
+                              sel_tile->id, biome_name(sel_tile->biome),
+                              sel_tile->is_coastal ? tr(" (coast)", " (берег)") : "",
+                              dep_str.c_str(), own_part.c_str());
+            }
             hdr_str = hbuf;
             float max_hw = std::max(80.0f, (right_edge - right_w_used) - (lx + 2.0f));
             if (font.measure_text(hdr_str, 11, true).x > max_hw) {
@@ -1848,6 +2109,14 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
 
             font.draw_text(state.get_building_short_code(sl.type), sr.x + 38, sr.y + 8, 11, Color4::from_hex(0x0F172A), true);
             font.draw_text(std::string(tr("Slot ", "Сл. ")) + std::to_string(s + 1), sr.x + 38, sr.y + 23, 9, Color4::from_hex(0x64748B));
+            if (sel_tile->owner == hud.player_nation && sl.operational && sl.auto_produce &&
+                (sl.type == BuildingType::Barracks || sl.type == BuildingType::MilitaryFactory ||
+                 sl.type == BuildingType::MissileSilo || sl.type == BuildingType::Airport ||
+                 sl.type == BuildingType::Seaport)) {
+                Rect apb{sr.x + sr.w - 40.0f, sr.y + 22.0f, 34.0f, 13.0f};
+                ui.draw_solid_rect(apb, 4.0f, Color4::from_hex(0x059669, 0.90f), Color4{1, 1, 1, 0.8f});
+                font.draw_text_centered("AUTO", apb.x + apb.w * 0.5f, apb.y + 6.5f, 7, {1, 1, 1, 1}, true);
+            }
 
             if (sl.type != BuildingType::None && !sl.operational) {
                 ui.draw_progress_bar({sr.x + 8, sr.y + 48, sr.w - 16, 6}, sl.build_progress, Color4::from_hex(0xF59E0B));
@@ -1993,7 +2262,10 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
             }
 
             // Minimal vector demolish trash button + inline 2-click confirmation
-            if (sel_tile->owner == hud.player_nation && sl.type != BuildingType::None &&
+            bool can_demolish_slot = (sl.type != BuildingType::None) &&
+                                     ((sel_tile->biome != Biome::Water && sel_tile->owner == hud.player_nation) ||
+                                      (sel_tile->biome == Biome::Water && sl.slot_owner == hud.player_nation));
+            if (can_demolish_slot &&
                 (is_sel || sr.contains(mouse) || (hud.demolish_confirm_tile == sel_tile->id && hud.demolish_confirm_slot == s))) {
                 bool armed = (hud.demolish_confirm_tile == sel_tile->id && hud.demolish_confirm_slot == s && hud.demolish_confirm_timer > 0.0f);
                 if (armed) {
@@ -2041,14 +2313,25 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
             }
         }
 
-        // Floating contextual bars docked flush above bottom-left dock for active Airport / Seaport slots
+        // Floating contextual bars docked flush above bottom-left dock for active producer slots
         if (sel_tile->owner == hud.player_nation) {
             const auto& active_sl = sel_tile->slots[hud.selected_slot];
+            auto send_autoprod = [&](bool enabled, uint8_t ut, uint8_t lim, float res) {
+                act.has_command = true;
+                act.cmd.type = CommandType::ConfigureAutoProd;
+                act.cmd.tile = sel_tile->id;
+                act.cmd.slot = hud.selected_slot;
+                act.cmd.accept = enabled;
+                act.cmd.sub_type = ut;
+                act.cmd.anchor_div_id = lim;
+                act.cmd.metal_amount = res;
+            };
             if (active_sl.operational && active_sl.type == BuildingType::Airport) {
-                float ctx_y = dock.y - (show_region_bar ? 80.0f : 44.0f);
-                Rect ab{0.0f, ctx_y, left_w + pad * 1.5f, 44.0f};
+                float bar_h = 74.0f;
+                float ctx_y = dock.y - (show_region_bar ? 36.0f + bar_h : bar_h);
+                Rect ab{0.0f, ctx_y, left_w + pad * 1.5f, bar_h};
                 blocked_rects_.push_back(ab);
-                ui.draw_glass_panel(ab, 0.0f, {0.965f, 0.985f, 1.0f, 0.88f}, {1.0f, 1.0f, 1.0f, 0.95f}, 0.0f);
+                ui.draw_glass_panel(ab, 0.0f, {0.965f, 0.985f, 1.0f, 0.90f}, {1.0f, 1.0f, 1.0f, 0.95f}, 0.0f);
 
                 int ready_f = 0, ready_t = 0, ready_c = 0;
                 const AirUnit* pick_f = nullptr;
@@ -2080,12 +2363,12 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
                 }
 
                 draw_building_icon(ui, BuildingType::Airport, {ab.x + 8, ab.y + 11, 20, 20}, kIconMonoDark);
-                font.draw_text("Авиабаза", ab.x + 31, ab.y + 14, 10, Color4::from_hex(0x0F172A), true);
+                font.draw_text(tr("Airbase", "Авиабаза"), ab.x + 31, ab.y + 14, 10, Color4::from_hex(0x0F172A), true);
 
                 bool has_e = (local_z && local_z->energy >= kAirSortieEnergy);
                 bool can_strike = (pick_f != nullptr && has_e);
                 char slbl[32];
-                std::snprintf(slbl, sizeof(slbl), "   Удар (%d)", ready_f);
+                std::snprintf(slbl, sizeof(slbl), tr("   Strike (%d)", "   Удар (%d)"), ready_f);
                 Rect sbtn{ab.x + 92, ab.y + 7, 104, 30};
                 if (ui.draw_button(font, sbtn, slbl, mouse, clicked, can_strike, can_strike, Color4::from_hex(0xDC2626), 10)) {
                     act.enter_targeting = true;
@@ -2098,19 +2381,19 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
                                    can_strike ? kIconMonoLight : kIconMonoDark, can_strike ? 1.0f : 0.35f);
                 if (sbtn.contains(mouse)) {
                     hud.has_tooltip = true; hud.tooltip_anchor = sbtn;
-                    hud.tooltip_title = "Запустить авиаудар";
-                    hud.tooltip_cost = "Вылет: 24Э • ЛКМ по врагу";
-                    hud.tooltip_desc = "Штурмовик наносит удар по вражеским дивизиям и возвращается на базу.";
+                    hud.tooltip_title = tr("Launch Air Strike", "Запустить авиаудар");
+                    hud.tooltip_cost = tr("Sortie: 24E | LMB on enemy", "Вылет: 24Э • ЛКМ по врагу");
+                    hud.tooltip_desc = tr("Fighter-bomber strikes enemy divisions and returns to base.", "Штурмовик наносит удар по вражеским дивизиям и возвращается на базу.");
                     if (!can_strike) {
-                        hud.tooltip_reason = !has_e ? "Нужно 24 Энергии"
-                                           : (min_cd < 900.0f ? ("Перезарядка: " + std::to_string(static_cast<int>(std::ceil(min_cd))) + "с")
-                                                              : "Постройте истребитель в слоте");
+                        hud.tooltip_reason = !has_e ? tr("Need 24 Energy", "Нужно 24 Энергии")
+                                           : (min_cd < 900.0f ? (std::string(tr("Cooldown: ", "Перезарядка: ")) + std::to_string(static_cast<int>(std::ceil(min_cd))) + tr("s", "с"))
+                                                              : tr("Build a Fighter in this slot", "Постройте истребитель в слоте"));
                     }
                 }
 
                 bool can_drop = (pick_t != nullptr && lift_div != nullptr && has_e);
                 char tlbl[32];
-                std::snprintf(tlbl, sizeof(tlbl), "   Десант (%d)", ready_t);
+                std::snprintf(tlbl, sizeof(tlbl), tr("   Airlift (%d)", "   Десант (%d)"), ready_t);
                 Rect tbtn{ab.x + 200, ab.y + 7, 108, 30};
                 if (ui.draw_button(font, tbtn, tlbl, mouse, clicked, can_drop, can_drop, Color4::from_hex(0x2563EB), 10)) {
                     act.enter_targeting = true;
@@ -2122,25 +2405,24 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
                                    can_drop ? kIconMonoLight : kIconMonoDark, can_drop ? 1.0f : 0.35f);
                 if (tbtn.contains(mouse)) {
                     hud.has_tooltip = true; hud.tooltip_anchor = tbtn;
-                    hud.tooltip_title = "Воздушный десант";
-                    hud.tooltip_cost = "Вылет: 24Э • ЛКМ по суше";
-                    hud.tooltip_desc = "Перебрасывает дивизию, стоящую прямо на этом гексе Аэропорта.";
+                    hud.tooltip_title = tr("Airborne Drop", "Воздушный десант");
+                    hud.tooltip_cost = tr("Sortie: 24E | LMB on land", "Вылет: 24Э • ЛКМ по суше");
+                    hud.tooltip_desc = tr("Carries a division standing on this exact Airport hex.", "Перебрасывает дивизию, стоящую прямо на этом гексе Аэропорта.");
                     if (!can_drop) {
-                        hud.tooltip_reason = !has_e ? "Нужно 24 Энергии"
-                                           : (!pick_t ? "Постройте десантный самолёт"
-                                                      : "Подведите дивизию на гекс Аэропорта");
+                        hud.tooltip_reason = !has_e ? tr("Need 24 Energy", "Нужно 24 Энергии")
+                                           : (!pick_t ? tr("Build a Transport Plane", "Постройте десантный самолёт")
+                                                      : tr("Move a division onto this Airport hex", "Подведите дивизию на гекс Аэропорта"));
                     }
                 }
 
-                // Emerald manual CargoPlane Airdrop button (supports off-airport drop & expanded inter-airport delivery!)
                 bool has_drop_res = (local_z && local_z->energy >= kAirdropEnergyCost &&
                                      (local_z->metal + std::max(0.0f, local_z->energy - kAirdropEnergyCost)) >= 10.0f);
                 bool can_supply_drop = (pick_c != nullptr && has_drop_res);
                 char clbl[36];
                 if (!pick_c && min_cargo_cd < 900.0f) {
-                    std::snprintf(clbl, sizeof(clbl), "   КД %dс", static_cast<int>(std::ceil(min_cargo_cd)));
+                    std::snprintf(clbl, sizeof(clbl), tr("   CD %ds", "   КД %dс"), static_cast<int>(std::ceil(min_cargo_cd)));
                 } else {
-                    std::snprintf(clbl, sizeof(clbl), "   Сброс (%d)", ready_c);
+                    std::snprintf(clbl, sizeof(clbl), tr("   Drop (%d)", "   Сброс (%d)"), ready_c);
                 }
                 Rect cbtn{ab.x + 312, ab.y + 7, std::max(96.0f, ab.w - 320.0f), 30};
                 if (ui.draw_button(font, cbtn, clbl, mouse, clicked, can_supply_drop, can_supply_drop, Color4::from_hex(0x059669), 10)) {
@@ -2154,16 +2436,50 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
                                    can_supply_drop ? kIconMonoLight : kIconMonoDark, can_supply_drop ? 1.0f : 0.35f);
                 if (cbtn.contains(mouse)) {
                     hud.has_tooltip = true; hud.tooltip_anchor = cbtn;
-                    hud.tooltip_title = "Доставка / авиасброс ресурсов";
-                    hud.tooltip_cost = "Вылет: 18Э • КД погрузки: 14с";
-                    hud.tooltip_desc = "Вне АП: до 35М/40Э. В другой АП региона: до 95М/110Э.";
+                    hud.tooltip_title = tr("Cargo Delivery / Airdrop", "Доставка / авиасброс ресурсов");
+                    hud.tooltip_cost = tr("Sortie: 18E | Reload CD: 14s", "Вылет: 18Э • КД погрузки: 14с");
+                    hud.tooltip_desc = tr("Off-airport: up to 35M/40E. To another Airport: up to 95M/110E.", "Вне АП: до 35М/40Э. В другой АП региона: до 95М/110Э.");
                     if (!can_supply_drop) {
                         hud.tooltip_reason = !pick_c
                                            ? (min_cargo_cd < 900.0f
-                                                  ? ("Перезарядка: " + std::to_string(static_cast<int>(std::ceil(min_cargo_cd))) + "с")
-                                                  : "Нужен готовый грузовой самолёт")
-                                           : "Недостаточно Энергии/Металла";
+                                                  ? (std::string(tr("Reloading: ", "Перезарядка: ")) + std::to_string(static_cast<int>(std::ceil(min_cargo_cd))) + tr("s", "с"))
+                                                  : tr("Need a ready Cargo Plane", "Нужен готовый грузовой самолёт"))
+                                           : tr("Not enough Energy/Metal", "Недостаточно Энергии/Металла");
                     }
+                }
+
+                // Row 2: Airport Auto-Production Controls
+                float ry2 = ab.y + 42.0f;
+                if (ui.draw_button(font, {ab.x + 8.0f, ry2, 82.0f, 24.0f},
+                                   active_sl.auto_produce ? tr("Auto: ON", "Авто: ВКЛ") : tr("Auto: OFF", "Авто: ВЫКЛ"),
+                                   mouse, clicked, active_sl.auto_produce, true,
+                                   active_sl.auto_produce ? Color4::from_hex(0x059669) : Color4::from_hex(0x64748B), 9)) {
+                    send_autoprod(!active_sl.auto_produce, active_sl.auto_unit_type, active_sl.auto_limit, active_sl.auto_metal_reserve);
+                }
+                float ux = ab.x + 96.0f;
+                for (uint8_t i = 0; i < 3; ++i) {
+                    Rect ub{ux + i * 28.0f, ry2, 25.0f, 24.0f};
+                    bool sel_u = (active_sl.auto_unit_type == i);
+                    ui.draw_solid_rect(ub, 6.0f, sel_u ? Color4::from_hex(0x1E293B, 0.92f) : Color4{1, 1, 1, 0.80f},
+                                       sel_u ? Color4::from_hex(0x0EA5E9) : Color4::from_hex(0xCBD5E1));
+                    draw_air_unit_icon(ui, static_cast<AirUnitType>(i), {ub.x + 4, ub.y + 4, 17, 16},
+                                       sel_u ? kIconMonoLight : kIconMonoDark);
+                    if (clicked && ub.contains(mouse)) {
+                        send_autoprod(active_sl.auto_produce, i, active_sl.auto_limit, active_sl.auto_metal_reserve);
+                    }
+                }
+                uint8_t cur_cap = (active_sl.auto_limit == 0 || active_sl.auto_limit > 5) ? 5 : active_sl.auto_limit;
+                char capb[28];
+                std::snprintf(capb, sizeof(capb), tr("Cap: %u/5", "Лим: %u/5"), cur_cap);
+                if (ui.draw_button(font, {ab.x + 184.0f, ry2, 68.0f, 24.0f}, capb, mouse, clicked, false, true, Color4::from_hex(0x0284C7), 9)) {
+                    uint8_t ncap = static_cast<uint8_t>((cur_cap % 5) + 1);
+                    send_autoprod(active_sl.auto_produce, active_sl.auto_unit_type, ncap, active_sl.auto_metal_reserve);
+                }
+                char resb[36];
+                std::snprintf(resb, sizeof(resb), tr("Keep: %.0fM", "Рез: %.0fМ"), active_sl.auto_metal_reserve);
+                if (ui.draw_button(font, {ab.x + 258.0f, ry2, std::max(84.0f, ab.w - 266.0f), 24.0f}, resb, mouse, clicked, false, true, Color4::from_hex(0x475569), 9)) {
+                    float nr = (active_sl.auto_metal_reserve < 50.0f) ? 100.0f : (active_sl.auto_metal_reserve < 200.0f ? 250.0f : 0.0f);
+                    send_autoprod(active_sl.auto_produce, active_sl.auto_unit_type, active_sl.auto_limit, nr);
                 }
             } else if (active_sl.operational && active_sl.type == BuildingType::Seaport) {
                 std::vector<const NavalUnit*> dock_ships;
@@ -2173,14 +2489,15 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
                         dock_ships.push_back(&sh);
                     }
                 }
+                float bar_h = dock_ships.empty() ? 38.0f : 74.0f;
+                float ctx_y = dock.y - (show_region_bar ? 36.0f + bar_h : bar_h);
+                Rect sb{0.0f, ctx_y, left_w + pad * 1.5f, bar_h};
+                blocked_rects_.push_back(sb);
+                ui.draw_glass_panel(sb, 0.0f, {0.965f, 0.985f, 1.0f, 0.90f}, {1.0f, 1.0f, 1.0f, 0.95f}, 0.0f);
+                float ry2 = sb.y + 7.0f;
                 if (!dock_ships.empty()) {
-                    float ctx_y = dock.y - (show_region_bar ? 80.0f : 44.0f);
-                    Rect sb{0.0f, ctx_y, left_w + pad * 1.5f, 44.0f};
-                    blocked_rects_.push_back(sb);
-                    ui.draw_glass_panel(sb, 0.0f, {0.965f, 0.985f, 1.0f, 0.88f}, {1.0f, 1.0f, 1.0f, 0.95f}, 0.0f);
                     draw_building_icon(ui, BuildingType::Seaport, {sb.x + 10, sb.y + 11, 22, 22}, kIconMonoDark);
-                    font.draw_text("Флот:", sb.x + 36, sb.y + 14, 11, Color4::from_hex(0x0F172A), true);
-
+                    font.draw_text(tr("Fleet:", "Флот:"), sb.x + 36, sb.y + 14, 11, Color4::from_hex(0x0F172A), true);
                     float sx = sb.x + 78.0f;
                     for (size_t i = 0; i < std::min<size_t>(5, dock_ships.size()); ++i) {
                         const NavalUnit* sh = dock_ships[i];
@@ -2196,7 +2513,7 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
                         if (chov) {
                             hud.has_tooltip = true; hud.tooltip_anchor = cb;
                             hud.tooltip_title = naval_unit_name(sh->type);
-                            hud.tooltip_desc = "Клик — выбрать корабль и задать курс ПКМ по воде.";
+                            hud.tooltip_desc = tr("Click to select ship and order RMB on water.", "Клик — выбрать корабль и задать курс ПКМ по воде.");
                         }
                         if (clicked && chov) {
                             act.select_ship = true;
@@ -2204,6 +2521,76 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
                         }
                         sx += 62.0f;
                     }
+                    ry2 = sb.y + 42.0f;
+                }
+                if (ui.draw_button(font, {sb.x + 8.0f, ry2, 82.0f, 24.0f},
+                                   active_sl.auto_produce ? tr("Auto: ON", "Авто: ВКЛ") : tr("Auto: OFF", "Авто: ВЫКЛ"),
+                                   mouse, clicked, active_sl.auto_produce, true,
+                                   active_sl.auto_produce ? Color4::from_hex(0x059669) : Color4::from_hex(0x64748B), 9)) {
+                    send_autoprod(!active_sl.auto_produce, active_sl.auto_unit_type, active_sl.auto_limit, active_sl.auto_metal_reserve);
+                }
+                float ux = sb.x + 96.0f;
+                for (uint8_t i = 0; i < 3; ++i) {
+                    Rect ub{ux + i * 28.0f, ry2, 25.0f, 24.0f};
+                    bool sel_u = (active_sl.auto_unit_type == i);
+                    ui.draw_solid_rect(ub, 6.0f, sel_u ? Color4::from_hex(0x1E293B, 0.92f) : Color4{1, 1, 1, 0.80f},
+                                       sel_u ? Color4::from_hex(0x0EA5E9) : Color4::from_hex(0xCBD5E1));
+                    draw_naval_unit_icon(ui, static_cast<NavalUnitType>(i), {ub.x + 3, ub.y + 4, 19, 16},
+                                         sel_u ? kIconMonoLight : kIconMonoDark);
+                    if (clicked && ub.contains(mouse)) {
+                        send_autoprod(active_sl.auto_produce, i, active_sl.auto_limit, active_sl.auto_metal_reserve);
+                    }
+                }
+                uint8_t cur_cap = (active_sl.auto_limit == 0 || active_sl.auto_limit > 5) ? 5 : active_sl.auto_limit;
+                char capb[28];
+                std::snprintf(capb, sizeof(capb), tr("Cap: %u/5", "Лим: %u/5"), cur_cap);
+                if (ui.draw_button(font, {sb.x + 184.0f, ry2, 68.0f, 24.0f}, capb, mouse, clicked, false, true, Color4::from_hex(0x0284C7), 9)) {
+                    uint8_t ncap = static_cast<uint8_t>((cur_cap % 5) + 1);
+                    send_autoprod(active_sl.auto_produce, active_sl.auto_unit_type, ncap, active_sl.auto_metal_reserve);
+                }
+                char resb[36];
+                std::snprintf(resb, sizeof(resb), tr("Keep: %.0fM", "Рез: %.0fМ"), active_sl.auto_metal_reserve);
+                if (ui.draw_button(font, {sb.x + 258.0f, ry2, std::max(84.0f, sb.w - 266.0f), 24.0f}, resb, mouse, clicked, false, true, Color4::from_hex(0x475569), 9)) {
+                    float nr = (active_sl.auto_metal_reserve < 50.0f) ? 100.0f : (active_sl.auto_metal_reserve < 200.0f ? 250.0f : 0.0f);
+                    send_autoprod(active_sl.auto_produce, active_sl.auto_unit_type, active_sl.auto_limit, nr);
+                }
+            } else if (active_sl.operational &&
+                       (active_sl.type == BuildingType::Barracks ||
+                        active_sl.type == BuildingType::MilitaryFactory ||
+                        active_sl.type == BuildingType::MissileSilo)) {
+                bool is_silo = (active_sl.type == BuildingType::MissileSilo);
+                float bar_h = 36.0f;
+                float ctx_y = dock.y - (show_region_bar ? 36.0f + bar_h : bar_h);
+                Rect ap{0.0f, ctx_y, left_w + pad * 1.5f, bar_h};
+                blocked_rects_.push_back(ap);
+                ui.draw_glass_panel(ap, 0.0f, {0.965f, 0.985f, 1.0f, 0.90f}, {1.0f, 1.0f, 1.0f, 0.95f}, 0.0f);
+                draw_building_icon(ui, active_sl.type, {ap.x + 8, ap.y + 9, 18, 18}, kIconMonoDark);
+                if (ui.draw_button(font, {ap.x + 32.0f, ap.y + 6.0f, 118.0f, 24.0f},
+                                   active_sl.auto_produce ? tr("Auto-Prod: ON", "Автопроизв.: ВКЛ")
+                                                          : tr("Auto-Prod: OFF", "Автопроизв.: ВЫКЛ"),
+                                   mouse, clicked, active_sl.auto_produce, true,
+                                   active_sl.auto_produce ? Color4::from_hex(0x059669) : Color4::from_hex(0x64748B), 9)) {
+                    send_autoprod(!active_sl.auto_produce, active_sl.auto_unit_type, active_sl.auto_limit, active_sl.auto_metal_reserve);
+                }
+                char capb[36];
+                if (active_sl.auto_limit == 0) std::snprintf(capb, sizeof(capb), "%s", tr("Limit: ∞", "Лимит: ∞"));
+                else std::snprintf(capb, sizeof(capb), tr("Limit: %u", "Лимит: %u"), active_sl.auto_limit);
+                if (ui.draw_button(font, {ap.x + 156.0f, ap.y + 6.0f, 92.0f, 24.0f}, capb, mouse, clicked, false, true, Color4::from_hex(0x0284C7), 9)) {
+                    uint8_t next_lim = 0;
+                    if (is_silo) {
+                        next_lim = (active_sl.auto_limit == 0) ? 1 : (active_sl.auto_limit == 1 ? 2 : (active_sl.auto_limit == 2 ? 3 : (active_sl.auto_limit == 3 ? 5 : 0)));
+                    } else {
+                        next_lim = (active_sl.auto_limit == 0) ? 2 : (active_sl.auto_limit == 2 ? 5 : (active_sl.auto_limit == 5 ? 10 : 0));
+                    }
+                    send_autoprod(active_sl.auto_produce, active_sl.auto_unit_type, next_lim, active_sl.auto_metal_reserve);
+                }
+                char resb[40];
+                std::snprintf(resb, sizeof(resb), tr("Reserve: %.0fM", "Резерв: %.0fМ"), active_sl.auto_metal_reserve);
+                if (ui.draw_button(font, {ap.x + 254.0f, ap.y + 6.0f, std::max(98.0f, ap.w - 262.0f), 24.0f}, resb, mouse, clicked, false, true, Color4::from_hex(0x475569), 9)) {
+                    float nr = (active_sl.auto_metal_reserve < 50.0f) ? 100.0f
+                             : (active_sl.auto_metal_reserve < 200.0f ? 250.0f
+                             : (active_sl.auto_metal_reserve < 400.0f ? 500.0f : 0.0f));
+                    send_autoprod(active_sl.auto_produce, active_sl.auto_unit_type, active_sl.auto_limit, nr);
                 }
             }
         }
@@ -2226,17 +2613,20 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
 
     // ===================== CENTER SECTION: Vanilla + Custom Mod Building Icons =====================
     if (region_z != nullptr) {
+        std::string rlbl = format_region_badge(*region_z, false);
         char chdr[96];
-        std::snprintf(chdr, sizeof(chdr), tr("Build | Region #%u (%.0fM)", "Строительство | Регион #%u (%.0fМ)"),
-                      region_z->id, region_z->metal);
+        std::snprintf(chdr, sizeof(chdr), tr("Build | %s (%.0fM)", "Строительство | %s (%.0fМ)"),
+                      rlbl.c_str(), region_z->metal);
         font.draw_text(chdr, cx + 2, iy, 11, Color4::from_hex(0x0F172A), true);
     } else {
         font.draw_text(tr("Build (auto-select slot)", "Строительство (автовыбор слота)"), cx + 2, iy, 11, Color4::from_hex(0x334155), true);
     }
 
-    bool owned_by_me = (sel_tile && sel_tile->owner == hud.player_nation);
+    bool owned_by_me = (sel_tile && sel_tile->biome != Biome::Water && sel_tile->owner == hud.player_nation);
+    bool water_mine_tile = (sel_tile && state.is_water_adjacent_to_nation(sel_tile->id, hud.player_nation));
+    const SupplyZone* water_adj_z = water_mine_tile ? state.find_adjacent_owned_zone(sel_tile->id, hud.player_nation) : nullptr;
     int auto_target_slot = -1;
-    if (owned_by_me) {
+    if (owned_by_me || water_mine_tile) {
         if (sel_tile->slots[hud.selected_slot].type == BuildingType::None) {
             auto_target_slot = hud.selected_slot;
         } else {
@@ -2245,17 +2635,17 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
             }
         }
     }
-    bool all_slots_full = (owned_by_me && auto_target_slot < 0);
+    bool all_slots_full = ((owned_by_me || water_mine_tile) && auto_target_slot < 0);
 
     std::vector<BuildingType> build_list;
-    build_list.reserve(16);
+    build_list.reserve(18);
     for (int i = 1; i < kBuildingTypeCount; ++i) build_list.push_back(static_cast<BuildingType>(i));
     for (int ci = 0; ci < 6; ++ci) {
         if (state.custom_buildings[static_cast<size_t>(ci)].active) {
             build_list.push_back(static_cast<BuildingType>(static_cast<int>(BuildingType::Custom1) + ci));
         }
     }
-    int cols = std::max(5, static_cast<int>((build_list.size() + 1) / 2));
+    int cols = std::max(6, static_cast<int>((build_list.size() + 1) / 2));
     float g_gap = 6.0f;
     float icon_w = (center_w - g_gap * static_cast<float>(cols - 1)) / static_cast<float>(cols);
     float icon_h = (ih - 20.0f - g_gap) / 2.0f;
@@ -2265,6 +2655,7 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
         float base_cost = state.get_building_metal_cost(bt);
         float eff_cost = state.effective_metal_cost(base_cost);
         bool req_coast = state.get_building_requires_coastal(bt);
+        bool water_only = state.get_building_water_only(bt);
         std::string bname = state.get_building_display_name(bt);
         std::string bdesc = state.get_building_desc(bt);
         float btime = state.get_building_build_time(bt);
@@ -2276,22 +2667,31 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
 
         std::string reason;
         bool avail = true;
-        if (!owned_by_me) { avail = false; reason = tr("Select your own hex", "Выберите свой гекс"); }
-        else if (sel_tile->stabilization_timer > 0.0f) { avail = false; reason = tr("Hex is stabilizing", "Гекс на КД стабилизации"); }
-        else if (all_slots_full) { avail = false; reason = tr("No free slots", "Нет свободных слотов"); }
-        else if (!state.is_building_available(bt)) { avail = false; reason = tr("Disabled by session rules", "Отключено настройками сессии"); }
-        else if (req_coast && !sel_tile->is_coastal) { avail = false; reason = tr("Requires coastal hex", "Нужно побережье"); }
-        else if (!local_z || local_z->metal < eff_cost) {
-            avail = false;
-            if (local_z) {
-                const Nation* me_nat = state.find_nation(hud.player_nation);
-                char rb[128];
-                std::snprintf(rb, sizeof(rb), tr("Region #%u low M (%.0f/%.0f; global %.0f)",
-                                                 "В Регионе #%u мало М (%.0f/%.0f; общих %.0f)"),
-                              local_z->id, local_z->metal, eff_cost, me_nat ? me_nat->total_metal : 0.0f);
-                reason = rb;
-            } else {
-                reason = tr("Not enough Metal", "Недостаточно Металла");
+        const SupplyZone* pay_z = water_only ? water_adj_z : local_z;
+        if (water_only) {
+            if (!water_mine_tile) { avail = false; reason = tr("Select water hex next to your coast", "Выберите воду рядом со своим берегом"); }
+            else if (all_slots_full) { avail = false; reason = tr("No free slots", "Нет свободных слотов"); }
+            else if (!state.is_building_available(bt)) { avail = false; reason = tr("Disabled by session rules", "Отключено настройками сессии"); }
+            else if (!pay_z || pay_z->metal < eff_cost) { avail = false; reason = tr("Not enough Metal in adjacent region", "Недостаточно Металла в смежном регионе"); }
+        } else {
+            if (!owned_by_me) { avail = false; reason = tr("Select your own land hex", "Выберите свой сухопутный гекс"); }
+            else if (sel_tile->stabilization_timer > 0.0f) { avail = false; reason = tr("Hex is stabilizing", "Гекс на КД стабилизации"); }
+            else if (all_slots_full) { avail = false; reason = tr("No free slots", "Нет свободных слотов"); }
+            else if (!state.is_building_available(bt)) { avail = false; reason = tr("Disabled by session rules", "Отключено настройками сессии"); }
+            else if (req_coast && !sel_tile->is_coastal) { avail = false; reason = tr("Requires coastal hex", "Нужно побережье"); }
+            else if (!pay_z || pay_z->metal < eff_cost) {
+                avail = false;
+                if (pay_z) {
+                    const Nation* me_nat = state.find_nation(hud.player_nation);
+                    std::string rlbl = format_region_badge(*pay_z, false);
+                    char rb[128];
+                    std::snprintf(rb, sizeof(rb), tr("%s low M (%.0f/%.0f; global %.0f)",
+                                                     "%s: мало М (%.0f/%.0f; общих %.0f)"),
+                                  rlbl.c_str(), pay_z->metal, eff_cost, me_nat ? me_nat->total_metal : 0.0f);
+                    reason = rb;
+                } else {
+                    reason = tr("Not enough Metal", "Недостаточно Металла");
+                }
             }
         }
 
@@ -2688,20 +3088,39 @@ void HudRenderer::draw_diplomacy_modal(const GameState& state, HudState& hud,
     }
     ay += 33;
 
-    // Tribute & Ultimatums
-    font.draw_text(tr("Tribute & Ultimatums:", "Дань (улучшает отношения) и ультиматумы:"), rx, ay, 10, Color4::from_hex(0x475569), true);
-    ay += 16;
-    if (ui.draw_button(font, {rx, ay, bw2, 26}, tr("Tribute: +40 Metal", "Дань: +40 Металла"), mouse, clicked, false, true, Color4::from_hex(0x334155), 10)) {
+    // Tribute & Ultimatums with explicit Delivery Channel indicator
+    TransferChannel tx_ch = find_resource_transfer_channel(state, hud.player_nation, tgt->id);
+    bool has_tx_ch = (tx_ch != TransferChannel::None);
+    char txhdr[128];
+    if (has_tx_ch) {
+        std::snprintf(txhdr, sizeof(txhdr), tr("Delivery channel: %s", "Канал доставки: %s"), transfer_channel_name(tx_ch));
+    } else {
+        std::snprintf(txhdr, sizeof(txhdr), "%s", tr("No channel! Connect border or build Cargo Plane/Ship", "Нет канала! Нужна граница или груз. самолёт/корабль"));
+    }
+    font.draw_text(txhdr, rx, ay, 9, has_tx_ch ? Color4::from_hex(0x065F46) : Color4::from_hex(0xB45309), true);
+    ay += 15;
+    Rect tb1{rx, ay, bw2, 26};
+    if (ui.draw_button(font, tb1, tr("Tribute: +40 Metal", "Дань: +40 Металла"), mouse, clicked, false, has_tx_ch, Color4::from_hex(0x334155), 10)) {
         act.has_command = true;
         act.cmd.type = CommandType::SendTribute;
         act.cmd.target_nation = tgt->id;
         act.cmd.metal_amount = 40.0f;
     }
-    if (ui.draw_button(font, {rx + bw2 + 10, ay, bw2, 26}, tr("Tribute: +40 Energy", "Дань: +40 Энергии"), mouse, clicked, false, true, Color4::from_hex(0x0F766E), 10)) {
+    Rect tb2{rx + bw2 + 10, ay, bw2, 26};
+    if (ui.draw_button(font, tb2, tr("Tribute: +40 Energy", "Дань: +40 Энергии"), mouse, clicked, false, has_tx_ch, Color4::from_hex(0x0F766E), 10)) {
         act.has_command = true;
         act.cmd.type = CommandType::SendTribute;
         act.cmd.target_nation = tgt->id;
         act.cmd.energy_amount = 40.0f;
+    }
+    if (!has_tx_ch && (tb1.contains(mouse) || tb2.contains(mouse))) {
+        hud.has_tooltip = true;
+        hud.tooltip_anchor = tb1.contains(mouse) ? tb1 : tb2;
+        hud.tooltip_title = tr("Resource Transfer Blocked", "Передача ресурсов недоступна");
+        hud.tooltip_cost.clear();
+        hud.tooltip_desc = tr("Requires a connected land border (or transit access), a Cargo Plane, or a reachable Cargo Ship.",
+                              "Нужна общая сухопутная граница (или право прохода), грузовой самолёт или достижимый грузовой корабль.");
+        hud.tooltip_reason = tr("No delivery channel", "Нет канала доставки");
     }
     ay += 32;
     if (ui.draw_button(font, {rx, ay, bw2, 26}, tr("Ultimatum: 50M", "Ультиматум: 50М"), mouse, clicked, false, st != DiploStatus::War, Color4::from_hex(0xB91C1C), 10)) {
@@ -2994,31 +3413,31 @@ void HudRenderer::draw_session_settings_modal(const GameState& state, HudState& 
         font.draw_text(tr("Toggle individual buildings (click to enable/disable construction):",
                           "Включение и отключение построек (клик по карточке):"), x, y, 11, Color4::from_hex(0x334155), true);
         y += 24.0f;
-        float bw2 = (w - 12.0f) * 0.5f;
+        float bw3 = (w - 20.0f) / 3.0f;
         float bh_card = 56.0f;
         for (int i = 1; i < kBuildingTypeCount; ++i) {
             auto bt = static_cast<BuildingType>(i);
             bool dis = draft.is_building_disabled(bt);
-            int col = (i - 1) % 2;
-            int row = (i - 1) / 2;
-            Rect br{x + col * (bw2 + 12.0f), y + row * (bh_card + 8.0f), bw2, bh_card};
+            int col = (i - 1) % 3;
+            int row = (i - 1) / 3;
+            Rect br{x + col * (bw3 + 10.0f), y + row * (bh_card + 8.0f), bw3, bh_card};
             bool hov = can_edit && br.contains(mouse);
             ui.draw_solid_rect(br, 10.0f,
                                dis ? Color4::from_hex(0xFEE2E2, hov ? 0.96f : 0.80f)
                                    : Color4::from_hex(0xECFDF5, hov ? 0.96f : 0.82f),
                                dis ? Color4::from_hex(0xEF4444, 0.72f)
                                    : Color4::from_hex(0x10B981, 0.65f));
-            draw_building_icon(ui, bt, {br.x + 12.0f, br.y + 12.0f, 32.0f, 32.0f}, kIconMonoDark, dis ? 0.35f : 1.0f);
-            font.draw_text(building_name_tr(bt), br.x + 54.0f, br.y + 10.0f, 12,
+            draw_building_icon(ui, bt, {br.x + 10.0f, br.y + 13.0f, 30.0f, 30.0f}, kIconMonoDark, dis ? 0.35f : 1.0f);
+            font.draw_text(building_name_tr(bt), br.x + 48.0f, br.y + 11.0f, 11,
                            dis ? Color4::from_hex(0x991B1B) : Color4::from_hex(0x0F172A), true);
-            font.draw_text(dis ? tr("DISABLED", "ОТКЛЮЧЕНО") : tr("ENABLED", "ВКЛЮЧЕНО"), br.x + 54.0f, br.y + 30.0f, 9,
+            font.draw_text(dis ? tr("DISABLED", "ОТКЛЮЧЕНО") : tr("ENABLED", "ВКЛЮЧЕНО"), br.x + 48.0f, br.y + 31.0f, 9,
                            dis ? Color4::from_hex(0xDC2626) : Color4::from_hex(0x059669), true);
             if (clicked && hov) {
                 draft.set_building_disabled(bt, !dis);
                 changed = true;
             }
         }
-        y += 5.0f * (bh_card + 8.0f) + 10.0f;
+        y += 4.0f * (bh_card + 8.0f) + 12.0f;
         if (can_edit) {
             if (ui.draw_button(font, {x, y, 200.0f, 28.0f}, tr("Enable All Buildings", "Включить все постройки"),
                                mouse, clicked, false, true, Color4::from_hex(0x059669), 10)) {
@@ -3207,13 +3626,16 @@ void HudRenderer::draw_stats_modal(const GameState& state, HudState& hud,
             if (y + 34 > mr.y + mr.h - 14) break;
             ui.draw_solid_rect({x, y, w, 30}, 9.0f,
                                z.is_isolated ? Color4::from_hex(0xFEF3C7, 0.85f) : Color4{1, 1, 1, 0.72f});
-            char zb[160];
-            std::snprintf(zb, sizeof(zb), "#%u (%d гекс.)  М:%.0f (%+.1f)  Э:%.0f (%+.1f)  Лог.М:%+.1f  Лог.Э:%+.1f %s",
-                          z.id, static_cast<int>(z.tiles.size()), z.metal, z.metal_net_rate,
+            std::string rlbl = format_region_badge(z, false);
+            int r_pct = raw_processing_pct(z.raw_extracted_rate, z.factory_cap_rate);
+            char zb[192];
+            std::snprintf(zb, sizeof(zb), tr("%s (%d hex)  M:%.0f (%+.1f)  E:%.0f (%+.1f)  Raw:%.1f/%.1f (%d%%)  Log:%+.1f/%+.1f",
+                                             "%s (%d г.)  М:%.0f (%+.1f)  Э:%.0f (%+.1f)  Сырьё:%.1f/%.1f (%d%%)  Лог:%+.1f/%+.1f"),
+                          rlbl.c_str(), static_cast<int>(z.tiles.size()), z.metal, z.metal_net_rate,
                           z.energy, z.energy_prod_rate - z.energy_upkeep_rate,
-                          z.inbound_metal_rate, z.inbound_energy_rate,
-                          z.is_isolated ? "[ИЗОЛ.]" : "");
-            font.draw_text(zb, x + 10, y + 8, 10, Color4::from_hex(0x1E293B));
+                          z.raw_extracted_rate, z.factory_cap_rate, r_pct,
+                          z.inbound_metal_rate, z.inbound_energy_rate);
+            font.draw_text(zb, x + 10, y + 8, 9, Color4::from_hex(0x1E293B));
             y += 34;
         }
     } else if (hud.stats_tab == 1) {
@@ -3492,39 +3914,308 @@ void HudRenderer::draw_comp_modal(const GameState& state, HudState& hud,
     }
 }
 
+void HudRenderer::draw_expanded_div_menu(const GameState& state, HudState& hud,
+                                         UiGlassRenderer& ui, FontRenderer& font,
+                                         float view_w, float view_h, Vec2 mouse, bool clicked, HudAction& act) {
+    TileId tid = hud.expanded_div_menu_tile;
+    if (tid < 0 || tid >= static_cast<TileId>(state.tiles.size())) {
+        hud.expanded_div_menu_tile = kInvalidTile;
+        return;
+    }
+
+    std::vector<const Division*> divs;
+    int my_cnt = 0;
+    float my_eff = 0.0f;
+    for (const auto& d : state.divisions) {
+        if (!d.embarked && d.tile == tid && !d.is_empty()) {
+            divs.push_back(&d);
+            if (d.owner == hud.player_nation) {
+                ++my_cnt;
+                my_eff += d.effective_size();
+            }
+        }
+    }
+    if (divs.empty()) {
+        hud.expanded_div_menu_tile = kInvalidTile;
+        return;
+    }
+    std::sort(divs.begin(), divs.end(), [&](const Division* a, const Division* b) {
+        bool af = (a->owner == hud.player_nation);
+        bool bf = (b->owner == hud.player_nation);
+        if (af != bf) return af;
+        return a->id < b->id;
+    });
+
+    const int max_rows = 6;
+    const int total = static_cast<int>(divs.size());
+    const int max_scroll = std::max(0, total - max_rows);
+    hud.expanded_div_menu_scroll = clamp_val(hud.expanded_div_menu_scroll, 0, max_scroll);
+    int vis_rows = std::min(max_rows, total);
+
+    float mw = 232.0f;
+    float mh = 58.0f + vis_rows * 24.0f + (max_scroll > 0 ? 24.0f : 0.0f);
+    float mx = clamp_val(hud.expanded_div_menu_anchor_px.x + 24.0f, 10.0f, view_w - mw - 10.0f);
+    float my = clamp_val(hud.expanded_div_menu_anchor_px.y - mh * 0.5f, 58.0f, view_h - mh - 180.0f);
+    Rect panel{mx, my, mw, mh};
+    blocked_rects_.push_back(panel);
+    ui.draw_glass_panel(panel, 11.0f, {0.97f, 0.985f, 1.0f, 0.94f}, {1.0f, 1.0f, 1.0f, 0.96f}, 0.22f);
+
+    char hdr[64];
+    std::snprintf(hdr, sizeof(hdr), tr("Hex #%d · %d divs", "Гекс #%d · %d див."), tid, total);
+    font.draw_text(hdr, panel.x + 10.0f, panel.y + 7.0f, 11, Color4::from_hex(0x0F172A), true);
+    if (my_eff > kSoftStackCap) {
+        char ov[24];
+        std::snprintf(ov, sizeof(ov), tr("STK %.0f!", "СТК %.0f!"), my_eff);
+        font.draw_text_right(ov, panel.x + panel.w - 30.0f, panel.y + 8.0f, 8, Color4::from_hex(0xD97706), true);
+    }
+    if (ui.draw_button(font, {panel.x + panel.w - 26.0f, panel.y + 5.0f, 19.0f, 19.0f}, "×",
+                       mouse, clicked, false, true, Color4::from_hex(0x64748B), 10)) {
+        hud.expanded_div_menu_tile = kInvalidTile;
+        return;
+    }
+
+    // Compact select-all & merge-all buttons for friendly divisions on this hex
+    float bw2 = (panel.w - 24.0f) * 0.5f;
+    char sab[32];
+    std::snprintf(sab, sizeof(sab), tr("All (%d)", "Все (%d)"), my_cnt);
+    if (ui.draw_button(font, {panel.x + 10.0f, panel.y + 27.0f, bw2, 20.0f}, sab,
+                       mouse, clicked, false, my_cnt > 0, Color4::from_hex(0x2563EB), 9)) {
+        hud.selected_tile = tid;
+        act.select_tile_divisions = true;
+    }
+    if (ui.draw_button(font, {panel.x + 14.0f + bw2, panel.y + 27.0f, bw2, 20.0f},
+                       tr("Merge", "Слить"), mouse, clicked, false, my_cnt >= 2, Color4::from_hex(0x059669), 9)) {
+        act.merge_tile_divisions = true;
+        act.merge_tile_id = tid;
+    }
+
+    float ry = panel.y + 52.0f;
+    for (int i = hud.expanded_div_menu_scroll; i < total && i < hud.expanded_div_menu_scroll + max_rows; ++i) {
+        const Division* d = divs[static_cast<size_t>(i)];
+        bool friendly = (d->owner == hud.player_nation);
+        bool is_sel = (std::find(hud.selected_divisions.begin(), hud.selected_divisions.end(), d->id) != hud.selected_divisions.end());
+        Rect row{panel.x + 8.0f, ry, panel.w - 16.0f, 21.0f};
+        bool hov = row.contains(mouse);
+        ui.draw_solid_rect(row, 6.0f,
+                           is_sel ? Color4::from_hex(0xFEF3C7, 0.96f)
+                                  : (hov ? Color4{1.0f, 1.0f, 1.0f, 0.96f} : Color4{0.94f, 0.97f, 1.0f, 0.72f}),
+                           is_sel ? Color4::from_hex(0xF59E0B, 0.90f) : Color4{0.82f, 0.87f, 0.92f, 0.65f});
+        Color4 ncol = Color4::from_hex(0x475569);
+        if (const auto* n = state.find_nation(d->owner)) ncol = n->color;
+        ui.draw_circle({row.x + 10.0f, row.y + 10.5f}, 4.0f, ncol, {1, 1, 1, 0.9f});
+
+        char lbuf[48];
+        std::snprintf(lbuf, sizeof(lbuf), "#%u  %dL/%dH", d->id, d->displayed_light(), d->displayed_heavy());
+        font.draw_text(lbuf, row.x + 20.0f, row.y + 4.5f, 10, Color4::from_hex(0x0F172A), true);
+
+        const char* st_txt = d->in_combat ? tr("FIGHT", "БОЙ")
+                           : (d->is_encircled ? tr("CUT", "КОТ.")
+                           : (!d->path.empty() ? tr("MOVE", "МАРШ") : ""));
+        if (st_txt[0] != '\0') {
+            font.draw_text_right(st_txt, row.x + row.w - 7.0f, row.y + 5.5f, 8,
+                                 d->in_combat ? Color4::from_hex(0xDC2626) : Color4::from_hex(0x0284C7), true);
+        }
+
+        if (clicked && hov && friendly) {
+            act.select_single_division = true;
+            act.select_single_div_id = d->id;
+            act.select_div_additive = (SDL_GetModState() & KMOD_SHIFT) != 0;
+        }
+        ry += 24.0f;
+    }
+
+    if (max_scroll > 0) {
+        if (ui.draw_button(font, {panel.x + 10.0f, ry + 1.0f, 48.0f, 19.0f}, tr("Up", "Выше"),
+                           mouse, clicked, false, hud.expanded_div_menu_scroll > 0, Color4::from_hex(0x64748B), 9)) {
+            hud.expanded_div_menu_scroll = std::max(0, hud.expanded_div_menu_scroll - 1);
+        }
+        if (ui.draw_button(font, {panel.x + 62.0f, ry + 1.0f, 48.0f, 19.0f}, tr("Down", "Ниже"),
+                           mouse, clicked, false, hud.expanded_div_menu_scroll < max_scroll, Color4::from_hex(0x64748B), 9)) {
+            hud.expanded_div_menu_scroll = std::min(max_scroll, hud.expanded_div_menu_scroll + 1);
+        }
+        char pg[48];
+        std::snprintf(pg, sizeof(pg), "%d-%d / %d", hud.expanded_div_menu_scroll + 1,
+                      std::min(total, hud.expanded_div_menu_scroll + max_rows), total);
+        font.draw_text_right(pg, panel.x + panel.w - 10.0f, ry + 5.0f, 8, Color4::from_hex(0x475569));
+    }
+}
+
+void HudRenderer::draw_planet_switcher(const GameState& state, HudState& /*hud*/,
+                                       UiGlassRenderer& ui, FontRenderer& font,
+                                       float view_w, Vec2 mouse, bool clicked, HudAction& act) {
+    int pcount = 1 + static_cast<int>(state.extra_planets.size());
+    float pill_w = 112.0f;
+    float bar_w = std::min(view_w - 40.0f, pcount * (pill_w + 6.0f) + (state.transits.empty() ? 16.0f : 94.0f));
+    Rect bar{view_w * 0.5f - bar_w * 0.5f, 54.0f, bar_w, 30.0f};
+    blocked_rects_.push_back(bar);
+    ui.draw_glass_panel(bar, 15.0f, {0.96f, 0.985f, 1.0f, 0.88f}, {1.0f, 1.0f, 1.0f, 0.94f}, 0.14f);
+
+    float px = bar.x + 8.0f;
+    if (ui.draw_button(font, {px, bar.y + 4.0f, pill_w, 22.0f}, state.active_planet_name,
+                       mouse, clicked, true, true, Color4::from_hex(0x2563EB), 10)) {
+        // Already active planet
+    }
+    px += pill_w + 6.0f;
+    for (const auto& pl : state.extra_planets) {
+        if (ui.draw_button(font, {px, bar.y + 4.0f, pill_w, 22.0f}, pl.name,
+                           mouse, clicked, false, true, Color4::from_hex(0x475569), 10)) {
+            act.switch_planet = true;
+            act.switch_planet_id = pl.id;
+        }
+        px += pill_w + 6.0f;
+    }
+    if (!state.transits.empty()) {
+        char tb[32];
+        std::snprintf(tb, sizeof(tb), tr("Transit: %zu", "Перелёт: %zu"), state.transits.size());
+        font.draw_text(tb, px + 4.0f, bar.y + 8.0f, 10, Color4::from_hex(0xD97706), true);
+    }
+}
+
+void HudRenderer::draw_mod_panels(const GameState& /*state*/, HudState& hud,
+                                  UiGlassRenderer& ui, FontRenderer& font,
+                                  float view_w, float view_h, Vec2 mouse, bool clicked, bool lmb_held, HudAction& act) {
+    if (!hud.mod_panels) return;
+    for (auto& panel : *hud.mod_panels) {
+        if (!panel.visible) continue;
+        Rect r{panel.rect.x, panel.rect.y, panel.rect.w, panel.rect.h};
+        r.x = clamp_val(r.x, 8.0f, std::max(8.0f, view_w - r.w - 8.0f));
+        r.y = clamp_val(r.y, 48.0f, std::max(48.0f, view_h - r.h - 140.0f));
+        blocked_rects_.push_back(r);
+        ui.draw_glass_panel(r, 14.0f, {0.97f, 0.985f, 1.0f, 0.93f}, {1.0f, 1.0f, 1.0f, 0.95f}, 0.22f);
+
+        font.draw_text(panel.title, r.x + 14.0f, r.y + 10.0f, 13, Color4::from_hex(0x0F172A), true);
+        if (ui.draw_button(font, {r.x + r.w - 32.0f, r.y + 7.0f, 24.0f, 22.0f}, "X",
+                           mouse, clicked, false, true, Color4::from_hex(0x64748B), 10)) {
+            panel.visible = false;
+            if (hud.focused_mod_panel_id == panel.id) {
+                hud.focused_mod_panel_id.clear();
+                hud.focused_mod_widget_id.clear();
+            }
+            continue;
+        }
+
+        // Render widgets top-down
+        float wx = r.x + 12.0f;
+        float wy = r.y + 38.0f;
+        float max_w = r.w - 24.0f;
+        float cur_x = wx;
+        float row_h = 0.0f;
+
+        for (size_t i = 0; i < panel.widgets.size(); ++i) {
+            auto& w = panel.widgets[i];
+            if (w.kind == mods::ModWidgetKind::Label) {
+                if (row_h > 0.0f) { wy += row_h + 6.0f; cur_x = wx; row_h = 0.0f; }
+                font.draw_text(w.text, wx, wy, 11, w.color, true);
+                wy += 18.0f;
+            } else if (w.kind == mods::ModWidgetKind::Button) {
+                if (!w.same_row && row_h > 0.0f) { wy += row_h + 6.0f; cur_x = wx; row_h = 0.0f; }
+                float bw = clamp_val(font.measure_text(w.text, 11, true).x + 24.0f, 76.0f, max_w);
+                if (cur_x + bw > wx + max_w) { wy += row_h + 6.0f; cur_x = wx; row_h = 0.0f; }
+                if (ui.draw_button(font, {cur_x, wy, bw, 25.0f}, w.text,
+                                   mouse, clicked, false, true, w.color, 10)) {
+                    act.mod_ui_button = true;
+                    act.mod_panel_id = panel.id;
+                    act.mod_widget_id = w.id;
+                }
+                cur_x += bw + 6.0f;
+                row_h = std::max(row_h, 25.0f);
+            } else if (w.kind == mods::ModWidgetKind::Input) {
+                if (row_h > 0.0f) { wy += row_h + 6.0f; cur_x = wx; row_h = 0.0f; }
+                bool is_focused = (hud.focused_mod_panel_id == panel.id && hud.focused_mod_widget_id == w.id);
+                TextInputSpec spec;
+                spec.max_bytes = 180;
+                spec.placeholder = w.placeholder;
+                Rect ir{wx, wy, max_w - 62.0f, 26.0f};
+                if (ui.draw_text_input(font, ir, w.value, is_focused, mouse, clicked, lmb_held, spec,
+                                       Color4::from_hex(0x2563EB, 0.95f), 11, 6.0f)) {
+                    hud.focused_mod_panel_id = panel.id;
+                    hud.focused_mod_widget_id = w.id;
+                }
+                if (ui.draw_button(font, {wx + max_w - 56.0f, wy, 56.0f, 26.0f}, tr("Run", "Пуск"),
+                                   mouse, clicked, true, true, Color4::from_hex(0x2563EB), 10)) {
+                    act.mod_ui_submit = true;
+                    act.mod_panel_id = panel.id;
+                    act.mod_widget_id = w.id;
+                    act.mod_input_value = w.value;
+                    w.value.clear();
+                }
+                wy += 32.0f;
+            }
+        }
+        if (row_h > 0.0f) wy += row_h + 8.0f;
+
+        // Scrollable console / status log viewport filling the rest of the panel
+        float log_h = (r.y + r.h - 10.0f) - wy;
+        if (log_h >= 36.0f) {
+            Rect lb{wx, wy, max_w, log_h};
+            ui.draw_solid_rect(lb, 8.0f, Color4{0.93f, 0.96f, 0.99f, 0.80f}, Color4{0.12f, 0.16f, 0.22f, 0.14f});
+            int max_lines = std::max(1, static_cast<int>((log_h - 10.0f) / 15.0f));
+            int total = static_cast<int>(panel.log_lines.size());
+            int start = std::max(0, total - max_lines);
+            float ly = lb.y + 6.0f;
+            for (int li = start; li < total; ++li) {
+                font.draw_text(panel.log_lines[static_cast<size_t>(li)].first, lb.x + 8.0f, ly, 10,
+                               panel.log_lines[static_cast<size_t>(li)].second);
+                ly += 15.0f;
+            }
+        }
+    }
+}
+
 void HudRenderer::draw_tooltip(const HudState& hud, UiGlassRenderer& ui, FontRenderer& font,
                                float view_w, float view_h) {
     std::string unavail_prefix = tr("Unavailable: ", "Недоступно: ");
+    const float max_inner_cap = 412.0f;
     float max_line = font.measure_text(hud.tooltip_title, 12, true).x;
     if (!hud.tooltip_cost.empty()) max_line = std::max(max_line, font.measure_text(hud.tooltip_cost, 10, true).x);
     if (!hud.tooltip_desc.empty()) max_line = std::max(max_line, font.measure_text(hud.tooltip_desc, 10, false).x);
     if (!hud.tooltip_reason.empty()) max_line = std::max(max_line, font.measure_text(unavail_prefix + hud.tooltip_reason, 10, true).x);
-    float max_w = clamp_val(max_line + 26.0f, 240.0f, 380.0f);
-    float h = 38.0f;
-    if (!hud.tooltip_cost.empty()) h += 16.0f;
-    if (!hud.tooltip_desc.empty()) h += 18.0f;
-    if (!hud.tooltip_reason.empty()) h += 18.0f;
+    float inner_w = clamp_val(max_line, 214.0f, max_inner_cap);
+    float max_w = inner_w + 26.0f;
+
+    auto title_lines = wrap_text_lines(font, hud.tooltip_title, 12, true, inner_w);
+    auto cost_lines = wrap_text_lines(font, hud.tooltip_cost, 10, true, inner_w);
+    auto desc_lines = wrap_text_lines(font, hud.tooltip_desc, 10, false, inner_w);
+    auto reason_lines = hud.tooltip_reason.empty()
+        ? std::vector<std::string>{}
+        : wrap_text_lines(font, unavail_prefix + hud.tooltip_reason, 10, true, inner_w);
+
+    float h = 16.0f + title_lines.size() * 16.0f + cost_lines.size() * 14.0f +
+              desc_lines.size() * 14.0f + reason_lines.size() * 14.0f +
+              ((!cost_lines.empty() ? 3.0f : 0.0f) + (!desc_lines.empty() ? 3.0f : 0.0f) + (!reason_lines.empty() ? 3.0f : 0.0f));
 
     float tx = clamp_val(hud.tooltip_anchor.x + hud.tooltip_anchor.w * 0.5f - max_w * 0.5f, 12.0f, view_w - max_w - 12.0f);
     float ty = hud.tooltip_anchor.y - h - 10.0f;
     if (ty < 12.0f) ty = hud.tooltip_anchor.y + hud.tooltip_anchor.h + 8.0f;
 
     Rect tr_r{tx, ty, max_w, h};
-    ui.draw_glass_panel(tr_r, 12.0f, {0.985f, 0.992f, 1.0f, 0.90f}, {1, 1, 1, 0.96f}, 0.16f);
+    ui.draw_glass_panel(tr_r, 12.0f, {0.985f, 0.992f, 1.0f, 0.94f}, {1, 1, 1, 0.98f}, 0.16f);
 
-    float cy = tr_r.y + 9.0f;
-    font.draw_text(hud.tooltip_title, tr_r.x + 12, cy, 12, Color4::from_hex(0x0F172A), true);
-    cy += 18.0f;
-    if (!hud.tooltip_cost.empty()) {
-        font.draw_text(hud.tooltip_cost, tr_r.x + 12, cy, 10, Color4::from_hex(0x0369A1), true);
+    float cy = tr_r.y + 8.0f;
+    for (const auto& ln : title_lines) {
+        font.draw_text(ln, tr_r.x + 12.0f, cy, 12, Color4::from_hex(0x0F172A), true);
         cy += 16.0f;
     }
-    if (!hud.tooltip_desc.empty()) {
-        font.draw_text(hud.tooltip_desc, tr_r.x + 12, cy, 10, Color4::from_hex(0x334155));
-        cy += 18.0f;
+    if (!cost_lines.empty()) {
+        cy += 2.0f;
+        for (const auto& ln : cost_lines) {
+            font.draw_text(ln, tr_r.x + 12.0f, cy, 10, Color4::from_hex(0x0369A1), true);
+            cy += 14.0f;
+        }
     }
-    if (!hud.tooltip_reason.empty()) {
-        font.draw_text(unavail_prefix + hud.tooltip_reason, tr_r.x + 12, cy, 10, Color4::from_hex(0xDC2626), true);
+    if (!desc_lines.empty()) {
+        cy += 3.0f;
+        for (const auto& ln : desc_lines) {
+            font.draw_text(ln, tr_r.x + 12.0f, cy, 10, Color4::from_hex(0x334155));
+            cy += 14.0f;
+        }
+    }
+    if (!reason_lines.empty()) {
+        cy += 3.0f;
+        for (const auto& ln : reason_lines) {
+            font.draw_text(ln, tr_r.x + 12.0f, cy, 10, Color4::from_hex(0xDC2626), true);
+            cy += 14.0f;
+        }
     }
 }
 

@@ -213,9 +213,17 @@ void AiController::evaluate_zone_economy(Simulation& sim, NationId nid, const Su
     int seaports = count_zone_building(st, z, BuildingType::Seaport);
     int aa_count = count_zone_building(st, z, BuildingType::AntiAir);
     int silos = count_zone_building(st, z, BuildingType::MissileSilo);
+    int depots = count_zone_building(st, z, BuildingType::StorageDepot);
 
     bool is_easy = (diff.id == AiDifficulty::Easy);
     bool needs_transport = has_overseas_theater(st, nid, z);
+    bool needs_ob_channel = false;
+    for (const auto& ob : st.diplomacy.obligations) {
+        if (ob.from == nid && find_resource_transfer_channel(st, nid, ob.to) == TransferChannel::None) {
+            needs_ob_channel = true;
+            break;
+        }
+    }
     AiPersonality pers = AiPersonality::Balanced;
     if (const auto* me = st.find_nation(nid)) pers = me->ai_personality;
     int max_mines = (pers == AiPersonality::Economist) ? 6 : 4;
@@ -245,6 +253,9 @@ void AiController::evaluate_zone_economy(Simulation& sim, NationId nid, const Su
         return false;
     };
 
+    // 0. Urgent obligation delivery channel: build Airport if we owe resources with no channel
+    if (needs_ob_channel && airports == 0 && try_build(BuildingType::Airport, false, false, false)) return;
+
     // 1. Maintain Energy surplus
     if ((net_e < 5.5f || z.energy < 45.0f) && reactors < static_cast<int>(z.tiles.size())) {
         if (try_build(BuildingType::Reactor, false, false, false)) return;
@@ -256,6 +267,12 @@ void AiController::evaluate_zone_economy(Simulation& sim, NationId nid, const Su
     }
     if (factories == 0 || (z.raw_extracted_rate > z.factory_cap_rate + 1.5f && factories < max_facs)) {
         if (try_build(BuildingType::Factory, false, false, false)) return;
+    }
+
+    // 2b. Expand storage capacity when approaching regional Metal or Energy cap
+    int max_depots = (pers == AiPersonality::Economist) ? 3 : 2;
+    if (depots < max_depots && (z.metal >= z.metal_cap * 0.82f || z.energy >= z.energy_cap * 0.88f)) {
+        if (try_build(BuildingType::StorageDepot, false, false, false)) return;
     }
 
     // 3. Logistics & overseas transport infrastructure (Seaport / Airport)
@@ -276,6 +293,39 @@ void AiController::evaluate_zone_economy(Simulation& sim, NationId nid, const Su
             try_build(BuildingType::Wall, false, false, true)) return;
         if (aa_count < max_aa && st.sim_time > 45.0f && z.metal > cost_of(BuildingType::AntiAir) + 20.0f &&
             try_build(BuildingType::AntiAir, false, false, false)) return;
+        // Deploy defensive Sea Mines adjacent to owned coastal hexes during active wars
+        if (!st.rules.is_building_disabled(BuildingType::SeaMine) &&
+            z.metal > cost_of(BuildingType::SeaMine) + 40.0f) {
+            bool at_war = false;
+            for (const auto& on : st.nations) {
+                if (on.id != nid && on.alive && st.diplomacy.are_at_war(nid, on.id)) { at_war = true; break; }
+            }
+            if (at_war) {
+                int adj_mines = 0;
+                TileId mine_water = kInvalidTile;
+                for (TileId tid : z.tiles) {
+                    if (!st.tiles[tid].is_coastal) continue;
+                    for (TileId nb : st.tiles[tid].neighbors) {
+                        if (nb < 0 || nb >= static_cast<TileId>(st.tiles.size()) ||
+                            st.tiles[nb].biome != Biome::Water) continue;
+                        bool has_free = false;
+                        for (const auto& sl : st.tiles[nb].slots) {
+                            if (sl.type == BuildingType::SeaMine && sl.slot_owner == nid) ++adj_mines;
+                            if (sl.type == BuildingType::None) has_free = true;
+                        }
+                        if (has_free && mine_water == kInvalidTile) mine_water = nb;
+                    }
+                }
+                if (adj_mines < 3 && mine_water != kInvalidTile) {
+                    GameCommand cmd;
+                    cmd.type = CommandType::BuildStructure;
+                    cmd.tile = mine_water;
+                    cmd.slot = 0;
+                    cmd.sub_type = static_cast<uint8_t>(BuildingType::SeaMine);
+                    if (sim.apply_command(cmd, nid)) { ++action_counter_; return; }
+                }
+            }
+        }
         if (airports < 1 && st.sim_time > 50.0f && z.metal > cost_of(BuildingType::Airport) &&
             try_build(BuildingType::Airport, false, false, false)) return;
         if (seaports < 1 && st.sim_time > 55.0f && z.metal > cost_of(BuildingType::Seaport) &&
@@ -337,7 +387,13 @@ void AiController::evaluate_military_production(Simulation& sim, NationId nid, c
                     }
                 }
                 AirUnitType pick = AirUnitType::FighterBomber;
-                if (z.is_isolated && cargo < 2 && !st.rules.is_air_type_disabled(AirUnitType::CargoPlane)) pick = AirUnitType::CargoPlane;
+                bool ob_air = false;
+                for (const auto& ob : st.diplomacy.obligations) {
+                    if (ob.from == nid && find_resource_transfer_channel(st, nid, ob.to) == TransferChannel::None) {
+                        ob_air = true; break;
+                    }
+                }
+                if ((z.is_isolated || ob_air) && cargo < (ob_air ? 1 : 2) && !st.rules.is_air_type_disabled(AirUnitType::CargoPlane)) pick = AirUnitType::CargoPlane;
                 else if (((needs_transport && trans == 0) || (fighters >= 2 && trans == 0 && diff.id != AiDifficulty::Easy)) &&
                          !st.rules.is_air_type_disabled(AirUnitType::TransportPlane)) {
                     pick = AirUnitType::TransportPlane;
@@ -363,7 +419,13 @@ void AiController::evaluate_military_production(Simulation& sim, NationId nid, c
                     }
                 }
                 NavalUnitType pick = NavalUnitType::Warship;
-                if (z.is_isolated && cargo < 2 && !st.rules.is_naval_type_disabled(NavalUnitType::CargoShip)) pick = NavalUnitType::CargoShip;
+                bool ob_sea = false;
+                for (const auto& ob : st.diplomacy.obligations) {
+                    if (ob.from == nid && find_resource_transfer_channel(st, nid, ob.to) == TransferChannel::None) {
+                        ob_sea = true; break;
+                    }
+                }
+                if ((z.is_isolated || ob_sea) && cargo < (ob_sea ? 1 : 2) && !st.rules.is_naval_type_disabled(NavalUnitType::CargoShip)) pick = NavalUnitType::CargoShip;
                 else if (((needs_transport && trans == 0) || (warships >= 1 && trans == 0)) &&
                          !st.rules.is_naval_type_disabled(NavalUnitType::TransportShip)) pick = NavalUnitType::TransportShip;
                 if (!st.rules.is_naval_type_disabled(pick)) {

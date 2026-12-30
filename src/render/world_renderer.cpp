@@ -190,6 +190,15 @@ void WorldRenderer::update_tile_attributes(const GameState& state, const WorldRe
                 base = n_col.lighten(0.32f);
             }
         }
+        // Subtle secondary-planet surface tint (identity {1,1,1,1} on Homeworld)
+        const Color4& ptint = state.active_planet_surface_tint;
+        if (std::abs(ptint.r - 1.0f) > 0.01f || std::abs(ptint.g - 1.0f) > 0.01f || std::abs(ptint.b - 1.0f) > 0.01f) {
+            if (t.biome == Biome::Water) {
+                base = base.mix(ptint, 0.30f);
+            } else {
+                base = {base.r * ptint.r, base.g * ptint.g, base.b * ptint.b, base.a};
+            }
+        }
 
         Color4 cap_col = Color4::from_hex(0x1E293B);
         if (t.capturing_nation != kNeutralNation) {
@@ -310,12 +319,12 @@ void WorldRenderer::draw_building_miniatures(const GameState& state, const Camer
     const float unit_s = state.avg_tile_radius * 0.21f;
 
     for (const auto& t : state.tiles) {
-        if (t.biome == Biome::Water || t.owner == kNeutralNation) continue;
         bool has_any = false;
         for (const auto& s : t.slots) if (s.type != BuildingType::None) { has_any = true; break; }
         if (!has_any) continue;
+        if (t.biome != Biome::Water && t.owner == kNeutralNation) continue;
 
-        float base_alt = (t.biome == Biome::Highlands) ? 0.50f : 0.16f;
+        float base_alt = (t.biome == Biome::Highlands) ? 0.50f : (t.biome == Biome::Water ? 0.04f : 0.16f);
         Vec3 ref = std::abs(t.center.y) < 0.9f ? Vec3{0, 1, 0} : Vec3{1, 0, 0};
         Vec3 tx = ref.cross(t.center).normalized();
         Vec3 ty = t.center.cross(tx).normalized();
@@ -456,6 +465,22 @@ void WorldRenderer::draw_building_miniatures(const GameState& state, const Camer
                             unit_s * 0.14f, unit_s * 0.14f, base_alt + 0.38f * h_sc, base_alt + 0.86f * h_sc, col_dark, col_dark);
                     add_box(t.center, org, bx, by, -unit_s * 0.46f, -unit_s * 0.10f,
                             unit_s * 0.46f, unit_s * 0.10f, base_alt + 0.82f * h_sc, base_alt + 1.16f * h_sc, col_light, col_slate);
+                    break;
+
+                case BuildingType::StorageDepot:
+                    // Twin storage silos + reinforced warehouse bay
+                    add_box(t.center, org, bx, by, -unit_s * 0.84f, -unit_s * 0.52f,
+                            unit_s * 0.10f, unit_s * 0.52f, base_alt, base_alt + 0.62f * h_sc, w_col, col_slate);
+                    add_prism(t.center, (org + bx * unit_s * 0.46f + by * unit_s * 0.28f).normalized(), bx, by,
+                              unit_s * 0.34f, 8, base_alt, base_alt + 0.90f * h_sc, col_light, col_dark);
+                    add_prism(t.center, (org + bx * unit_s * 0.46f - by * unit_s * 0.28f).normalized(), bx, by,
+                              unit_s * 0.34f, 8, base_alt, base_alt + 0.78f * h_sc, col_light, col_dark);
+                    break;
+
+                case BuildingType::SeaMine:
+                    // Floating contact mine with dark body & top cap
+                    add_prism(t.center, org, bx, by, unit_s * 0.36f, 8, base_alt, base_alt + 0.40f * h_sc, col_dark, col_slate);
+                    add_cone(t.center, org, bx, by, unit_s * 0.24f, 6, base_alt + 0.40f * h_sc, base_alt + 0.66f * h_sc, col_dark);
                     break;
 
                 default:
@@ -997,6 +1022,8 @@ void WorldRenderer::render_world_markers(const GameState& state, const Camera& c
                                          UiGlassRenderer& ui, FontRenderer& font,
                                          float view_w, float view_h,
                                          const WorldRenderInput& input) {
+    last_div_hits_.clear();
+    last_cluster_hits_.clear();
     if (input.in_lobby) {
         // Only show subtle nation name pins in lobby
         for (const auto& n : state.nations) {
@@ -1115,49 +1142,162 @@ void WorldRenderer::render_world_markers(const GameState& state, const Camera& c
         }
     }
 
-    // 3. Divisions grouped neatly on tiles (clickable pill badges)
-    std::unordered_map<TileId, int> tile_div_idx;
+    // 3. Divisions grouped by (tile, moving_next_tile) so marching stacks glide smoothly together
+    auto div_world_pos_alt = [&](const Division& d) -> std::pair<Vec3, float> {
+        const auto& t0 = state.tiles[static_cast<size_t>(d.tile)];
+        float a0 = (t0.biome == Biome::Highlands) ? 0.62f : 0.35f;
+        if (d.next_tile >= 0 && d.next_tile < static_cast<TileId>(state.tiles.size())) {
+            const auto& t1 = state.tiles[static_cast<size_t>(d.next_tile)];
+            float a1 = (t1.biome == Biome::Highlands) ? 0.62f : 0.35f;
+            float mp = clamp_val(d.move_progress, 0.0f, 1.0f);
+            return {slerp_unit(t0.center, t1.center, mp), a0 + (a1 - a0) * mp};
+        }
+        return {t0.center, a0};
+    };
+
+    std::unordered_map<uint64_t, float> hex_eff_by_owner;
+    std::unordered_map<uint64_t, std::vector<const Division*>> divs_by_group;
     for (const auto& d : state.divisions) {
         int dl = d.displayed_light();
         int dh = d.displayed_heavy();
         if (d.embarked || (dl + dh) <= 0 || d.tile < 0 ||
             d.tile >= static_cast<TileId>(state.tiles.size())) continue;
-        Vec3 pos = state.tiles[d.tile].center;
-        if (d.next_tile >= 0 && d.next_tile < static_cast<TileId>(state.tiles.size())) {
-            pos = slerp_unit(pos, state.tiles[d.next_tile].center, d.move_progress);
+        bool moving = (d.next_tile >= 0 && d.next_tile < static_cast<TileId>(state.tiles.size()) &&
+                       d.move_progress >= 0.005f);
+        uint32_t next_part = moving ? static_cast<uint32_t>(d.next_tile) : 0xFFFFFFFFu;
+        uint64_t gkey = (static_cast<uint64_t>(static_cast<uint32_t>(d.tile)) << 32) |
+                        static_cast<uint64_t>(next_part);
+        divs_by_group[gkey].push_back(&d);
+        uint64_t hkey = (static_cast<uint64_t>(static_cast<uint32_t>(d.tile)) << 16) |
+                        static_cast<uint64_t>(d.owner);
+        hex_eff_by_owner[hkey] += d.effective_size();
+    }
+
+    for (auto& [gkey, dlist] : divs_by_group) {
+        (void)gkey;
+        TileId tid = dlist.front()->tile;
+        std::sort(dlist.begin(), dlist.end(), [&](const Division* a, const Division* b) {
+            bool af = (a->owner == input.player_nation);
+            bool bf = (b->owner == input.player_nation);
+            if (af != bf) return af;
+            return a->id < b->id;
+        });
+
+        const bool clustered = (dlist.size() > 3);
+        const size_t show_indiv = clustered ? 3 : dlist.size();
+
+        for (size_t i = 0; i < show_indiv; ++i) {
+            const Division& d = *dlist[i];
+            int dl = d.displayed_light();
+            int dh = d.displayed_heavy();
+            auto [pos, alt] = div_world_pos_alt(d);
+            Vec2 px;
+            if (!cam.project_to_screen(pos, alt, view_w, view_h, px)) continue;
+            px.y -= static_cast<float>(i) * 18.5f + 4.0f;
+
+            Color4 n_col = Color4::from_hex(0x475569);
+            if (const auto* nat = state.find_nation(d.owner)) n_col = nat->color;
+
+            bool is_sel = sel_set.count(d.id) > 0;
+            uint64_t hkey = (static_cast<uint64_t>(static_cast<uint32_t>(d.tile)) << 16) |
+                            static_cast<uint64_t>(d.owner);
+            bool overstack = (hex_eff_by_owner[hkey] > kSoftStackCap);
+
+            char label[32];
+            if (dl > 0 && dh > 0) std::snprintf(label, sizeof(label), "%dL/%dH", dl, dh);
+            else if (dh > 0) std::snprintf(label, sizeof(label), "H%d", dh);
+            else std::snprintf(label, sizeof(label), "%d", dl);
+
+            float w = std::max(30.0f, font.measure_text(label, 10, true).x + 12.0f);
+            Rect pill{px.x - w * 0.5f, px.y - 8.5f, w, 17.0f};
+            Color4 border = is_sel ? Color4::from_hex(0xFACC15, 1.0f)
+                          : (d.in_combat ? Color4::from_hex(0xEF4444, 1.0f)
+                          : (overstack ? Color4::from_hex(0xF97316, 1.0f) : Color4{1, 1, 1, 0.90f}));
+            ui.draw_solid_rect(pill, 8.5f, n_col.darken(is_sel ? 0.88f : 0.78f), border);
+            font.draw_text_centered(label, px.x, px.y, 10, {1, 1, 1, 1}, true);
+
+            if (d.is_encircled) {
+                ui.draw_circle({pill.x + pill.w - 1.5f, pill.y + 1.5f}, 3.8f, Color4::from_hex(0xEF4444), {1, 1, 1, 1});
+            }
+            last_div_hits_.push_back({d.id, d.tile, pill, d.owner == input.player_nation});
         }
-        float alt = (state.tiles[d.tile].biome == Biome::Highlands) ? 0.62f : 0.35f;
-        Vec2 px;
-        if (!cam.project_to_screen(pos, alt, view_w, view_h, px)) continue;
 
-        int stack_i = tile_div_idx[d.tile]++;
-        px.y -= stack_i * 20.0f + 4.0f;
-
-        Color4 n_col = Color4::from_hex(0x475569);
-        if (const auto* nat = state.find_nation(d.owner)) n_col = nat->color;
-
-        bool is_sel = sel_set.count(d.id) > 0;
-        bool overstack = d.effective_size() > kSoftStackCap;
-
-        char label[32];
-        if (dl > 0 && dh > 0) {
-            std::snprintf(label, sizeof(label), "%dL/%dH", dl, dh);
-        } else if (dh > 0) {
-            std::snprintf(label, sizeof(label), "H %d", dh);
-        } else {
-            std::snprintf(label, sizeof(label), "%d", dl);
-        }
-
-        float w = std::max(34.0f, static_cast<float>(std::strlen(label)) * 7.0f + 16.0f);
-        Rect pill{px.x - w * 0.5f, px.y - 10.0f, w, 20.0f};
-        Color4 border = is_sel ? Color4::from_hex(0xFACC15, 1.0f)
-                      : (d.in_combat ? Color4::from_hex(0xEF4444, 1.0f)
-                      : (overstack ? Color4::from_hex(0xF97316, 1.0f) : Color4{1, 1, 1, 0.92f}));
-        ui.draw_solid_rect(pill, 10.0f, n_col.darken(is_sel ? 0.85f : 0.78f), border);
-        font.draw_text_centered(label, px.x, px.y, 11, {1, 1, 1, 1}, true);
-
-        if (d.is_encircled) {
-            ui.draw_circle({pill.x + pill.w - 2, pill.y + 2}, 4.5f, Color4::from_hex(0xEF4444), {1, 1, 1, 1});
+        if (clustered) {
+            int sum_l = 0, sum_h = 0;
+            bool any_hidden_sel = false;
+            bool any_combat = false;
+            bool any_over = false;
+            Vec3 avg_pos{0, 0, 0};
+            float avg_alt = 0.0f;
+            int cnt_avg = 0;
+            Color4 nat_dot = Color4::from_hex(0x38BDF8);
+            std::vector<DivisionId> friendly_ids;
+            std::vector<DivisionId> hidden_friendly_ids;
+            for (size_t i = 0; i < dlist.size(); ++i) {
+                const Division& d = *dlist[i];
+                sum_l += d.displayed_light();
+                sum_h += d.displayed_heavy();
+                if (d.owner == input.player_nation) {
+                    friendly_ids.push_back(d.id);
+                    if (i >= 3) hidden_friendly_ids.push_back(d.id);
+                }
+                if (i >= 3) {
+                    if (sel_set.count(d.id) > 0) any_hidden_sel = true;
+                    auto [dp, da] = div_world_pos_alt(d);
+                    avg_pos = avg_pos + dp;
+                    avg_alt += da;
+                    ++cnt_avg;
+                }
+                if (d.in_combat) any_combat = true;
+                uint64_t hkey = (static_cast<uint64_t>(static_cast<uint32_t>(d.tile)) << 16) |
+                                static_cast<uint64_t>(d.owner);
+                if (hex_eff_by_owner[hkey] > kSoftStackCap) any_over = true;
+            }
+            if (const auto* nat = state.find_nation(dlist.front()->owner)) {
+                nat_dot = nat->color;
+            }
+            if (cnt_avg > 0 && avg_pos.len() > 1e-4f) {
+                avg_pos = avg_pos.normalized();
+                avg_alt /= static_cast<float>(cnt_avg);
+            } else {
+                auto [dp, da] = div_world_pos_alt(*dlist.front());
+                avg_pos = dp;
+                avg_alt = da;
+            }
+            Vec2 px;
+            if (cam.project_to_screen(avg_pos, avg_alt, view_w, view_h, px)) {
+                px.y -= 3.0f * 18.5f + 4.0f;
+                char clbl[48];
+                if (sum_l > 0 && sum_h > 0) {
+                    std::snprintf(clbl, sizeof(clbl), "%zu× %dL/%dH", dlist.size(), sum_l, sum_h);
+                } else if (sum_h > 0) {
+                    std::snprintf(clbl, sizeof(clbl), "%zu× %dH", dlist.size(), sum_h);
+                } else {
+                    std::snprintf(clbl, sizeof(clbl), "%zu× %dL", dlist.size(), sum_l);
+                }
+                float tw = font.measure_text(clbl, 9, true).x;
+                float w = std::max(58.0f, tw + 28.0f);
+                Rect cpill{px.x - w * 0.5f, px.y - 8.5f, w, 17.0f};
+                Color4 bd = any_hidden_sel ? Color4::from_hex(0xFACC15, 1.0f)
+                          : (any_combat ? Color4::from_hex(0xEF4444, 1.0f)
+                          : (any_over ? Color4::from_hex(0xF97316, 1.0f) : Color4{1, 1, 1, 0.92f}));
+                ui.draw_solid_rect(cpill, 8.5f, Color4::from_hex(0x1E293B, 0.88f), bd);
+                ui.draw_circle({cpill.x + 8.0f, cpill.y + 8.5f}, 3.2f, nat_dot, {1, 1, 1, 0.85f});
+                font.draw_text(clbl, cpill.x + 14.0f, cpill.y + 3.5f, 9, {1, 1, 1, 0.98f}, true);
+                // Minimal 2-stroke vector chevron pointing down on the right side
+                float chx = cpill.x + cpill.w - 9.0f;
+                float chy = cpill.y + 8.5f;
+                ui.draw_capsule_aa({chx - 2.6f, chy - 1.4f}, {chx, chy + 1.5f}, 1.3f, {1, 1, 1, 0.90f});
+                ui.draw_capsule_aa({chx, chy + 1.5f}, {chx + 2.6f, chy - 1.4f}, 1.3f, {1, 1, 1, 0.90f});
+                ClusterBadgeHit cbh;
+                cbh.tile = tid;
+                cbh.rect = cpill;
+                cbh.total_divs = static_cast<int>(dlist.size());
+                cbh.hidden_divs = static_cast<int>(dlist.size() - 3);
+                cbh.friendly_div_ids = std::move(friendly_ids);
+                cbh.hidden_friendly_ids = std::move(hidden_friendly_ids);
+                last_cluster_hits_.push_back(std::move(cbh));
+            }
         }
     }
 
@@ -1250,6 +1390,35 @@ void WorldRenderer::render_world_markers(const GameState& state, const Camera& c
                 ui.draw_circle(px, 5.0f + t * 12.0f,
                                Color4::from_hex(0x34D399, (1.0f - t) * 0.45f));
             }
+        } else if (ev.type == VfxType::MineExplosion) {
+            Vec2 px;
+            if (cam.project_to_screen(ev.to_pos, 0.45f, view_w, view_h, px)) {
+                ui.draw_arc_aa(px, 10.0f + t * 44.0f, 3.5f, 0.0f, kTwoPi,
+                               Color4::from_hex(0xE0F2FE, (1.0f - t) * 0.95f));
+                ui.draw_circle(px, 8.0f + t * 24.0f,
+                               Color4::from_hex(0xF97316, (1.0f - t) * 0.65f),
+                               Color4::from_hex(0xFEF08A, (1.0f - t) * 0.90f));
+            }
+        }
+    }
+
+    // 7b. Mod-defined custom & orbital units on the active planet
+    for (const auto& u : state.custom_units) {
+        if (u.hp <= 0.0f || u.planet_id != state.active_planet_id) continue;
+        const auto* def = state.find_unit_type(u.type_id);
+        float alt = def ? def->altitude : 5.5f;
+        Vec2 px;
+        if (!cam.project_to_screen(u.pos_sphere, alt, view_w, view_h, px)) continue;
+        Color4 col = def ? def->color : Color4::from_hex(0x0EA5E9);
+        if (const auto* nat = state.find_nation(u.owner)) col = nat->color.mix(col, 0.35f);
+        float r = (zoom > 0.45f) ? 13.0f : 10.0f;
+        ui.draw_circle(px, r, col.darken(0.72f), {1.0f, 1.0f, 1.0f, 0.95f});
+        draw_custom_unit_icon(ui, def ? def->shape : "ship",
+                              {px.x - r * 0.72f, px.y - r * 0.72f, r * 1.44f, r * 1.44f}, kIconMonoLight);
+        float hp_frac = clamp_val(u.hp / std::max(1.0f, u.max_hp), 0.0f, 1.0f);
+        if (hp_frac < 0.99f) {
+            ui.draw_progress_bar({px.x - 12.0f, px.y + r + 2.0f, 24.0f, 4.0f}, hp_frac,
+                                 Color4::from_hex(0x22C55E), {0.1f, 0.1f, 0.1f, 0.7f});
         }
     }
     for (const auto& cv : state.custom_vfx) {
