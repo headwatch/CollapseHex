@@ -188,11 +188,30 @@ void recompute_supply_zones(GameState& state) {
     for (auto& nzi : new_infos) {
         float metal = 0.0f;
         float energy = 0.0f;
+        float raw_rate = 0.0f;
+        float fac_cap = 0.0f;
+        float metal_rate = 0.0f;
+        float e_prod = 0.0f;
+        float e_upkeep = 0.0f;
+        float in_m = 0.0f;
+        float in_e = 0.0f;
+        float eff_weighted = 0.0f;
+        int eff_weight = 0;
         for (const auto& [ozi, shared] : nzi.overlap_old) {
             int denom = std::max(1, old_zone_survived_tiles[ozi]);
             float frac = static_cast<float>(shared) / static_cast<float>(denom);
-            metal += old_zones[ozi].metal * frac;
-            energy += old_zones[ozi].energy * frac;
+            const auto& oz = old_zones[ozi];
+            metal += oz.metal * frac;
+            energy += oz.energy * frac;
+            raw_rate += oz.raw_extracted_rate * frac;
+            fac_cap += oz.factory_cap_rate * frac;
+            metal_rate += oz.metal_net_rate * frac;
+            e_prod += oz.energy_prod_rate * frac;
+            e_upkeep += oz.energy_upkeep_rate * frac;
+            in_m += oz.inbound_metal_rate * frac;
+            in_e += oz.inbound_energy_rate * frac;
+            eff_weighted += oz.energy_efficiency * static_cast<float>(shared);
+            eff_weight += shared;
         }
         // Compute energy and metal caps from buildings in this zone
         float e_cap = kBaseEnergyCap;
@@ -210,6 +229,15 @@ void recompute_supply_zones(GameState& state) {
         nzi.zone.energy_cap = e_cap;
         nzi.zone.metal = metal;
         nzi.zone.energy = clamp_val(energy, 0.0f, e_cap);
+        // Preserve previous rates across zone recomputes to avoid 1-tick flashes to 0.
+        nzi.zone.raw_extracted_rate = raw_rate;
+        nzi.zone.factory_cap_rate = fac_cap;
+        nzi.zone.metal_net_rate = metal_rate;
+        nzi.zone.energy_prod_rate = e_prod;
+        nzi.zone.energy_upkeep_rate = e_upkeep;
+        nzi.zone.inbound_metal_rate = in_m;
+        nzi.zone.inbound_energy_rate = in_e;
+        nzi.zone.energy_efficiency = (eff_weight > 0) ? clamp_val(eff_weighted / static_cast<float>(eff_weight), 0.10f, 1.0f) : 1.0f;
 
         state.zones.push_back(std::move(nzi.zone));
     }

@@ -5891,6 +5891,283 @@ static void test_mod_locales_theme_and_scancode_console_ux() {
     pass("Mod locales EN/RU overrides, theme/texture_pack parsing, grave/yo keys & console history");
 }
 
+static void test_stable_resource_rates_on_capture_and_advance() {
+    WorldGenConfig cfg;
+    cfg.freq_n = 8;
+    cfg.num_nations = 2;
+    cfg.seed = 9501ULL;
+    cfg.grant_default_kit = true;
+    Simulation sim;
+    sim.new_game(cfg, 1);
+    auto& st = sim.state();
+
+    // Prime rates via one step
+    sim.step(0.05f);
+    const Nation* n1 = st.find_nation(1);
+    CHECK(n1 != nullptr);
+    CHECK(n1->total_raw_rate > 0.1f && n1->total_metal_rate > 0.1f && n1->total_energy_prod > 1.0f);
+
+    // 1. Direct recompute_supply_zones() must preserve non-zero rates & inbound logistics rates
+    for (auto& z : st.zones) {
+        if (z.nation_id == 1) {
+            z.inbound_metal_rate = 5.5f;
+            z.inbound_energy_rate = 3.2f;
+        }
+    }
+    float old_raw = st.find_nation(1)->total_raw_rate;
+    float old_m = st.find_nation(1)->total_metal_rate;
+    float old_ep = st.find_nation(1)->total_energy_prod;
+    float old_eu = st.find_nation(1)->total_energy_upkeep;
+    recompute_supply_zones(st);
+    float sum_raw = 0.0f, sum_m = 0.0f, sum_ep = 0.0f, sum_eu = 0.0f, sum_im = 0.0f, sum_ie = 0.0f;
+    for (const auto& z : st.zones) {
+        if (z.nation_id == 1) {
+            sum_raw += z.raw_extracted_rate;
+            sum_m += z.metal_net_rate;
+            sum_ep += z.energy_prod_rate;
+            sum_eu += z.energy_upkeep_rate;
+            sum_im += z.inbound_metal_rate;
+            sum_ie += z.inbound_energy_rate;
+        }
+    }
+    CHECK(std::abs(sum_raw - old_raw) < 0.01f);
+    CHECK(std::abs(sum_m - old_m) < 0.01f);
+    CHECK(std::abs(sum_ep - old_ep) < 0.01f);
+    CHECK(std::abs(sum_eu - old_eu) < 0.01f);
+    CHECK(sum_im > 5.0f && sum_ie > 3.0f);
+
+    // 2. Division marching onto and capturing a neutral land tile keeps upkeep & production steady every tick
+    TileId start_t = kInvalidTile, neutral_t = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.owner != 1 || t.biome == Biome::Water) continue;
+        for (TileId nb : t.neighbors) {
+            if (nb >= 0 && st.tiles[nb].biome != Biome::Water && st.tiles[nb].owner == kNeutralNation) {
+                start_t = t.id;
+                neutral_t = nb;
+                break;
+            }
+        }
+        if (neutral_t != kInvalidTile) break;
+    }
+    CHECK(start_t != kInvalidTile && neutral_t != kInvalidTile);
+
+    Division d;
+    d.id = st.next_div_id++;
+    d.owner = 1;
+    d.tile = start_t;
+    d.light_count = 20.0f;
+    st.divisions.push_back(d);
+    sim.step(0.05f);
+    float base_upkeep = st.find_nation(1)->total_energy_upkeep;
+
+    GameCommand mv;
+    mv.type = CommandType::MoveDivisions;
+    mv.div_ids = {d.id};
+    mv.target_tile = neutral_t;
+    CHECK(sim.apply_command(mv, 1));
+
+    bool saw_on_neutral = false;
+    bool saw_captured = false;
+    for (int i = 0; i < 400; ++i) {
+        sim.step(0.05f);
+        const auto* cur_n = st.find_nation(1);
+        CHECK(cur_n->total_raw_rate > 0.1f);
+        CHECK(cur_n->total_metal_rate > 0.1f);
+        CHECK(cur_n->total_energy_prod > 1.0f);
+        if (const auto* dv = st.find_division(d.id)) {
+            if (dv->tile == neutral_t && st.tiles[neutral_t].owner == kNeutralNation) {
+                saw_on_neutral = true;
+                CHECK(std::abs(cur_n->total_energy_upkeep - base_upkeep) < 0.35f);
+            }
+        }
+        if (st.tiles[neutral_t].owner == 1) {
+            saw_captured = true;
+            break;
+        }
+    }
+    CHECK(saw_on_neutral && saw_captured);
+
+    // 3. Energy efficiency hysteresis prevents flickering between 0.5 and 4.0 energy under deficit
+    SupplyZone* z1 = nullptr;
+    for (auto& z : st.zones) {
+        if (z.nation_id == 1) { z1 = &z; break; }
+    }
+    CHECK(z1 != nullptr);
+    Division drain;
+    drain.id = st.next_div_id++;
+    drain.owner = 1;
+    drain.tile = start_t;
+    drain.heavy_count = 200.0f;
+    st.divisions.push_back(drain);
+
+    z1->energy = 0.0f;
+    z1->energy_efficiency = 1.0f;
+    sim.refresh_stats_only();
+    CHECK(z1->energy_efficiency < 0.99f); // entered deficit
+
+    z1->energy = 2.0f; // inside hysteresis band [0.5, 4.0)
+    sim.refresh_stats_only();
+    CHECK(z1->energy_efficiency < 0.99f); // stays in deficit without toggling back
+
+    z1->energy = 5.0f; // above hysteresis exit threshold
+    sim.refresh_stats_only();
+    CHECK(z1->energy_efficiency > 0.99f); // exits deficit cleanly
+
+    z1->energy = 2.0f; // inside band while healthy
+    sim.refresh_stats_only();
+    CHECK(z1->energy_efficiency > 0.99f); // stays healthy without flickering
+
+    pass("Stable resource rates across zone recompute, neutral capture & energy hysteresis");
+}
+
+static void test_disband_divisions_and_naval_and_descriptions() {
+    // 1. Clean descriptions for StorageDepot and SeaMine (no duplicated upkeep text)
+    Language prev_lang = get_language();
+    set_language(Language::En);
+    std::string mine_en = building_desc_tr(BuildingType::SeaMine);
+    std::string depot_en = building_desc_tr(BuildingType::StorageDepot);
+    CHECK(mine_en.find("upkeep") == std::string::npos);
+    CHECK(depot_en.find("+260M / +210E") != std::string::npos);
+    set_language(Language::Ru);
+    std::string mine_ru = building_desc_tr(BuildingType::SeaMine);
+    std::string depot_ru = building_desc_tr(BuildingType::StorageDepot);
+    CHECK(mine_ru.find("содержания") == std::string::npos);
+    CHECK(depot_ru.find("+260М / +210Э") != std::string::npos);
+    set_language(prev_lang);
+
+    // 2. DisbandDivisions: deletes only issuer's divisions, clears merge_target_id, 0 Metal refund, lowers upkeep
+    WorldGenConfig cfg;
+    cfg.freq_n = 8;
+    cfg.num_nations = 2;
+    cfg.water_fraction = 0.50f;
+    cfg.seed = 9502ULL;
+    Simulation sim;
+    sim.new_game(cfg, 1);
+    auto& st = sim.state();
+
+    TileId t1 = kInvalidTile, t2 = kInvalidTile, coast = kInvalidTile, adj_w = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.owner == 1 && t.biome != Biome::Water) {
+            if (t1 == kInvalidTile) t1 = t.id;
+            if (coast == kInvalidTile && t.is_coastal) {
+                TileId w = find_adjacent_water_tile(st, t.id);
+                if (w != kInvalidTile) { coast = t.id; adj_w = w; }
+            }
+        }
+        if (t.owner == 2 && t.biome != Biome::Water && t2 == kInvalidTile) t2 = t.id;
+    }
+    CHECK(t1 != kInvalidTile && t2 != kInvalidTile && coast != kInvalidTile && adj_w != kInvalidTile);
+
+    st.divisions.clear();
+    Division d1; d1.id = st.next_div_id++; d1.owner = 1; d1.tile = t1; d1.light_count = 16.0f;
+    Division d2; d2.id = st.next_div_id++; d2.owner = 1; d2.tile = t1; d2.heavy_count = 10.0f; d2.merge_target_id = d1.id;
+    Division enemy; enemy.id = st.next_div_id++; enemy.owner = 2; enemy.tile = t2; enemy.light_count = 12.0f;
+    st.divisions.push_back(d1);
+    st.divisions.push_back(d2);
+    st.divisions.push_back(enemy);
+
+    sim.refresh_stats_only();
+    float metal_before = st.find_nation(1)->total_metal;
+    float upkeep_before = st.find_nation(1)->total_energy_upkeep;
+
+    // Attempt to disband enemy + own div d1 -> only d1 is deleted!
+    GameCommand dis_cmd;
+    dis_cmd.type = CommandType::DisbandDivisions;
+    dis_cmd.div_ids = {d1.id, enemy.id};
+    // Verify network command serialization round-trip
+    net::ByteWriter cw;
+    net::write_command(cw, dis_cmd);
+    net::ByteReader cr(cw.data().data(), cw.data().size());
+    GameCommand decoded;
+    CHECK(net::read_command(cr, decoded));
+    CHECK(decoded.type == CommandType::DisbandDivisions && decoded.div_ids.size() == 2);
+
+    CHECK(sim.apply_command(decoded, 1));
+    CHECK(st.find_division(d1.id) == nullptr);
+    CHECK(st.find_division(enemy.id) != nullptr);
+    CHECK(st.find_division(d2.id) != nullptr && st.find_division(d2.id)->merge_target_id == 0);
+    CHECK(std::abs(st.find_nation(1)->total_metal - metal_before) < 0.01f);
+    CHECK(st.find_nation(1)->total_energy_upkeep < upkeep_before - 1.0f);
+
+    // 3. DisbandNaval: safely returns embarked division to friendly home_tile & lowers naval upkeep
+    Division emb; emb.id = st.next_div_id++; emb.owner = 1; emb.tile = coast; emb.light_count = 8.0f; emb.embarked = true;
+    st.divisions.push_back(emb);
+    NavalUnit ship;
+    ship.id = st.next_naval_id++;
+    ship.owner = 1;
+    ship.type = NavalUnitType::TransportShip;
+    ship.home_tile = coast;
+    ship.current_tile = adj_w;
+    ship.hp = ship.max_hp = 100.0f;
+    ship.embarked_div_id = emb.id;
+    st.naval_units.push_back(ship);
+    sim.refresh_stats_only();
+    float nav_up_before = st.find_nation(1)->total_energy_upkeep;
+
+    GameCommand dis_nav;
+    dis_nav.type = CommandType::DisbandNaval;
+    dis_nav.div_ids = {ship.id};
+    net::ByteWriter nw;
+    net::write_command(nw, dis_nav);
+    net::ByteReader nr(nw.data().data(), nw.data().size());
+    GameCommand nav_decoded;
+    CHECK(net::read_command(nr, nav_decoded));
+    CHECK(nav_decoded.type == CommandType::DisbandNaval);
+
+    CHECK(sim.apply_command(nav_decoded, 1));
+    CHECK(st.find_naval(ship.id) == nullptr);
+    const auto* returned_div = st.find_division(emb.id);
+    CHECK(returned_div != nullptr && !returned_div->embarked && returned_div->tile == coast);
+    CHECK(st.find_nation(1)->total_energy_upkeep < nav_up_before - 0.5f);
+
+    // 4. Verify DisbandDivisions travels through real LAN loopback from client to host
+    Simulation hsim, csim;
+    hsim.new_game(cfg, 1);
+    csim.new_game(cfg, 1);
+    hsim.state().divisions.clear();
+    Division lan_div; lan_div.id = hsim.state().next_div_id++; lan_div.owner = 2; lan_div.tile = t2; lan_div.light_count = 10.0f;
+    hsim.state().divisions.push_back(lan_div);
+    net::LanHost host;
+    CHECK(host.start(28585, "DisbandRoom", 0));
+    host.set_host_nation(1);
+    net::LanClient cli;
+    CHECK(cli.connect_to("127.0.0.1", 28585, "Cli"));
+    bool joined = false;
+    for (int i = 0; i < 60; ++i) {
+        host.tick(0.05f, hsim, false, cfg);
+        bool s = false, l = false, f = false;
+        cli.tick(0.05f, csim, s, l, f);
+        if (cli.is_connected() && host.connected_clients() == 1 && l) { joined = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(joined);
+    host.broadcast_start(hsim, cfg);
+    for (int i = 0; i < 20; ++i) {
+        host.tick(0.05f, hsim, true, cfg);
+        bool s = false, l = false, f = false;
+        cli.tick(0.05f, csim, s, l, f);
+        if (s) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    GameCommand cdis;
+    cdis.type = CommandType::DisbandDivisions;
+    cdis.div_ids = {lan_div.id};
+    cli.send_command(cdis);
+    bool lan_deleted = false;
+    for (int i = 0; i < 50; ++i) {
+        host.tick(0.05f, hsim, true, cfg);
+        bool s = false, l = false, f = false;
+        cli.tick(0.05f, csim, s, l, f);
+        if (hsim.state().find_division(lan_div.id) == nullptr) { lan_deleted = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(lan_deleted);
+    cli.disconnect();
+    host.stop();
+
+    pass("DisbandDivisions, DisbandNaval (LAN + embarking safety) & clean building descriptions");
+}
+
 int main() {
     test_goldberg_geometry();
     test_world_gen();
@@ -5979,6 +6256,8 @@ int main() {
     test_mod_v3_textures_audio_overlays_and_v14_save();
     test_mod_lan_messaging_and_synced_audio_textures();
     test_mod_locales_theme_and_scancode_console_ux();
+    test_stable_resource_rates_on_capture_and_advance();
+    test_disband_divisions_and_naval_and_descriptions();
     std::printf("\nALL %d TESTS PASSED\n", g_passed);
     return 0;
 }

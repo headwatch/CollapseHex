@@ -1123,8 +1123,13 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
 
         case CommandType::DeclareWar: {
             if (state_.rules.is_mechanic_disabled(MechanicFlag::DisableDiplomacy)) return false;
+            const ZoneId prev_zone_gen = state_.next_zone_id;
             bool ok = state_.diplomacy.declare_war(state_, issuer, cmd.target_nation);
             if (ok) {
+                if (state_.next_zone_id != prev_zone_gen) {
+                    tick_economy(0.0f);
+                    aggregate_nation_stats();
+                }
                 state_.push_sound_cue("war_declared");
                 if (mod_mgr_) mod_mgr_->hook_on_war_declared(state_, issuer, cmd.target_nation);
             }
@@ -1135,7 +1140,13 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             if (state_.rules.is_mechanic_disabled(MechanicFlag::DisableDiplomacy)) return false;
             if (cmd.target_nation == kNeutralNation || cmd.target_nation == issuer) return false;
             if (cmd.sub_type == 0) {
-                return state_.diplomacy.set_alliance(state_, issuer, cmd.target_nation, false);
+                const ZoneId prev_zone_gen = state_.next_zone_id;
+                bool ok = state_.diplomacy.set_alliance(state_, issuer, cmd.target_nation, false);
+                if (ok && state_.next_zone_id != prev_zone_gen) {
+                    tick_economy(0.0f);
+                    aggregate_nation_stats();
+                }
+                return ok;
             } else {
                 auto* dp = state_.diplomacy.get_pair(issuer, cmd.target_nation);
                 if (!dp) return false;
@@ -1286,10 +1297,21 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
                     DiploProposal p = plist[i];
                     plist.erase(plist.begin() + static_cast<ptrdiff_t>(i));
                     if (cmd.accept) {
-                        return state_.diplomacy.apply_accepted_proposal(state_, p);
+                        const ZoneId prev_zone_gen = state_.next_zone_id;
+                        bool ok = state_.diplomacy.apply_accepted_proposal(state_, p);
+                        if (ok && state_.next_zone_id != prev_zone_gen) {
+                            tick_economy(0.0f);
+                            aggregate_nation_stats();
+                        }
+                        return ok;
                     } else {
                         if (is_ultimatum_proposal(p.type)) {
+                            const ZoneId prev_zone_gen = state_.next_zone_id;
                             state_.diplomacy.declare_war(state_, p.from, p.to);
+                            if (state_.next_zone_id != prev_zone_gen) {
+                                tick_economy(0.0f);
+                                aggregate_nation_stats();
+                            }
                         } else if (p.type == ProposalType::TerritoryOffer) {
                             state_.diplomacy.adjust_relation(p.from, p.to, -2.0f);
                             if (const auto* tn = state_.find_nation(p.to)) {
@@ -1321,6 +1343,87 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             sl.auto_unit_type = std::min<uint8_t>(cmd.sub_type, 2);
             sl.auto_limit = static_cast<uint8_t>(std::min<uint32_t>(cmd.anchor_div_id, 50u));
             sl.auto_metal_reserve = clamp_val(cmd.metal_amount, 0.0f, 10000.0f);
+            return true;
+        }
+        case CommandType::DisbandDivisions: {
+            if (cmd.div_ids.empty()) return false;
+            std::unordered_set<DivisionId> disbanded;
+            for (DivisionId did : unique_div_ids(cmd.div_ids)) {
+                auto* d = state_.find_division(did);
+                if (!d || d->owner != issuer || d->embarked || d->is_empty()) continue;
+                d->light_count = 0.0f;
+                d->heavy_count = 0.0f;
+                d->path.clear();
+                d->waypoints.clear();
+                d->next_tile = kInvalidTile;
+                d->merge_target_id = 0;
+                disbanded.insert(did);
+            }
+            if (disbanded.empty()) return false;
+            for (auto& d : state_.divisions) {
+                if (d.merge_target_id != 0 && disbanded.count(d.merge_target_id) > 0) {
+                    d.merge_target_id = 0;
+                }
+            }
+            // No Metal refund prevents cross-zone Metal teleportation exploits.
+            state_.sanitize_divisions();
+            tick_economy(0.0f);
+            aggregate_nation_stats();
+            return true;
+        }
+        case CommandType::DisbandNaval: {
+            std::vector<NavalUnitId> ids = unique_div_ids(cmd.div_ids);
+            if (cmd.naval_id != 0 && std::find(ids.begin(), ids.end(), cmd.naval_id) == ids.end()) {
+                ids.push_back(cmd.naval_id);
+            }
+            if (ids.empty()) return false;
+            bool any = false;
+            const TileId n_tiles = static_cast<TileId>(state_.tiles.size());
+            for (NavalUnitId sid : ids) {
+                auto* s = state_.find_naval(sid);
+                if (!s || s->owner != issuer || s->hp <= 0.0f) continue;
+                if (s->embarked_div_id != 0) {
+                    if (auto* ed = state_.find_division(s->embarked_div_id)) {
+                        if (s->home_tile >= 0 && s->home_tile < n_tiles &&
+                            state_.tiles[static_cast<size_t>(s->home_tile)].owner == issuer) {
+                            ed->embarked = false;
+                            ed->tile = s->home_tile;
+                            ed->path.clear();
+                            ed->waypoints.clear();
+                            ed->next_tile = kInvalidTile;
+                            ed->move_progress = 0.0f;
+                        } else {
+                            ed->light_count = 0.0f;
+                            ed->heavy_count = 0.0f;
+                            ed->embarked = false;
+                        }
+                    }
+                    s->embarked_div_id = 0;
+                }
+                if (s->cargo_metal + s->cargo_energy > 0.01f &&
+                    s->home_tile >= 0 && s->home_tile < n_tiles &&
+                    s->current_tile >= 0 && s->current_tile < n_tiles &&
+                    state_.tiles[static_cast<size_t>(s->home_tile)].owner == issuer &&
+                    find_edge_index(state_.tiles[static_cast<size_t>(s->current_tile)], s->home_tile) >= 0) {
+                    if (auto* hz = state_.find_zone(state_.tiles[static_cast<size_t>(s->home_tile)].zone_id)) {
+                        hz->metal += s->cargo_metal;
+                        hz->energy = std::min(hz->energy_cap, hz->energy + s->cargo_energy);
+                    }
+                }
+                s->cargo_metal = 0.0f;
+                s->cargo_energy = 0.0f;
+                s->hp = 0.0f;
+                any = true;
+            }
+            if (!any) return false;
+            state_.naval_units.erase(
+                std::remove_if(state_.naval_units.begin(), state_.naval_units.end(),
+                               [](const NavalUnit& s) { return s.hp <= 0.0f; }),
+                state_.naval_units.end());
+            state_.sanitize_divisions();
+            tick_economy(0.0f);
+            update_logistics(state_, 0.0f);
+            aggregate_nation_stats();
             return true;
         }
     }
@@ -1542,6 +1645,39 @@ void Simulation::tick_economy(float dt) {
         hex_stack[key] += d.effective_size();
     }
 
+    // Assign division Energy upkeep continuously so stepping onto neutral/enemy hexes never drops upkeep to 0.
+    std::unordered_map<ZoneId, float> zone_div_upkeep;
+    const TileId econ_tile_cnt = static_cast<TileId>(state_.tiles.size());
+    for (const auto& d : state_.divisions) {
+        if (d.embarked || d.tile < 0 || d.tile >= econ_tile_cnt || d.is_empty()) continue;
+        uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(d.tile)) << 16) |
+                       static_cast<uint64_t>(d.owner);
+        float hex_eff = hex_stack.count(key) ? hex_stack[key] : d.effective_size();
+        float u_mult = stack_upkeep_energy_mult(hex_eff, state_.rules.doomstack_penalty_mult);
+        float upkeep = (d.light_count * kLightEnergyUpkeep + d.heavy_count * kHeavyEnergyUpkeep) * u_mult;
+
+        ZoneId pay_zid = 0;
+        const TileState& dtile = state_.tiles[static_cast<size_t>(d.tile)];
+        if (dtile.zone_id != 0 &&
+            (dtile.owner == d.owner ||
+             (dtile.owner != kNeutralNation && state_.diplomacy.supplies_ally(dtile.owner, d.owner)))) {
+            pay_zid = dtile.zone_id;
+        } else {
+            float best_d2 = 1e30f;
+            for (const auto& oz : state_.zones) {
+                if (oz.nation_id != d.owner || oz.tiles.empty()) continue;
+                TileId ref_t = oz.tiles.front();
+                if (ref_t < 0 || ref_t >= econ_tile_cnt) continue;
+                float d2 = (dtile.center - state_.tiles[static_cast<size_t>(ref_t)].center).len_sq();
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    pay_zid = oz.id;
+                }
+            }
+        }
+        if (pay_zid != 0) zone_div_upkeep[pay_zid] += upkeep;
+    }
+
     for (auto& z : state_.zones) {
         float raw_rate = 0.0f;
         float fac_cap = 0.0f;
@@ -1622,18 +1758,8 @@ void Simulation::tick_economy(float dt) {
         }
 
         // Army, air, and naval upkeep paid by local Supply Zone (including allied divisions when resource support is enabled)
-        for (const auto& d : state_.divisions) {
-            if (d.embarked || d.tile < 0) continue;
-            if (state_.tiles[d.tile].zone_id != z.id) continue;
-            bool pay_for_div = (d.owner == z.nation_id) ||
-                               state_.diplomacy.supplies_ally(z.nation_id, d.owner);
-            if (pay_for_div) {
-                uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(d.tile)) << 16) |
-                               static_cast<uint64_t>(d.owner);
-                float hex_eff = hex_stack.count(key) ? hex_stack[key] : d.effective_size();
-                float u_mult = stack_upkeep_energy_mult(hex_eff, state_.rules.doomstack_penalty_mult);
-                e_upkeep += (d.light_count * kLightEnergyUpkeep + d.heavy_count * kHeavyEnergyUpkeep) * u_mult;
-            }
+        if (auto it = zone_div_upkeep.find(z.id); it != zone_div_upkeep.end()) {
+            e_upkeep += it->second;
         }
         for (const auto& a : state_.air_units) {
             if (a.owner != z.nation_id || a.state == AirState::Destroyed || a.home_tile < 0) continue;
@@ -1655,15 +1781,23 @@ void Simulation::tick_economy(float dt) {
         z.energy_prod_rate = e_prod;
         z.energy_upkeep_rate = e_upkeep;
 
-        // Energy update & efficiency penalty if depleted
+        // Energy update & efficiency penalty with hysteresis to avoid 1-tick flickering near 0
         float net_e = e_prod - e_upkeep;
         z.energy = clamp_val(z.energy + net_e * dt, 0.0f, e_cap);
-        if (z.energy > 1.0f || net_e >= 0.0f) {
+        if (net_e >= 0.0f) {
             z.energy_efficiency = 1.0f;
         } else {
             float raw_eff = clamp_val(e_prod / std::max(0.5f, e_upkeep), 0.15f, 1.0f);
             float em = clamp_val(state_.rules.energy_deficit_penalty_mult, 0.0f, 2.0f);
-            z.energy_efficiency = clamp_val(1.0f - (1.0f - raw_eff) * em, 0.10f, 1.0f);
+            float def_eff = clamp_val(1.0f - (1.0f - raw_eff) * em, 0.10f, 1.0f);
+            bool was_deficit = (z.energy_efficiency < 0.999f);
+            if (!was_deficit && z.energy > 0.5f) {
+                z.energy_efficiency = 1.0f;
+            } else if (was_deficit && z.energy >= 4.0f) {
+                z.energy_efficiency = 1.0f;
+            } else {
+                z.energy_efficiency = def_eff;
+            }
         }
 
         // Hidden Raw Resource is converted by Factories into visible Metal up to metal_cap
@@ -2507,6 +2641,7 @@ void Simulation::step(float dt) {
     state_.diplomacy.tick(state_, dt);
     tick_construction_and_production(dt);
     tick_economy(dt);
+    const ZoneId zone_gen_after_econ = state_.next_zone_id;
     update_logistics(state_, dt);
     tick_divisions(dt);
     std::vector<NationId> prev_owners;
@@ -2531,6 +2666,9 @@ void Simulation::step(float dt) {
     tick_planets_and_custom_units(dt);
     tick_vfx(dt);
     state_.sanitize_divisions();
+    if (state_.next_zone_id != zone_gen_after_econ) {
+        tick_economy(0.0f);
+    }
     aggregate_nation_stats();
     if (mod_mgr_) {
         if (!state_.pending_nuke_events.empty()) {

@@ -108,7 +108,7 @@ inline void write_command(ByteWriter& w, const GameCommand& c) {
 
 inline bool read_command(ByteReader& r, GameCommand& c) {
     uint8_t raw_type = r.u8();
-    if (!r.ok() || raw_type < 1 || raw_type > 30) return false;
+    if (!r.ok() || raw_type < 1 || raw_type > 32) return false;
     c.type = static_cast<CommandType>(raw_type);
     c.tile = r.i32();
     c.target_tile = r.i32();

@@ -1230,7 +1230,7 @@ void HudRenderer::draw_top_bar(const GameState& state, HudState& hud,
         char rbuf[48];
         std::snprintf(rbuf, sizeof(rbuf), tr("Raw %.1f/%.1f (%d%%)", "Сырьё %.1f/%.1f (%d%%)"),
                       me->total_raw_rate, me->total_factory_cap, raw_pct);
-        float raw_w = font.measure_text(rbuf, 10, true).x + 14;
+        float raw_w = std::max(128.0f, font.measure_text(rbuf, 10, true).x + 14.0f);
         if (x + raw_w < bar.x + bar.w - 360.0f) {
             Rect rpill{x, cy - 11, raw_w, 22};
             ui.draw_solid_rect(rpill, 11.0f,
@@ -1259,7 +1259,7 @@ void HudRenderer::draw_top_bar(const GameState& state, HudState& hud,
         }
 
         std::string m_str = std::string(tr("M ", "М ")) + fmt_int(me->total_metal) + " (" + fmt_rate(me->total_metal_rate) + ")";
-        float mw = font.measure_text(m_str, 11, true).x + 16;
+        float mw = std::max(116.0f, font.measure_text(m_str, 11, true).x + 16.0f);
         Rect mpill{x, cy - 12, mw, 24};
         ui.draw_solid_rect(mpill, 12.0f, {0.92f, 0.95f, 0.98f, 0.88f}, {0.75f, 0.81f, 0.89f, 0.72f});
         font.draw_text_centered(m_str, x + mw * 0.5f, cy, 11, Color4::from_hex(0x1E293B), true);
@@ -1283,7 +1283,7 @@ void HudRenderer::draw_top_bar(const GameState& state, HudState& hud,
             std::snprintf(eb, sizeof(eb), " [%d%%]", static_cast<int>(std::round(min_eff * 100.0f)));
             e_str += eb;
         }
-        float ew = font.measure_text(e_str, 11, true).x + 16;
+        float ew = std::max(min_eff < 0.99f ? 148.0f : 118.0f, font.measure_text(e_str, 11, true).x + 16.0f);
         Rect epill{x, cy - 12, ew, 24};
         ui.draw_solid_rect(epill, 12.0f,
                            e_warn ? Color4::from_hex(0xFEE2E2, 0.94f) : Color4{0.93f, 0.97f, 0.94f, 0.90f},
@@ -1300,7 +1300,7 @@ void HudRenderer::draw_top_bar(const GameState& state, HudState& hud,
         // Clickable Regions pill -> opens Stats tab 0 (regions breakdown)
         char zbuf[40];
         std::snprintf(zbuf, sizeof(zbuf), tr("Regions: %d", "Регионов: %d"), me->zone_count);
-        float zw = font.measure_text(zbuf, 10, true).x + 16;
+        float zw = std::max(84.0f, font.measure_text(zbuf, 10, true).x + 16.0f);
         Rect zpill{x, cy - 11, zw, 22};
         bool zhov = zpill.contains(mouse);
         ui.draw_solid_rect(zpill, 11.0f,
@@ -1692,7 +1692,7 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
         char rawb[64];
         std::snprintf(rawb, sizeof(rawb), tr("Raw: %.1f/%.1f (%d%%)", "Сырьё: %.1f/%.1f (%d%%)"),
                       region_z->raw_extracted_rate, region_z->factory_cap_rate, r_pct);
-        float raw_rw = font.measure_text(rawb, 10, true).x + 12.0f;
+        float raw_rw = std::max(132.0f, font.measure_text(rawb, 10, true).x + 12.0f);
         if (rx_i + raw_rw + 12.0f < rb.x + rb.w - tc_w - 12.0f) {
             Rect rr{rx_i, rb.y + 7.0f, raw_rw, 22.0f};
             ui.draw_solid_rect(rr, 7.0f,
@@ -1712,7 +1712,7 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
                           region_z->metal, region_z->metal_cap, region_z->metal_net_rate);
         }
         font.draw_text(mb, rx_i, rb.y + 10.0f, 11, Color4::from_hex(0x0F172A), true);
-        rx_i += font.measure_text(mb, 11, true).x + 14.0f;
+        rx_i += std::max(158.0f, font.measure_text(mb, 11, true).x + 14.0f);
 
         float r_enet = region_z->energy_prod_rate - region_z->energy_upkeep_rate;
         char eb[96];
@@ -1846,18 +1846,46 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
         }
 
         float bx = lx + 4, by = iy + 78.0f;
-        if (ui.draw_button(font, {bx, by, 96, 30}, "Состав [TAB]", mouse, clicked, hud.show_comp_menu, true, Color4::from_hex(0x2563EB), 9)) {
+        if (ui.draw_button(font, {bx, by, 88, 30}, tr("Comp [TAB]", "Состав [TAB]"), mouse, clicked, hud.show_comp_menu, true, Color4::from_hex(0x2563EB), 9)) {
             act.toggle_comp_menu = true;
         }
-        bx += 101;
+        bx += 93;
         if (valid_divs >= 2) {
-            if (ui.draw_button(font, {bx, by, 68, 30}, "Стянуть", mouse, clicked, false, true, Color4::from_hex(0x0EA5E9), 9)) {
+            if (ui.draw_button(font, {bx, by, 62, 30}, tr("Merge", "Стянуть"), mouse, clicked, false, true, Color4::from_hex(0x0EA5E9), 9)) {
                 act.quick_merge_selected = true;
             }
-            bx += 73;
+            bx += 67;
         }
-        if (ready_tp && first_div) {
-            Rect adb{bx, by, 102, 30};
+        {
+            bool d_armed = (hud.disband_confirm_armed && hud.disband_confirm_timer > 0.0f);
+            Rect dbtn{bx, by, 80, 30};
+            if (ui.draw_button(font, dbtn,
+                               d_armed ? tr("Confirm?", "Точно?") : tr("Disband", "Распустить"),
+                               mouse, clicked, d_armed, true, Color4::from_hex(0xDC2626), 9)) {
+                if (d_armed) {
+                    act.has_command = true;
+                    act.cmd.type = CommandType::DisbandDivisions;
+                    act.cmd.div_ids = hud.selected_divisions;
+                    hud.disband_confirm_armed = false;
+                    hud.disband_confirm_timer = 0.0f;
+                } else {
+                    hud.disband_confirm_armed = true;
+                    hud.disband_confirm_single_id = 0;
+                    hud.disband_confirm_timer = 3.5f;
+                }
+            }
+            if (dbtn.contains(mouse)) {
+                hud.has_tooltip = true; hud.tooltip_anchor = dbtn;
+                hud.tooltip_title = tr("Disband Divisions [Delete]", "Распустить дивизии [Delete]");
+                hud.tooltip_cost.clear();
+                hud.tooltip_desc = tr("Permanently deletes selected divisions and frees Energy upkeep.",
+                                      "Полностью удаляет выбранные дивизии и освобождает содержание Энергии.");
+                hud.tooltip_reason.clear();
+            }
+            bx += 85;
+        }
+        if (ready_tp && first_div && bx + 92 <= lx + left_w) {
+            Rect adb{bx, by, 96, 30};
             if (ui.draw_button(font, adb, "   Авиадесант", mouse, clicked, false, true, Color4::from_hex(0x1E242B), 9)) {
                 act.enter_targeting = true;
                 act.targeting_mode = TargetingMode::AirTransport;
@@ -1871,10 +1899,10 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
                 hud.tooltip_cost = "Вылет: 24Э";
                 hud.tooltip_desc = "Дивизия на Аэропорте готова к погрузке. ЛКМ по целевой суше.";
             }
-            bx += 107;
+            bx += 101;
         }
-        if (adj_ts && first_div && bx + 112 <= lx + left_w) {
-            Rect sdb{bx, by, 122, 30};
+        if (adj_ts && first_div && bx + 96 <= lx + left_w) {
+            Rect sdb{bx, by, 102, 30};
             if (ui.draw_button(font, sdb, "   На корабль", mouse, clicked, true, true, Color4::from_hex(0x0284C7), 9)) {
                 act.has_command = true;
                 act.cmd.type = CommandType::EmbarkNaval;
@@ -1892,9 +1920,26 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
         const NavalUnit* sel_ship = sel_ships.front();
         draw_naval_unit_icon(ui, sel_ship->type, {lx + 4, iy + 2, 32, 26}, kIconMonoDark);
         font.draw_text(naval_unit_name(sel_ship->type), lx + 42, iy + 4, 13, Color4::from_hex(0x0F172A), true);
+        bool s_armed = (hud.disband_confirm_armed && hud.disband_confirm_timer > 0.0f);
+        Rect sdbtn{lx + left_w - 86, iy + 2, 82, 22};
+        if (ui.draw_button(font, sdbtn,
+                           s_armed ? tr("Confirm?", "Точно?") : tr("Disband", "Распустить"),
+                           mouse, clicked, s_armed, true, Color4::from_hex(0xDC2626), 9)) {
+            if (s_armed) {
+                act.has_command = true;
+                act.cmd.type = CommandType::DisbandNaval;
+                act.cmd.div_ids = {sel_ship->id};
+                hud.disband_confirm_armed = false;
+                hud.disband_confirm_timer = 0.0f;
+            } else {
+                hud.disband_confirm_armed = true;
+                hud.disband_confirm_single_id = 0;
+                hud.disband_confirm_timer = 3.5f;
+            }
+        }
         char hpb[48];
         std::snprintf(hpb, sizeof(hpb), "HP %.0f/%.0f", sel_ship->hp, sel_ship->max_hp);
-        font.draw_text_right(hpb, lx + left_w - 6, iy + 6, 10, Color4::from_hex(0x475569), true);
+        font.draw_text_right(hpb, lx + left_w - 94, iy + 6, 10, Color4::from_hex(0x475569), true);
         ui.draw_progress_bar({lx + 4, iy + 32, left_w - 10, 6}, sel_ship->hp / std::max(1.0f, sel_ship->max_hp), Color4::from_hex(0x0284C7));
 
         std::string st_line;
@@ -2015,6 +2060,23 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
         char hdr[96];
         std::snprintf(hdr, sizeof(hdr), "Выбрано кораблей: %zu", sel_ships.size());
         font.draw_text(hdr, lx + 4, iy + 2, 13, Color4::from_hex(0x0F172A), true);
+        bool m_armed = (hud.disband_confirm_armed && hud.disband_confirm_timer > 0.0f);
+        Rect mdbtn{lx + left_w - 86, iy, 82, 22};
+        if (ui.draw_button(font, mdbtn,
+                           m_armed ? tr("Confirm?", "Точно?") : tr("Disband", "Распустить"),
+                           mouse, clicked, m_armed, true, Color4::from_hex(0xDC2626), 9)) {
+            if (m_armed) {
+                act.has_command = true;
+                act.cmd.type = CommandType::DisbandNaval;
+                act.cmd.div_ids = hud.selected_ships;
+                hud.disband_confirm_armed = false;
+                hud.disband_confirm_timer = 0.0f;
+            } else {
+                hud.disband_confirm_armed = true;
+                hud.disband_confirm_single_id = 0;
+                hud.disband_confirm_timer = 3.5f;
+            }
+        }
         char brk[128];
         std::snprintf(brk, sizeof(brk), "Боев.: %d  •  Груз.: %d  •  Десант.: %d  •  HP %.0f/%.0f", wc, cc, tc, hp_sum, hp_max);
         font.draw_text(brk, lx + 4, iy + 24, 10, Color4::from_hex(0x334155));
@@ -3964,12 +4026,28 @@ void HudRenderer::draw_comp_modal(const GameState& state, HudState& hud,
                                          "Див #%u (гекс %d)  Л:%d  Т:%d  [эфф. %d]"),
                       d->id, d->tile, dl, dh, dl + 2 * dh);
         font.draw_text(db, x + 10, y + 8, 11, Color4::from_hex(0x1E293B));
-        if (ui.draw_button(font, {mr.x + mr.w - 94, y + 4, 68, 24}, "/ 2", mouse, clicked, false, d->displayed_total() >= 4, Color4::from_hex(0xF59E0B), 11)) {
+        if (ui.draw_button(font, {mr.x + mr.w - 134, y + 4, 44, 24}, "/ 2", mouse, clicked, false, d->displayed_total() >= 4, Color4::from_hex(0xF59E0B), 11)) {
             act.has_command = true;
             act.cmd.type = CommandType::SplitDivision;
             act.cmd.div_ids = {d->id};
             act.cmd.split_light = static_cast<float>(dl / 2);
             act.cmd.split_heavy = static_cast<float>(dh / 2);
+        }
+        bool row_armed = (hud.disband_confirm_single_id == d->id && hud.disband_confirm_timer > 0.0f);
+        if (ui.draw_button(font, {mr.x + mr.w - 84, y + 4, 64, 24},
+                           row_armed ? tr("Sure?", "Точно?") : tr("Del", "Удал."),
+                           mouse, clicked, row_armed, true, Color4::from_hex(0xDC2626), 10)) {
+            if (row_armed) {
+                act.has_command = true;
+                act.cmd.type = CommandType::DisbandDivisions;
+                act.cmd.div_ids = {d->id};
+                hud.disband_confirm_single_id = 0;
+                hud.disband_confirm_timer = 0.0f;
+            } else {
+                hud.disband_confirm_single_id = d->id;
+                hud.disband_confirm_armed = false;
+                hud.disband_confirm_timer = 3.5f;
+            }
         }
         y += 38;
     }

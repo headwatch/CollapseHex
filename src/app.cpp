@@ -1416,12 +1416,55 @@ void App::finish_box_selection(bool additive) {
 }
 
 void App::trigger_demolish_key() {
-    if (hud_.is_spectator || hud_.mode != AppMode::Playing || hud_.editing_name || hud_.editing_save_name || hud_.editing_ip || hud_.editing_seed || hud_.editing_room_name) return;
+    if (hud_.is_spectator || hud_.mode != AppMode::Playing || hud_.is_any_text_editing()) return;
+
+    if (!hud_.selected_divisions.empty() && !hud_.inspect_tile_override) {
+        if (hud_.disband_confirm_armed && hud_.disband_confirm_timer > 0.0f) {
+            GameCommand cmd;
+            cmd.type = CommandType::DisbandDivisions;
+            cmd.div_ids = hud_.selected_divisions;
+            dispatch_command(cmd);
+            hud_.selected_divisions.clear();
+            hud_.disband_confirm_armed = false;
+            hud_.disband_confirm_single_id = 0;
+            hud_.disband_confirm_timer = 0.0f;
+            show_toast(tr("Divisions disbanded", "Дивизии распущены"));
+        } else {
+            hud_.disband_confirm_armed = true;
+            hud_.disband_confirm_single_id = 0;
+            hud_.disband_confirm_timer = 3.5f;
+            show_toast(tr("Press Delete again to disband divisions", "Нажмите Delete ещё раз для роспуска дивизий"));
+        }
+        return;
+    }
+
+    if (!hud_.selected_ships.empty() && !hud_.inspect_tile_override) {
+        if (hud_.disband_confirm_armed && hud_.disband_confirm_timer > 0.0f) {
+            GameCommand cmd;
+            cmd.type = CommandType::DisbandNaval;
+            cmd.div_ids = hud_.selected_ships;
+            dispatch_command(cmd);
+            hud_.selected_ships.clear();
+            hud_.disband_confirm_armed = false;
+            hud_.disband_confirm_single_id = 0;
+            hud_.disband_confirm_timer = 0.0f;
+            show_toast(tr("Ships disbanded", "Корабли распущены"));
+        } else {
+            hud_.disband_confirm_armed = true;
+            hud_.disband_confirm_single_id = 0;
+            hud_.disband_confirm_timer = 3.5f;
+            show_toast(tr("Press Delete again to disband ships", "Нажмите Delete ещё раз для роспуска кораблей"));
+        }
+        return;
+    }
+
     if (hud_.selected_tile < 0 || hud_.selected_tile >= static_cast<TileId>(sim_.state().tiles.size())) return;
     const auto& tile = sim_.state().tiles[hud_.selected_tile];
-    if (tile.owner != hud_.player_nation) return;
     int slot = hud_.selected_slot;
     if (slot < 0 || slot >= kMaxBuildingSlots || tile.slots[slot].type == BuildingType::None) return;
+    bool owned_slot = (tile.biome != Biome::Water && tile.owner == hud_.player_nation) ||
+                      (tile.biome == Biome::Water && tile.slots[slot].slot_owner == hud_.player_nation);
+    if (!owned_slot) return;
 
     if (hud_.demolish_confirm_tile == tile.id && hud_.demolish_confirm_slot == slot && hud_.demolish_confirm_timer > 0.0f) {
         GameCommand cmd;
@@ -1800,6 +1843,11 @@ void App::handle_map_click_rmb(TileId tile, Vec2 mouse_px, bool shift, bool ctrl
 void App::handle_hud_action(const HudAction& act) {
     if (act.has_command) {
         dispatch_command(act.cmd);
+        if (act.cmd.type == CommandType::DisbandDivisions) {
+            show_toast(tr("Divisions disbanded", "Дивизии распущены"));
+        } else if (act.cmd.type == CommandType::DisbandNaval) {
+            show_toast(tr("Ships disbanded", "Корабли распущены"));
+        }
     }
     if (act.select_nation) {
         if (hud_.is_spectator && hud_.lobby_tab == LobbyTab::Singleplayer) {
@@ -2704,6 +2752,11 @@ void App::handle_events() {
                     hud_.territory_selected_tiles.clear();
                     hud_.territory_remove_mode = false;
                 }
+                else if (hud_.disband_confirm_armed || hud_.disband_confirm_single_id != 0) {
+                    hud_.disband_confirm_armed = false;
+                    hud_.disband_confirm_single_id = 0;
+                    hud_.disband_confirm_timer = 0.0f;
+                }
                 else if (hud_.demolish_confirm_slot >= 0) {
                     hud_.demolish_confirm_slot = -1;
                     hud_.demolish_confirm_tile = kInvalidTile;
@@ -2990,6 +3043,13 @@ void App::update(float dt) {
         if (hud_.demolish_confirm_timer <= 0.0f) {
             hud_.demolish_confirm_slot = -1;
             hud_.demolish_confirm_tile = kInvalidTile;
+        }
+    }
+    if (hud_.disband_confirm_timer > 0.0f) {
+        hud_.disband_confirm_timer = std::max(0.0f, hud_.disband_confirm_timer - dt);
+        if (hud_.disband_confirm_timer <= 0.0f) {
+            hud_.disband_confirm_armed = false;
+            hud_.disband_confirm_single_id = 0;
         }
     }
 

@@ -245,6 +245,11 @@ struct HudState {
     int demolish_confirm_slot = -1;
     float demolish_confirm_timer = 0.0f;
 
+    // Inline 2-click disband confirmation state for divisions and ships
+    bool disband_confirm_armed = false;
+    float disband_confirm_timer = 0.0f;
+    DivisionId disband_confirm_single_id = 0;
+
     // Optional hover tooltip rendered last above all panels
     bool has_tooltip = false;
     Rect tooltip_anchor;

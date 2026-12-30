@@ -316,8 +316,8 @@ constexpr std::array<BuildingDef, kBuildingTypeCount> kBuildingDefs = {{
     {BuildingType::Seaport,         "Seaport",       "SP",  "Up to 5 ships (coastal): combat, cargo, land",                            135.0f, 7.5f,  4.0f, true,  false},
     {BuildingType::MissileSilo,     "Missile Silo",  "MS",  "Builds and launches nuclear warheads",                                    580.0f, 18.0f, 14.0f, false, false},
     {BuildingType::AntiAir,         "Anti-Air",      "AA",  "Intercepts air and nukes within 2 hexes",                                 105.0f, 6.0f,  3.8f, false, false},
-    {BuildingType::StorageDepot,    "Storage Depot", "DP",  "Expands regional Metal (+260) and Energy (+210) storage",                 85.0f,  5.2f,  1.2f, false, false},
-    {BuildingType::SeaMine,         "Sea Mine",      "SM",  "Water hex adjacent to own coast: +30% chance to destroy enemy ship (0 E upkeep)", 130.0f, 6.5f, 0.0f, false, true},
+    {BuildingType::StorageDepot,    "Storage Depot", "DP",  "Increases regional storage cap (+260M / +210E)",                             85.0f,  5.2f,  1.2f, false, false},
+    {BuildingType::SeaMine,         "Sea Mine",      "SM",  "Placed on coastal water: +30% chance to destroy an enemy ship",                 130.0f, 6.5f,  0.0f, false, true},
 }};
 
 inline const char* building_name_tr(BuildingType t) {
@@ -352,8 +352,8 @@ inline const char* building_desc_tr(BuildingType t) {
         case BuildingType::Seaport:         return tr("Up to 5 ships (coastal): combat, cargo, land", "До 5 кораблей (побережье): бой, груз, десант");
         case BuildingType::MissileSilo:     return tr("Builds and launches nuclear warheads", "Производит и запускает ядерные ракеты");
         case BuildingType::AntiAir:         return tr("Intercepts air and nukes within 2 hexes", "Перехват авиации и ЯО в радиусе 2 гексов");
-        case BuildingType::StorageDepot:    return tr("Expands regional Metal (+260) and Energy (+210) storage", "Увеличивает склад Металла (+260) и Энергии (+210) региона");
-        case BuildingType::SeaMine:         return tr("Water hex adjacent to own coast: +30% chance to destroy enemy ship (0 E upkeep)", "На воде у своего берега: +30% шанс уничтожить вражеский корабль (0 Э содержания)");
+        case BuildingType::StorageDepot:    return tr("Increases regional storage cap (+260M / +210E)", "Увеличивает лимит хранения региона (+260М / +210Э)");
+        case BuildingType::SeaMine:         return tr("Placed on coastal water: +30% chance to destroy an enemy ship", "На воде у берега: +30% шанс уничтожить вражеский корабль");
         default:                            return tr("Custom building added by a mod", "Пользовательская постройка из мода");
     }
 }
