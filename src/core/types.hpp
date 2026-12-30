@@ -430,7 +430,7 @@ constexpr float kHeavyDivBuildTime = 10.5f;
 constexpr int kRecruitFieldRadius = 2;
 constexpr float kTileRecruitPoolMax = 32.0f;      // 2 full batches per hex; shared by light & heavy
 constexpr float kTileRecruitBatchDrain = 16.0f;   // equal drain for both light & heavy batches
-constexpr float kTileRecruitRegenPerSec = 0.70f;  // equal regen for both light & heavy
+constexpr float kTileRecruitRegenPerSec = 0.45f;  // equal slower regen for both light & heavy (~35.6s per batch)
 
 constexpr float kLightEnergyUpkeep = 0.095f;
 constexpr float kHeavyEnergyUpkeep = 0.24f;

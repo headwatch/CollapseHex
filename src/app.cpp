@@ -3832,19 +3832,25 @@ bool App::run_screenshot_test(const std::string& output_dir) {
             st.tiles[static_cast<size_t>(rec_base)].slots[0] = {BuildingType::Barracks, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f, p1};
             st.tiles[static_cast<size_t>(rec_base)].slots[1] = {BuildingType::MilitaryFactory, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f, p1};
             recompute_supply_zones(st);
+            st.recruit_orders.clear();
             st.tiles[static_cast<size_t>(rec_base)].recruit_pool = kTileRecruitPoolMax;
-            st.tiles[static_cast<size_t>(rec_base)].recruit_active_type = 1;
-            st.tiles[static_cast<size_t>(rec_base)].recruit_queue_light = 1;
-            st.tiles[static_cast<size_t>(rec_base)].recruit_timer = 3.5f;
+            st.recruit_orders.push_back({st.next_recruit_order_id++, p1, rec_base, false, 3.5f, false});
             int nb_i = 0;
             for (TileId nb : st.tiles[static_cast<size_t>(rec_base)].neighbors) {
                 if (nb >= 0 && st.tiles[static_cast<size_t>(nb)].biome != Biome::Water &&
                     st.tiles[static_cast<size_t>(nb)].owner == p1) {
                     if (nb_i == 0) st.tiles[static_cast<size_t>(nb)].recruit_pool = 0.0f; // drained -> loses illumination
-                    else if (nb_i == 1) st.tiles[static_cast<size_t>(nb)].recruit_pool = 16.0f;
+                    else if (nb_i == 1) {
+                        st.tiles[static_cast<size_t>(nb)].recruit_pool = 16.0f;
+                        st.recruit_orders.push_back({st.next_recruit_order_id++, p1, nb, false, 0.0f, false}); // waits in FIFO queue!
+                    } else if (nb_i == 2) {
+                        st.tiles[static_cast<size_t>(nb)].recruit_pool = 16.0f;
+                        st.recruit_orders.push_back({st.next_recruit_order_id++, p1, nb, false, 0.0f, false}); // waits in FIFO queue!
+                    }
                     ++nb_i;
                 }
             }
+            assign_active_recruit_orders(st);
             hud_.selected_tile = rec_base;
             cam_.focus_on(st.tiles[static_cast<size_t>(rec_base)].center);
         }

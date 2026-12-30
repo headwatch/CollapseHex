@@ -6436,8 +6436,10 @@ static void test_recruitment_field_radius2_pool_and_diminishing_speed() {
     CHECK(snap.tiles[static_cast<size_t>(d2)].recruit_queue_light == 1);
     CHECK(snap.tiles[static_cast<size_t>(d2)].recruit_queue_heavy == 1);
 
-    // 5. Equal regen restores manpower and unlocks recruitment again
-    for (int i = 0; i < 600; ++i) sim.step(0.05f);
+    // 5. Slower equal regen (~0.45/s -> ~35.6s per 16 batch): still depleted at 25s, unlocked by 41s
+    for (int i = 0; i < 500; ++i) sim.step(0.05f); // 25s
+    CHECK(st.tiles[static_cast<size_t>(d2)].recruit_pool < 16.0f);
+    for (int i = 0; i < 320; ++i) sim.step(0.05f); // +16s = 41s total
     CHECK(st.tiles[static_cast<size_t>(d2)].recruit_pool >= 16.0f);
     CHECK(!st.divisions.empty());
     CHECK(check_recruit_on_tile(st, d2, 1, false) == RecruitBlockReason::Ok);
@@ -6656,6 +6658,180 @@ static void test_water_hex_accessible_with_fleet() {
     pass("Coastal water hex remains buildable/accessible with friendly fleet present");
 }
 
+static void test_recruitment_concurrency_fifo_queue_and_slower_regen() {
+    auto make_land_world = [&]() -> Simulation {
+        WorldGenConfig wcfg; wcfg.freq_n = 8; wcfg.num_nations = 2; wcfg.water_fraction = 0.0f; wcfg.seed = 9801ULL;
+        Simulation sim;
+        sim.new_game(wcfg, 1);
+        auto& st = sim.state();
+        st.divisions.clear();
+        st.recruit_orders.clear();
+        st.next_recruit_order_id = 1;
+        TileId origin = 0;
+        for (auto& t : st.tiles) {
+            t.owner = 1;
+            t.slots = {};
+            t.recruit_pool = kTileRecruitPoolMax;
+            t.stabilization_timer = 0.0f;
+        }
+        TileId n2_far = kInvalidTile;
+        for (const auto& t : st.tiles) {
+            if (geodesic_dist(st.tiles[static_cast<size_t>(origin)].center, t.center) > 1.5f) {
+                n2_far = t.id; break;
+            }
+        }
+        CHECK(n2_far != kInvalidTile);
+        st.tiles[static_cast<size_t>(n2_far)].owner = 2;
+        recompute_supply_zones(st);
+        SupplyZone* z = st.find_zone(st.tiles[static_cast<size_t>(origin)].zone_id);
+        z->metal = 10000.0f; z->energy = 5000.0f; z->energy_cap = 5000.0f;
+        return sim;
+    };
+
+    // 1. Single Barracks covering 5+ hexes: queue on H3, H1, H2 -> strict FIFO order (1 active at a time)
+    {
+        Simulation sim = make_land_world();
+        auto& st = sim.state();
+        TileId origin = 0;
+        st.tiles[static_cast<size_t>(origin)].slots[0] = {BuildingType::Barracks, 1.0f, true, 0, 0, 0, 0, 0, 1};
+        std::vector<TileId> nbs;
+        for (TileId nb : st.tiles[static_cast<size_t>(origin)].neighbors) if (nb >= 0) nbs.push_back(nb);
+        CHECK(nbs.size() >= 5);
+        std::sort(nbs.begin(), nbs.end());
+        TileId h1 = nbs[0], h2 = nbs[1], h3 = nbs[2];
+
+        CHECK(sim.apply_command({CommandType::RecruitDivision, h3, kInvalidTile, 0, 0}, 1));
+        CHECK(sim.apply_command({CommandType::RecruitDivision, h1, kInvalidTile, 0, 0}, 1));
+        CHECK(sim.apply_command({CommandType::RecruitDivision, h2, kInvalidTile, 0, 0}, 1));
+        int act = 0, cap = 0, que = 0;
+        count_recruit_slots_status(st, 1, false, act, cap, que);
+        CHECK(act == 1 && cap == 1 && que == 2);
+        CHECK(st.recruit_orders[0].tile == h3 && st.recruit_orders[0].active);
+        CHECK(st.recruit_orders[1].tile == h1 && !st.recruit_orders[1].active);
+        CHECK(st.recruit_orders[2].tile == h2 && !st.recruit_orders[2].active);
+
+        // Step until 1st division spawns -> must be h3, and h1 must become active next
+        for (int i = 0; i < 200 && st.divisions.empty(); ++i) sim.step(0.05f);
+        CHECK(st.divisions.size() == 1 && st.divisions[0].tile == h3);
+        CHECK(st.recruit_orders.size() == 2);
+        CHECK(st.recruit_orders[0].tile == h1 && st.recruit_orders[0].active);
+        CHECK(st.recruit_orders[1].tile == h2 && !st.recruit_orders[1].active);
+
+        // Step until 2nd spawns -> must be h1, and h2 becomes active
+        for (int i = 0; i < 200 && st.divisions.size() < 2; ++i) sim.step(0.05f);
+        CHECK(st.divisions.size() == 2 && st.divisions[1].tile == h1);
+        CHECK(st.recruit_orders.size() == 1 && st.recruit_orders[0].tile == h2 && st.recruit_orders[0].active);
+
+        // Step until 3rd spawns -> must be h2
+        for (int i = 0; i < 200 && st.divisions.size() < 3; ++i) sim.step(0.05f);
+        CHECK(st.divisions.size() == 3 && st.divisions[2].tile == h2);
+        CHECK(st.recruit_orders.empty());
+    }
+
+    // 2. Three Barracks covering N hexes: 3 active concurrently, 2 queued; 1 completes -> 4th activates
+    {
+        Simulation sim = make_land_world();
+        auto& st = sim.state();
+        TileId origin = 0;
+        st.tiles[static_cast<size_t>(origin)].slots[0] = {BuildingType::Barracks, 1.0f, true, 0, 0, 0, 0, 0, 1};
+        st.tiles[static_cast<size_t>(origin)].slots[1] = {BuildingType::Barracks, 1.0f, true, 0, 0, 0, 0, 0, 1};
+        st.tiles[static_cast<size_t>(origin)].slots[2] = {BuildingType::Barracks, 1.0f, true, 0, 0, 0, 0, 0, 1};
+        std::vector<TileId> nbs;
+        for (TileId nb : st.tiles[static_cast<size_t>(origin)].neighbors) if (nb >= 0) nbs.push_back(nb);
+        CHECK(nbs.size() >= 5);
+        for (int i = 0; i < 5; ++i) {
+            CHECK(sim.apply_command({CommandType::RecruitDivision, nbs[static_cast<size_t>(i)], kInvalidTile, 0, 0}, 1));
+        }
+        int act = 0, cap = 0, que = 0;
+        count_recruit_slots_status(st, 1, false, act, cap, que);
+        CHECK(act == 3 && cap == 3 && que == 2);
+        CHECK(st.recruit_orders[0].active && st.recruit_orders[1].active && st.recruit_orders[2].active);
+        CHECK(!st.recruit_orders[3].active && !st.recruit_orders[4].active);
+        // Save/load v16 + LAN snapshot round-trip preserves exact FIFO sequence & progress
+        for (int i = 0; i < 10; ++i) sim.step(0.05f);
+        std::string sp = tmp_test_path("test_ch_v16_orders.collex");
+        CHECK(save_collex_file(sp, st, 1, "ro_v16"));
+        GameState loaded; NationId ln = 0;
+        CHECK(load_collex_file(sp, loaded, ln));
+        std::remove(sp.c_str());
+        CHECK(loaded.recruit_orders.size() == 5);
+        CHECK(loaded.recruit_orders[0].active && loaded.recruit_orders[0].progress_timer > 0.4f);
+        CHECK(!loaded.recruit_orders[3].active && loaded.recruit_orders[3].tile == nbs[3]);
+
+        net::ByteWriter sw; net::write_snapshot(sw, st);
+        GameState snap = st;
+        snap.recruit_orders.clear();
+        net::ByteReader sr(sw.data().data(), sw.data().size());
+        CHECK(net::read_snapshot(sr, snap));
+        CHECK(snap.recruit_orders.size() == 5);
+        CHECK(snap.recruit_orders[2].active && !snap.recruit_orders[3].active);
+    }
+
+    // 3. Separate pools for Barracks (2) vs Military Factory (1): 2 Light + 1 Heavy active simultaneously
+    {
+        Simulation sim = make_land_world();
+        auto& st = sim.state();
+        TileId origin = 0;
+        st.tiles[static_cast<size_t>(origin)].slots[0] = {BuildingType::Barracks, 1.0f, true, 0, 0, 0, 0, 0, 1};
+        st.tiles[static_cast<size_t>(origin)].slots[1] = {BuildingType::Barracks, 1.0f, true, 0, 0, 0, 0, 0, 1};
+        st.tiles[static_cast<size_t>(origin)].slots[2] = {BuildingType::MilitaryFactory, 1.0f, true, 0, 0, 0, 0, 0, 1};
+        std::vector<TileId> nbs;
+        for (TileId nb : st.tiles[static_cast<size_t>(origin)].neighbors) if (nb >= 0) nbs.push_back(nb);
+        for (int i = 0; i < 3; ++i) CHECK(sim.apply_command({CommandType::RecruitDivision, nbs[static_cast<size_t>(i)], kInvalidTile, 0, 0}, 1));
+        for (int i = 0; i < 2; ++i) CHECK(sim.apply_command({CommandType::RecruitDivision, nbs[static_cast<size_t>(i)], kInvalidTile, 0, 1}, 1));
+        int la = 0, lc = 0, lq = 0, ha = 0, hc = 0, hq = 0;
+        count_recruit_slots_status(st, 1, false, la, lc, lq);
+        count_recruit_slots_status(st, 1, true, ha, hc, hq);
+        CHECK(la == 2 && lc == 2 && lq == 1);
+        CHECK(ha == 1 && hc == 1 && hq == 1);
+    }
+
+    // 4. Bipartite matching with overlapping fields (no greedy deadlock)
+    {
+        Simulation sim = make_land_world();
+        auto& st = sim.state();
+        // Pick B1 and B2 such that B1 covers {H1, H2}, B2 covers {H2, H3}, and B2 does NOT cover H1
+        auto gdist = [&](TileId a, TileId b) -> int {
+            std::vector<int> d(st.tiles.size(), 999);
+            std::vector<TileId> q = {a};
+            d[static_cast<size_t>(a)] = 0;
+            for (size_t i = 0; i < q.size(); ++i) {
+                TileId c = q[i];
+                if (c == b) return d[static_cast<size_t>(c)];
+                for (TileId nb : st.tiles[static_cast<size_t>(c)].neighbors) {
+                    if (nb >= 0 && d[static_cast<size_t>(nb)] == 999) {
+                        d[static_cast<size_t>(nb)] = d[static_cast<size_t>(c)] + 1;
+                        q.push_back(nb);
+                    }
+                }
+            }
+            return 999;
+        };
+        TileId b1 = 0, b2 = kInvalidTile, h1 = kInvalidTile, h2 = kInvalidTile;
+        for (const auto& t : st.tiles) {
+            if (gdist(b1, t.id) == 2 && st.tiles[static_cast<size_t>(t.id)].owner == 1) { b2 = t.id; break; }
+        }
+        CHECK(b2 != kInvalidTile);
+        for (const auto& t : st.tiles) {
+            if (st.tiles[static_cast<size_t>(t.id)].owner != 1) continue;
+            int d1 = gdist(b1, t.id), d2 = gdist(b2, t.id);
+            if (d1 <= 2 && d2 <= 2 && h2 == kInvalidTile) h2 = t.id;
+            if (d1 <= 2 && d2 > 2 && h1 == kInvalidTile) h1 = t.id;
+        }
+        CHECK(h1 != kInvalidTile && h2 != kInvalidTile);
+        st.tiles[static_cast<size_t>(b1)].slots[0] = {BuildingType::Barracks, 1.0f, true, 0, 0, 0, 0, 0, 1};
+        st.tiles[static_cast<size_t>(b2)].slots[0] = {BuildingType::Barracks, 1.0f, true, 0, 0, 0, 0, 0, 1};
+        // Queue H2 first (covered by BOTH B1 and B2), then H1 (covered ONLY by B1) -> augmenting path keeps BOTH active!
+        CHECK(sim.apply_command({CommandType::RecruitDivision, h2, kInvalidTile, 0, 0}, 1));
+        CHECK(sim.apply_command({CommandType::RecruitDivision, h1, kInvalidTile, 0, 0}, 1));
+        int act = 0, cap = 0, que = 0;
+        count_recruit_slots_status(st, 1, false, act, cap, que);
+        CHECK(act == 2 && cap == 2 && que == 0);
+    }
+
+    pass("Building-limited concurrent FIFO recruitment, bipartite matching, slower regen & v16 sync");
+}
+
 int main() {
     test_goldberg_geometry();
     test_world_gen();
@@ -6752,6 +6928,7 @@ int main() {
     test_war_declaration_alerts_and_ally_join_war();
     test_lan_map_hash_sync_after_editor_update();
     test_water_hex_accessible_with_fleet();
+    test_recruitment_concurrency_fifo_queue_and_slower_regen();
     std::printf("\nALL %d TESTS PASSED\n", g_passed);
     return 0;
 }

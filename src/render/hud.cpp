@@ -282,10 +282,12 @@ bool HudRenderer::render(const GameState& state, HudState& hud,
                     }
                 }
             }
-            Rect tb{std::max(16.0f, view_w * 0.5f - 290.0f), 62.0f, std::min(580.0f, view_w - 32.0f), 62.0f};
+            int act_cnt = 0, cap_cnt = 0, que_cnt = 0;
+            count_recruit_slots_status(state, hud.player_nation, is_heavy, act_cnt, cap_cnt, que_cnt);
+            Rect tb{std::max(16.0f, view_w * 0.5f - 330.0f), 62.0f, std::min(660.0f, view_w - 32.0f), 62.0f};
             blocked_rects_.push_back(tb);
             ui.draw_glass_panel(tb, 14.0f, {0.97f, 0.99f, 1.0f, 0.92f}, accent.with_alpha(0.75f), 0.16f);
-            float lbtn_w = 112.0f;
+            float lbtn_w = 108.0f;
             char lbl_l[48], lbl_h[48];
             std::snprintf(lbl_l, sizeof(lbl_l), tr("Light (%.0fM)", "Лёгкие (%.0fМ)"), state.effective_metal_cost(kLightDivMetalCost));
             std::snprintf(lbl_h, sizeof(lbl_h), tr("Heavy (%.0fM)", "Тяжёлые (%.0fМ)"), state.effective_metal_cost(kHeavyDivMetalCost));
@@ -293,19 +295,21 @@ bool HudRenderer::render(const GameState& state, HudState& hud,
                                !is_heavy, true, Color4::from_hex(0x0284C7), 10)) {
                 out_action.set_recruit_mode = 2;
             }
-            if (ui.draw_button(font, {tb.x + 130.0f, tb.y + 8.0f, lbtn_w, 24.0f}, lbl_h, mouse, clicked,
+            if (ui.draw_button(font, {tb.x + 126.0f, tb.y + 8.0f, lbtn_w, 24.0f}, lbl_h, mouse, clicked,
                                is_heavy, true, Color4::from_hex(0xD97706), 10)) {
                 out_action.set_recruit_mode = 3;
             }
-            char cbuf[64];
-            std::snprintf(cbuf, sizeof(cbuf), tr("Ready: %d / %d hexes", "Доступно: %d / %d гексов"), ready_hexes, field_hexes);
-            font.draw_text(cbuf, tb.x + 256.0f, tb.y + 13.0f, 10, Color4::from_hex(0x0F172A), true);
+            char cbuf[96];
+            std::snprintf(cbuf, sizeof(cbuf), tr("Ready: %d/%d  |  Active: %d/%d  |  Queue: %d",
+                                                 "Доступно: %d/%d  •  Обуч.: %d/%d  •  Оч.: %d"),
+                          ready_hexes, field_hexes, act_cnt, cap_cnt, que_cnt);
+            font.draw_text(cbuf, tb.x + 246.0f, tb.y + 13.0f, 10, Color4::from_hex(0x0F172A), true);
             if (ui.draw_button(font, {tb.x + tb.w - 86.0f, tb.y + 8.0f, 74.0f, 24.0f}, tr("Exit [R]", "Выход [R]"),
                                mouse, clicked, false, true, Color4::from_hex(0x64748B), 9)) {
                 out_action.set_recruit_mode = 1;
             }
-            font.draw_text(tr("LMB glowing hex: recruit batch (-16 manpower, shared pool) | Q: switch | RMB/Esc: exit",
-                              "ЛКМ по светлому гексу: нанять (-16 сил, общий пул) • Q: тип • ПКМ/Esc: выход"),
+            font.draw_text(tr("LMB glowing hex: recruit (-16 manpower). Parallel limit = Barracks/Mil.Fac count; extra wait in FIFO queue.",
+                              "ЛКМ по светлому гексу: нанять (-16 сил). Параллельность = числу КЗ/ВЗ; остальные ждут в очереди."),
                            tb.x + 12.0f, tb.y + 39.0f, 9, Color4::from_hex(0x475569));
 
             if (!hits_ui(mouse) && hud.hovered_tile_last >= 0 &&
@@ -314,22 +318,35 @@ bool HudRenderer::render(const GameState& state, HudState& hud,
                 if (ht.biome != Biome::Water && ht.owner == hud.player_nation) {
                     int bcnt = 0;
                     RecruitBlockReason br = check_recruit_on_tile(state, ht.id, hud.player_nation, is_heavy, &bcnt);
+                    int tile_act = 0, tile_que = 0;
+                    for (const auto& o : state.recruit_orders) {
+                        if (o.owner == hud.player_nation && o.tile == ht.id && o.is_heavy == is_heavy) {
+                            if (o.active) ++tile_act;
+                            else ++tile_que;
+                        }
+                    }
                     hud.has_tooltip = true;
                     hud.tooltip_anchor = {mouse.x - 6.0f, mouse.y - 6.0f, 12.0f, 12.0f};
                     char tt[64];
                     std::snprintf(tt, sizeof(tt), tr("Hex #%d — Recruit %s", "Гекс #%d — Набор (%s)"),
                                   ht.id, is_heavy ? tr("Heavy", "Тяж.") : tr("Light", "Лёгк."));
                     hud.tooltip_title = tt;
-                    char tc[96];
+                    char tc[112];
                     float spd = recruit_speed_mult(bcnt);
-                    std::snprintf(tc, sizeof(tc), tr("Pool: %.0f/%.0f | Buildings: %d (x%.2f)",
-                                                     "Пул сил: %.0f/%.0f • Зданий: %d (x%.2f)"),
-                                  std::floor(ht.recruit_pool), kTileRecruitPoolMax, bcnt, spd);
+                    std::snprintf(tc, sizeof(tc), tr("Pool: %.0f/%.0f | Buildings: %d (%d slots, x%.2f)",
+                                                     "Пул сил: %.0f/%.0f • Зданий: %d (%d слот., x%.2f)"),
+                                  std::floor(ht.recruit_pool), kTileRecruitPoolMax, bcnt, bcnt, spd);
                     hud.tooltip_cost = tc;
                     float cost = state.effective_metal_cost(is_heavy ? kHeavyDivMetalCost : kLightDivMetalCost);
-                    char td[96];
-                    std::snprintf(td, sizeof(td), tr("Cost: %.0fM + 16 manpower (shared light/heavy pool)",
-                                                     "Цена: %.0fМ + 16 сил (общий пул лёгк./тяж.)"), cost);
+                    char td[128];
+                    if (tile_act > 0 || tile_que > 0) {
+                        std::snprintf(td, sizeof(td), tr("Cost: %.0fM + 16 manpower | Active: %d, Queued: %d",
+                                                         "Цена: %.0fМ + 16 сил • Идёт: %d, В очереди: %d"),
+                                      cost, tile_act, tile_que);
+                    } else {
+                        std::snprintf(td, sizeof(td), tr("Cost: %.0fM + 16 manpower (shared light/heavy pool)",
+                                                         "Цена: %.0fМ + 16 сил (общий пул лёгк./тяж.)"), cost);
+                    }
                     hud.tooltip_desc = td;
                     switch (br) {
                         case RecruitBlockReason::Ok: hud.tooltip_reason.clear(); break;
@@ -2481,10 +2498,22 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
                                    true, Color4::from_hex(0x0EA5E9), 8)) {
                     act.set_recruit_mode = is_heavy ? 3 : 2;
                 }
-                char qb[40];
-                std::snprintf(qb, sizeof(qb), tr("Pool %.0f/%.0f", "Пул %.0f/%.0f"),
-                              std::floor(sel_tile->recruit_pool), kTileRecruitPoolMax);
-                font.draw_text(qb, sr.x + 8, sr.y + 83, 8, Color4::from_hex(0x475569));
+                int tile_act = 0, tile_que = 0;
+                for (const auto& o : state.recruit_orders) {
+                    if (o.owner == hud.player_nation && o.tile == sel_tile->id && o.is_heavy == is_heavy) {
+                        if (o.active) ++tile_act;
+                        else ++tile_que;
+                    }
+                }
+                char qb[48];
+                if (tile_act > 0 || tile_que > 0) {
+                    std::snprintf(qb, sizeof(qb), tr("P %.0f/%.0f | A:%d Q:%d", "П %.0f/%.0f • И:%d О:%d"),
+                                  std::floor(sel_tile->recruit_pool), kTileRecruitPoolMax, tile_act, tile_que);
+                } else {
+                    std::snprintf(qb, sizeof(qb), tr("Pool %.0f/%.0f", "Пул %.0f/%.0f"),
+                                  std::floor(sel_tile->recruit_pool), kTileRecruitPoolMax);
+                }
+                font.draw_text(qb, sr.x + 6, sr.y + 83, 8, Color4::from_hex(0x475569));
             } else if (sel_tile->owner == hud.player_nation && sl.operational && sl.type == BuildingType::MissileSilo) {
                 float wcost = state.effective_metal_cost(kWarheadMetalCost);
                 char wb[48];

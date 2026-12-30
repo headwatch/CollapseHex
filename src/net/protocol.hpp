@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/serialize.hpp"
+#include "simulation/combat.hpp"
 #include "simulation/commands.hpp"
 #include "simulation/game_state.hpp"
 #include "simulation/save_load.hpp"
@@ -689,6 +690,19 @@ inline void write_snapshot(ByteWriter& w, const GameState& st) {
         w.f32(wa.time_remaining);
         w.f32(wa.total_time);
     }
+
+    // Schema v16 snapshot tail: concurrent FIFO recruit orders
+    w.u32(st.next_recruit_order_id);
+    uint16_t ro_cnt = static_cast<uint16_t>(std::min<size_t>(st.recruit_orders.size(), 256));
+    w.u16(ro_cnt);
+    for (uint16_t i = 0; i < ro_cnt; ++i) {
+        const auto& o = st.recruit_orders[i];
+        w.u32(o.id);
+        w.u16(o.owner);
+        w.i32(o.tile);
+        w.u8((o.is_heavy ? 1 : 0) | (o.active ? 2 : 0));
+        w.f32(o.progress_timer);
+    }
 }
 
 inline bool read_snapshot(ByteReader& r, GameState& st) {
@@ -1156,6 +1170,24 @@ inline bool read_snapshot(ByteReader& r, GameState& st) {
             wa.time_remaining = std::max(0.0f, r.f32());
             wa.total_time = std::max(1.0f, r.f32());
         }
+    }
+    if (r.remaining() > 0) {
+        st.next_recruit_order_id = std::max<uint32_t>(1, r.u32());
+        uint16_t ro_cnt = r.u16();
+        if (!r.ok() || ro_cnt > 256) return false;
+        st.recruit_orders.resize(ro_cnt);
+        for (uint16_t i = 0; i < ro_cnt; ++i) {
+            auto& o = st.recruit_orders[i];
+            o.id = r.u32();
+            o.owner = r.u16();
+            o.tile = r.i32();
+            uint8_t fl = r.u8();
+            o.is_heavy = (fl & 1) != 0;
+            o.active = (fl & 2) != 0;
+            o.progress_timer = std::max(0.0f, r.f32());
+            if (!r.ok()) return false;
+        }
+        sync_tile_recruit_mirrors(st);
     }
     st.sanitize_divisions();
     return r.ok();

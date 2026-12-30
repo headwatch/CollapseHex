@@ -130,6 +130,215 @@ RecruitBlockReason check_recruit_on_tile(const GameState& state, TileId tile, Na
     return RecruitBlockReason::Ok;
 }
 
+namespace {
+
+struct RecruitBldgSlot {
+    TileId tile = kInvalidTile;
+    ZoneId zone_id = 0;
+};
+
+void collect_covering_bldg_indices(const GameState& state, TileId tile, NationId owner,
+                                   const std::unordered_map<TileId, std::vector<int>>& tile_to_bldgs,
+                                   std::vector<int>& out_indices) {
+    out_indices.clear();
+    if (tile < 0 || tile >= static_cast<TileId>(state.tiles.size())) return;
+    const TileState& origin = state.tiles[static_cast<size_t>(tile)];
+    if (origin.biome == Biome::Water || origin.owner != owner) return;
+    const ZoneId want_zone = origin.zone_id;
+
+    struct Node { TileId id; int dist; };
+    Node queue[64];
+    int head = 0, tail = 0;
+    TileId visited[64];
+    int vis_count = 0;
+    queue[tail++] = {tile, 0};
+    visited[vis_count++] = tile;
+
+    while (head < tail) {
+        Node cur = queue[head++];
+        const TileState& ct = state.tiles[static_cast<size_t>(cur.id)];
+        if (ct.biome != Biome::Water && ct.owner == owner && ct.zone_id == want_zone) {
+            auto it = tile_to_bldgs.find(ct.id);
+            if (it != tile_to_bldgs.end()) {
+                for (int bi : it->second) out_indices.push_back(bi);
+            }
+        }
+        if (cur.dist >= kRecruitFieldRadius) continue;
+        for (TileId nb : ct.neighbors) {
+            if (nb < 0 || nb >= static_cast<TileId>(state.tiles.size())) continue;
+            bool seen = false;
+            for (int i = 0; i < vis_count; ++i) {
+                if (visited[i] == nb) { seen = true; break; }
+            }
+            if (seen || vis_count >= 64 || tail >= 64) continue;
+            visited[vis_count++] = nb;
+            queue[tail++] = {nb, cur.dist + 1};
+        }
+    }
+}
+
+bool kuhn_match(int u, const std::vector<std::vector<int>>& adj,
+                std::vector<int>& match_b, std::vector<uint8_t>& seen_b) {
+    for (int b : adj[static_cast<size_t>(u)]) {
+        if (seen_b[static_cast<size_t>(b)]) continue;
+        seen_b[static_cast<size_t>(b)] = 1;
+        if (match_b[static_cast<size_t>(b)] < 0 ||
+            kuhn_match(match_b[static_cast<size_t>(b)], adj, match_b, seen_b)) {
+            match_b[static_cast<size_t>(b)] = u;
+            return true;
+        }
+    }
+    return false;
+}
+
+void build_owner_type_bldgs(const GameState& state, NationId owner, bool is_heavy,
+                            std::vector<RecruitBldgSlot>& out_bldgs,
+                            std::unordered_map<TileId, std::vector<int>>& out_tile_map) {
+    out_bldgs.clear();
+    out_tile_map.clear();
+    const BuildingType want = is_heavy ? BuildingType::MilitaryFactory : BuildingType::Barracks;
+    for (const auto& t : state.tiles) {
+        if (t.biome == Biome::Water || t.owner != owner) continue;
+        for (int s = 0; s < kMaxBuildingSlots; ++s) {
+            if (t.slots[s].type == want && t.slots[s].operational) {
+                int idx = static_cast<int>(out_bldgs.size());
+                out_bldgs.push_back({t.id, t.zone_id});
+                out_tile_map[t.id].push_back(idx);
+            }
+        }
+    }
+}
+
+} // namespace
+
+void sync_tile_recruit_mirrors(GameState& state) {
+    for (auto& t : state.tiles) {
+        t.recruit_queue_light = 0;
+        t.recruit_queue_heavy = 0;
+        t.recruit_active_type = 0;
+        t.recruit_timer = 0.0f;
+    }
+    const TileId nt = static_cast<TileId>(state.tiles.size());
+    for (const auto& o : state.recruit_orders) {
+        if (o.tile < 0 || o.tile >= nt) continue;
+        TileState& t = state.tiles[static_cast<size_t>(o.tile)];
+        if (o.is_heavy) {
+            if (t.recruit_queue_heavy < 255) ++t.recruit_queue_heavy;
+        } else {
+            if (t.recruit_queue_light < 255) ++t.recruit_queue_light;
+        }
+        if (o.active && t.recruit_active_type == 0) {
+            t.recruit_active_type = o.is_heavy ? 2 : 1;
+            t.recruit_timer = o.progress_timer;
+        }
+    }
+}
+
+void assign_active_recruit_orders(GameState& state) {
+    const TileId nt = static_cast<TileId>(state.tiles.size());
+    // Prune orders whose spawn hex was lost or lost all covering operational buildings.
+    state.recruit_orders.erase(
+        std::remove_if(state.recruit_orders.begin(), state.recruit_orders.end(),
+                       [&](const RecruitOrder& o) {
+                           if (o.owner == kNeutralNation || o.tile < 0 || o.tile >= nt) return true;
+                           const TileState& ts = state.tiles[static_cast<size_t>(o.tile)];
+                           if (ts.biome == Biome::Water || ts.owner != o.owner) return true;
+                           return count_recruit_buildings_in_range(state, o.tile, o.owner, o.is_heavy) <= 0;
+                       }),
+        state.recruit_orders.end());
+
+    for (auto& o : state.recruit_orders) o.active = false;
+
+    std::unordered_map<uint32_t, std::vector<size_t>> groups;
+    for (size_t i = 0; i < state.recruit_orders.size(); ++i) {
+        const auto& o = state.recruit_orders[i];
+        uint32_t key = (static_cast<uint32_t>(o.owner) << 1) | (o.is_heavy ? 1u : 0u);
+        groups[key].push_back(i);
+    }
+
+    std::vector<RecruitBldgSlot> bldgs;
+    std::unordered_map<TileId, std::vector<int>> tile_map;
+    for (auto& [key, idxs] : groups) {
+        NationId owner = static_cast<NationId>(key >> 1);
+        bool is_heavy = (key & 1u) != 0;
+        build_owner_type_bldgs(state, owner, is_heavy, bldgs, tile_map);
+        if (bldgs.empty()) continue;
+
+        // Already-started orders keep priority over waiting orders; strict FIFO within each tier.
+        std::sort(idxs.begin(), idxs.end(), [&](size_t a, size_t b) {
+            const auto& oa = state.recruit_orders[a];
+            const auto& ob = state.recruit_orders[b];
+            bool a_started = (oa.progress_timer > 1e-4f);
+            bool b_started = (ob.progress_timer > 1e-4f);
+            if (a_started != b_started) return a_started;
+            return oa.id < ob.id;
+        });
+
+        std::vector<std::vector<int>> adj(idxs.size());
+        for (size_t u = 0; u < idxs.size(); ++u) {
+            collect_covering_bldg_indices(state, state.recruit_orders[idxs[u]].tile, owner, tile_map, adj[u]);
+        }
+
+        std::vector<int> match_b(bldgs.size(), -1);
+        for (size_t u = 0; u < idxs.size(); ++u) {
+            std::vector<uint8_t> seen_b(bldgs.size(), 0);
+            if (kuhn_match(static_cast<int>(u), adj, match_b, seen_b)) {
+                state.recruit_orders[idxs[u]].active = true;
+            }
+        }
+    }
+
+    sync_tile_recruit_mirrors(state);
+}
+
+void count_recruit_slots_status(const GameState& state, NationId owner, bool is_heavy,
+                                int& out_active, int& out_capacity, int& out_queued) {
+    out_active = 0;
+    out_capacity = 0;
+    out_queued = 0;
+    if (owner == kNeutralNation) return;
+    const BuildingType want = is_heavy ? BuildingType::MilitaryFactory : BuildingType::Barracks;
+    for (const auto& t : state.tiles) {
+        if (t.biome != Biome::Water && t.owner == owner) {
+            out_capacity += t.count_operational(want);
+        }
+    }
+    for (const auto& o : state.recruit_orders) {
+        if (o.owner != owner || o.is_heavy != is_heavy) continue;
+        if (o.active) ++out_active;
+        else ++out_queued;
+    }
+}
+
+bool has_free_recruit_slot_for_tile(const GameState& state, TileId tile, NationId owner, bool is_heavy) {
+    if (owner == kNeutralNation || tile < 0 || tile >= static_cast<TileId>(state.tiles.size())) return false;
+    std::vector<RecruitBldgSlot> bldgs;
+    std::unordered_map<TileId, std::vector<int>> tile_map;
+    build_owner_type_bldgs(state, owner, is_heavy, bldgs, tile_map);
+    if (bldgs.empty()) return false;
+
+    std::vector<TileId> active_tiles;
+    for (const auto& o : state.recruit_orders) {
+        if (o.owner == owner && o.is_heavy == is_heavy && o.active) {
+            active_tiles.push_back(o.tile);
+        }
+    }
+    std::vector<std::vector<int>> adj(active_tiles.size() + 1);
+    for (size_t u = 0; u < active_tiles.size(); ++u) {
+        collect_covering_bldg_indices(state, active_tiles[u], owner, tile_map, adj[u]);
+    }
+    collect_covering_bldg_indices(state, tile, owner, tile_map, adj.back());
+    if (adj.back().empty()) return false;
+
+    std::vector<int> match_b(bldgs.size(), -1);
+    for (size_t u = 0; u < active_tiles.size(); ++u) {
+        std::vector<uint8_t> seen_b(bldgs.size(), 0);
+        kuhn_match(static_cast<int>(u), adj, match_b, seen_b);
+    }
+    std::vector<uint8_t> seen_b(bldgs.size(), 0);
+    return kuhn_match(static_cast<int>(active_tiles.size()), adj, match_b, seen_b);
+}
+
 bool can_launch_nuke_at(const GameState& state, NationId attacker, TileId target_tile,
                         NationId* out_protected_nation) {
     if (out_protected_nation) *out_protected_nation = kNeutralNation;
@@ -728,6 +937,11 @@ bool update_combat_and_capture(GameState& state, float dt) {
             tile.recruit_active_type = 0;
             tile.recruit_timer = 0.0f;
             tile.recruit_pool = std::min(tile.recruit_pool, kTileRecruitPoolMax * 0.5f);
+            state.recruit_orders.erase(
+                std::remove_if(state.recruit_orders.begin(), state.recruit_orders.end(),
+                               [&](const RecruitOrder& o) { return o.tile == tile.id; }),
+                state.recruit_orders.end());
+            assign_active_recruit_orders(state);
 
             // Immediately sever enemy logistics bridges and rebase/destroy units tied to the captured hex
             if (old_owner != kNeutralNation && old_owner != occ) {

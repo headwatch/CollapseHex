@@ -1,4 +1,5 @@
 #include "simulation/save_load.hpp"
+#include "simulation/combat.hpp"
 #include "simulation/pathfinding.hpp"
 
 #include <algorithm>
@@ -655,6 +656,19 @@ void write_full_state(ByteWriter& w, const GameState& st) {
         w.u16(wa.defender);
         w.f32(wa.time_remaining);
         w.f32(wa.total_time);
+    }
+
+    // Schema v16+: ordered concurrent FIFO recruitment queue
+    w.u32(st.next_recruit_order_id);
+    uint16_t ro_cnt = static_cast<uint16_t>(std::min<size_t>(st.recruit_orders.size(), 512));
+    w.u16(ro_cnt);
+    for (uint16_t i = 0; i < ro_cnt; ++i) {
+        const auto& o = st.recruit_orders[i];
+        w.u32(o.id);
+        w.u16(o.owner);
+        w.i32(o.tile);
+        w.u8((o.is_heavy ? 1 : 0) | (o.active ? 2 : 0));
+        w.f32(o.progress_timer);
     }
 }
 
@@ -1464,6 +1478,41 @@ bool read_full_state(ByteReader& r, GameState& st, uint32_t schema_version) {
             wa.time_remaining = std::max(0.0f, r.f32());
             wa.total_time = std::max(1.0f, r.f32());
         }
+    }
+
+    if (schema_version >= 16 && r.remaining() > 0) {
+        tmp.next_recruit_order_id = std::max<uint32_t>(1, r.u32());
+        uint16_t ro_cnt = r.u16();
+        if (!r.ok() || ro_cnt > 512) return false;
+        tmp.recruit_orders.resize(ro_cnt);
+        for (uint16_t i = 0; i < ro_cnt; ++i) {
+            auto& o = tmp.recruit_orders[i];
+            o.id = r.u32();
+            o.owner = r.u16();
+            o.tile = r.i32();
+            uint8_t fl = r.u8();
+            o.is_heavy = (fl & 1) != 0;
+            o.active = (fl & 2) != 0;
+            o.progress_timer = std::max(0.0f, r.f32());
+            if (!r.ok()) return false;
+        }
+        assign_active_recruit_orders(tmp);
+    } else if (schema_version == 15) {
+        // Migrate legacy v15 per-tile queues into ordered FIFO recruit_orders.
+        tmp.recruit_orders.clear();
+        tmp.next_recruit_order_id = 1;
+        for (const auto& t : tmp.tiles) {
+            if (t.biome == Biome::Water || t.owner == kNeutralNation) continue;
+            for (int k = 0; k < static_cast<int>(t.recruit_queue_light); ++k) {
+                float tm = (k == 0 && t.recruit_active_type == 1) ? t.recruit_timer : 0.0f;
+                tmp.recruit_orders.push_back({tmp.next_recruit_order_id++, t.owner, t.id, false, tm, false});
+            }
+            for (int k = 0; k < static_cast<int>(t.recruit_queue_heavy); ++k) {
+                float tm = (k == 0 && t.recruit_active_type == 2) ? t.recruit_timer : 0.0f;
+                tmp.recruit_orders.push_back({tmp.next_recruit_order_id++, t.owner, t.id, true, tm, false});
+            }
+        }
+        assign_active_recruit_orders(tmp);
     }
 
     for (auto& sh : tmp.naval_units) {

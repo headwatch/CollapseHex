@@ -136,6 +136,15 @@ struct Division {
     bool is_empty() const { return displayed_light() == 0 && displayed_heavy() == 0; }
 };
 
+struct RecruitOrder {
+    uint32_t id = 0;             // monotonic FIFO order ID
+    NationId owner = kNeutralNation;
+    TileId tile = kInvalidTile;  // target spawn hex
+    bool is_heavy = false;       // false = Light (Barracks), true = Heavy (MilitaryFactory)
+    float progress_timer = 0.0f; // seconds elapsed toward build time
+    bool active = false;         // true when assigned to a free operational building slot
+};
+
 enum class AirState : uint8_t {
     Idle = 0,
     FlyingToTarget = 1,
@@ -530,6 +539,8 @@ struct GameState {
     std::vector<Nation> nations;
     std::vector<SupplyZone> zones;
     std::vector<Division> divisions;
+    std::vector<RecruitOrder> recruit_orders;
+    uint32_t next_recruit_order_id = 1;
     std::vector<AirUnit> air_units;
     std::vector<NavalUnit> naval_units;
     std::vector<NuclearMissile> missiles;

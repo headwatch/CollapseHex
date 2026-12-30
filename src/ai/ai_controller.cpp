@@ -388,7 +388,7 @@ void AiController::evaluate_military_production(Simulation& sim, NationId nid, c
                         if (!seen && vc < 64 && qt < 64) { vis[vc++] = nb; q[qt++] = {nb, cur.dist + 1}; }
                     }
                 }
-                if (best_rt != kInvalidTile) {
+                if (best_rt != kInvalidTile && has_free_recruit_slot_for_tile(st, best_rt, nid, false)) {
                     GameCommand cmd;
                     cmd.type = CommandType::RecruitDivision;
                     cmd.tile = best_rt;
@@ -421,7 +421,7 @@ void AiController::evaluate_military_production(Simulation& sim, NationId nid, c
                         if (!seen && vc < 64 && qt < 64) { vis[vc++] = nb; q[qt++] = {nb, cur.dist + 1}; }
                     }
                 }
-                if (best_rt != kInvalidTile) {
+                if (best_rt != kInvalidTile && has_free_recruit_slot_for_tile(st, best_rt, nid, true)) {
                     GameCommand cmd;
                     cmd.type = CommandType::RecruitDivision;
                     cmd.tile = best_rt;

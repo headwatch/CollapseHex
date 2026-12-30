@@ -1429,7 +1429,54 @@ void WorldRenderer::render_world_markers(const GameState& state, const Camera& c
         }
     }
 
-    // 1c. Per-hex recruitment field manpower pills & active training progress bars
+    // 1c. Per-hex recruitment field manpower pills, stacked active progress bars & waiting queue badges
+    struct TileRecVisual {
+        std::vector<const RecruitOrder*> active;
+        int queued_count = 0;
+        int first_queue_pos = 0;
+    };
+    std::unordered_map<TileId, TileRecVisual> rec_vis;
+    if (!input.in_editor) {
+        int q_seq = 0;
+        for (const auto& o : state.recruit_orders) {
+            if (o.owner != input.player_nation || o.tile < 0) continue;
+            auto& rv = rec_vis[o.tile];
+            if (o.active) {
+                rv.active.push_back(&o);
+            } else {
+                ++q_seq;
+                if (rv.first_queue_pos == 0) rv.first_queue_pos = q_seq;
+                ++rv.queued_count;
+            }
+        }
+    }
+    auto draw_tile_rec_progress = [&](TileId tid, float px, float base_y) {
+        auto it = rec_vis.find(tid);
+        if (it == rec_vis.end()) return;
+        const auto& rv = it->second;
+        size_t bars = std::min<size_t>(3, rv.active.size());
+        float cur_y = base_y;
+        for (size_t i = 0; i < bars; ++i) {
+            const auto* o = rv.active[i];
+            float bt = o->is_heavy ? kHeavyDivBuildTime : kLightDivBuildTime;
+            Color4 bc = o->is_heavy ? Color4::from_hex(0xF59E0B) : Color4::from_hex(0x38BDF8);
+            ui.draw_progress_bar({px - 16.0f, cur_y, 32.0f, 3.8f}, clamp_val(o->progress_timer / bt, 0.0f, 1.0f), bc);
+            cur_y += 5.0f;
+        }
+        if (rv.queued_count > 0) {
+            char qb[36];
+            if (input.recruit_overlay_mode != 0 && rv.first_queue_pos > 0) {
+                if (rv.queued_count == 1) std::snprintf(qb, sizeof(qb), "#%d", rv.first_queue_pos);
+                else std::snprintf(qb, sizeof(qb), "#%d (+%d)", rv.first_queue_pos, rv.queued_count - 1);
+            } else {
+                std::snprintf(qb, sizeof(qb), tr("Q:%d", "Оч:%d"), rv.queued_count);
+            }
+            float qw = std::max(24.0f, font.measure_text(qb, 8, true).x + 8.0f);
+            Rect qr{px - qw * 0.5f, cur_y + 1.0f, qw, 12.0f};
+            ui.draw_solid_rect(qr, 5.0f, Color4::from_hex(0x334155, 0.84f), Color4{1.0f, 1.0f, 1.0f, 0.72f});
+            font.draw_text_centered(qb, px, cur_y + 7.0f, 8, Color4::from_hex(0xE2E8F0), true);
+        }
+    };
     if (!input.in_editor && input.recruit_overlay_mode != 0 && zoom > 0.34f) {
         bool is_heavy = (input.recruit_overlay_mode == 2);
         for (const auto& t : state.tiles) {
@@ -1455,21 +1502,17 @@ void WorldRenderer::render_world_markers(const GameState& state, const Camera& c
             Color4 bd = ready ? Color4{1.0f, 1.0f, 1.0f, 0.92f} : Color4::from_hex(0x64748B, 0.75f);
             ui.draw_solid_rect(rp, 6.0f, bg, bd);
             font.draw_text_centered(rbuf, px.x, px.y, 9, ready ? Color4{1, 1, 1, 1} : Color4::from_hex(0xCBD5E1), true);
-            if (t.recruit_active_type != 0) {
-                float bt = (t.recruit_active_type == 2) ? kHeavyDivBuildTime : kLightDivBuildTime;
-                Color4 bc = (t.recruit_active_type == 2) ? Color4::from_hex(0xF59E0B) : Color4::from_hex(0x38BDF8);
-                ui.draw_progress_bar({px.x - 16.0f, px.y + 10.0f, 32.0f, 4.0f}, clamp_val(t.recruit_timer / bt, 0.0f, 1.0f), bc);
-            }
+            draw_tile_rec_progress(t.id, px.x, px.y + 10.0f);
         }
     } else if (!input.in_editor && zoom > 0.44f) {
-        for (const auto& t : state.tiles) {
-            if (t.biome == Biome::Water || t.owner != input.player_nation || t.recruit_active_type == 0) continue;
+        for (const auto& [tid, rv] : rec_vis) {
+            if (tid < 0 || tid >= static_cast<TileId>(state.tiles.size())) continue;
+            const auto& t = state.tiles[static_cast<size_t>(tid)];
+            if (t.biome == Biome::Water || t.owner != input.player_nation) continue;
             float alt = (t.biome == Biome::Highlands) ? 0.65f : 0.35f;
             Vec2 px;
             if (!cam.project_to_screen(t.center, alt, view_w, view_h, px)) continue;
-            float bt = (t.recruit_active_type == 2) ? kHeavyDivBuildTime : kLightDivBuildTime;
-            Color4 bc = (t.recruit_active_type == 2) ? Color4::from_hex(0xF59E0B) : Color4::from_hex(0x38BDF8);
-            ui.draw_progress_bar({px.x - 16.0f, px.y + 12.0f, 32.0f, 4.0f}, clamp_val(t.recruit_timer / bt, 0.0f, 1.0f), bc);
+            draw_tile_rec_progress(tid, px.x, px.y + 12.0f);
         }
     }
 

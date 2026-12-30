@@ -32,6 +32,13 @@ float recruit_speed_mult(int covering_buildings);
 RecruitBlockReason check_recruit_on_tile(const GameState& state, TileId tile, NationId owner, bool heavy,
                                          int* out_buildings = nullptr);
 
+// Building-limited FIFO concurrent recruitment slot matching (Barracks / Military Factory).
+void sync_tile_recruit_mirrors(GameState& state);
+void assign_active_recruit_orders(GameState& state);
+void count_recruit_slots_status(const GameState& state, NationId owner, bool is_heavy,
+                                int& out_active, int& out_capacity, int& out_queued);
+bool has_free_recruit_slot_for_tile(const GameState& state, TileId tile, NationId owner, bool is_heavy);
+
 // Checks target tile and all blast-radius neighbors against non-war nations (including water slot owners).
 bool can_launch_nuke_at(const GameState& state, NationId attacker, TileId target_tile,
                         NationId* out_protected_nation = nullptr);
