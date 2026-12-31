@@ -73,6 +73,17 @@ bool App::init(int width, int height, bool hidden) {
     }
     audio_.set_volumes(settings_.master_volume, settings_.sfx_volume, settings_.muted);
     sim_.set_mod_manager(&mod_mgr_);
+    mod_mgr_.set_project_tile_cb([this](TileId tid, float alt, Vec2& out_px) -> bool {
+        if (tid < 0 || tid >= static_cast<TileId>(sim_.state().tiles.size())) return false;
+        return cam_.project_to_screen(sim_.state().tiles[static_cast<size_t>(tid)].center, alt,
+                                      static_cast<float>(win_w_), static_cast<float>(win_h_), out_px);
+    });
+    mod_mgr_.set_pick_tile_cb([this](float sx, float sy) -> TileId {
+        return cam_.pick_tile({sx, sy}, static_cast<float>(win_w_), static_cast<float>(win_h_), sim_.state());
+    });
+    mod_mgr_.set_measure_text_cb([this](const std::string& text, int sz, bool bold) -> Vec2 {
+        return font_.measure_text(text, sz, bold);
+    });
 
     SDL_StartTextInput();
     SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
@@ -172,6 +183,10 @@ void App::reload_mods() {
     if (nd.has_snapshot_hz && lan_host_.is_running()) {
         lan_host_.set_snapshot_hz(nd.snapshot_hz);
     }
+    mod_mgr_.set_shaders_allowed(settings_.allow_mod_shaders);
+    std::vector<std::string> sh_errs;
+    world_renderer_.sync_mod_shaders(mod_mgr_.all_shaders(), sh_errs);
+    for (const auto& se : sh_errs) mod_mgr_.push_error(se);
 }
 
 void App::sync_mod_audio_and_net() {
@@ -2146,6 +2161,14 @@ void App::handle_hud_action(const HudAction& act) {
         mod_mgr_.set_ui_context(hud_.player_nation, hud_.selected_tile);
         mod_mgr_.dispatch_ui_submit(sim_.state(), act.mod_panel_id, act.mod_widget_id, act.mod_input_value);
     }
+    if (act.mod_ui_slider) {
+        mod_mgr_.set_ui_context(hud_.player_nation, hud_.selected_tile);
+        mod_mgr_.dispatch_ui_slider(sim_.state(), act.mod_panel_id, act.mod_widget_id, act.mod_slider_val);
+    }
+    if (act.mod_ui_checkbox) {
+        mod_mgr_.set_ui_context(hud_.player_nation, hud_.selected_tile);
+        mod_mgr_.dispatch_ui_checkbox(sim_.state(), act.mod_panel_id, act.mod_widget_id, act.mod_checkbox_val);
+    }
     if (act.open_editor) {
         enter_editor_mode(true, EditorTab::Generator);
     }
@@ -2757,6 +2780,10 @@ void App::handle_events() {
             } else if (hud_.mode != AppMode::Editor && !hud_.is_any_text_editing() && !kctrl && !kalt &&
                        try_dispatch_mod_hotkey(sc)) {
                 // Handled by layout-independent scancode mod hotkey or panel toggle.
+            } else if (!text_busy && !mod_blocking && !settings_ui_state_.open &&
+                       sym != SDLK_F10 && hud_.mode != AppMode::Editor &&
+                       mod_mgr_.hook_on_key_down(sim_.state(), scancode_to_mod_key(sc))) {
+                continue;
             } else if (sym == SDLK_F1 && hud_.mode == AppMode::Playing && !hud_.is_any_text_editing()) {
                 hud_.show_stats = !hud_.show_stats;
                 if (hud_.show_stats) { hud_.show_diplomacy = false; hud_.show_save_modal = false; hud_.show_session_settings = false; }
@@ -2878,9 +2905,21 @@ void App::handle_events() {
                 }
             }
         }
+        if (ev.type == SDL_KEYUP) {
+            std::string kn = scancode_to_mod_key(ev.key.keysym.scancode);
+            if (!kn.empty()) mod_mgr_.hook_on_key_up(sim_.state(), kn);
+        }
         if (ev.type == SDL_MOUSEMOTION) {
             mouse_px_ = {static_cast<float>(ev.motion.x), static_cast<float>(ev.motion.y)};
-            if (mmb_down_) {
+            mod_mgr_.input_state_mut().mouse_x = mouse_px_.x;
+            mod_mgr_.input_state_mut().mouse_y = mouse_px_.y;
+            if (!settings_ui_state_.open && !lan_client_.has_pending_mod_prompt() && preview_mod_warning_.empty() &&
+                !drop_install_pending_ && hud_.mode != AppMode::Editor) {
+                TileId mh = cam_.pick_tile(mouse_px_, static_cast<float>(win_w_), static_cast<float>(win_h_), sim_.state());
+                mod_mgr_.input_state_mut().hovered_tile = mh;
+                mod_mgr_.hook_on_mouse_move(sim_.state(), mouse_px_.x, mouse_px_.y, mh);
+            }
+            if (mmb_down_ && !mod_mgr_.camera_state().disable_vanilla_controls) {
                 float dx = (mouse_px_.x - last_drag_px_.x) / std::max(1, win_w_);
                 float dy = (mouse_px_.y - last_drag_px_.y) / std::max(1, win_h_);
                 cam_.drag_screen(dx, dy);
@@ -2918,7 +2957,10 @@ void App::handle_events() {
             }
         }
         if (ev.type == SDL_MOUSEWHEEL) {
-            if (!settings_ui_state_.open && !lan_client_.has_pending_mod_prompt() && preview_mod_warning_.empty()) {
+            if (!settings_ui_state_.open && !lan_client_.has_pending_mod_prompt() && preview_mod_warning_.empty() && !drop_install_pending_) {
+                if (hud_.mode != AppMode::Editor && mod_mgr_.hook_on_mouse_wheel(sim_.state(), static_cast<float>(ev.wheel.y))) {
+                    continue;
+                }
                 bool scrolled_mod_log = false;
                 for (const auto& [pid, lrect] : hud_.mod_panel_log_rects) {
                     if (lrect.contains(mouse_px_)) {
@@ -2929,7 +2971,7 @@ void App::handle_events() {
                         break;
                     }
                 }
-                if (!scrolled_mod_log) {
+                if (!scrolled_mod_log && !mod_mgr_.camera_state().disable_vanilla_controls) {
                     cam_.add_zoom_delta(ev.wheel.y * 0.085f * settings_.camera_zoom_speed);
                 }
             }
@@ -2949,6 +2991,18 @@ void App::handle_events() {
             }
             if (settings_ui_state_.open || lan_client_.has_pending_mod_prompt() || !preview_mod_warning_.empty()) {
                 continue;
+            }
+            if (!drop_install_pending_ && hud_.mode != AppMode::Editor) {
+                if (ev.button.button == SDL_BUTTON_LEFT) mod_mgr_.input_state_mut().lmb = true;
+                else if (ev.button.button == SDL_BUTTON_RIGHT) mod_mgr_.input_state_mut().rmb = true;
+                else if (ev.button.button == SDL_BUTTON_MIDDLE) mod_mgr_.input_state_mut().mmb = true;
+                if (!hud_renderer_.hits_ui(mouse_px_)) {
+                    TileId ht = cam_.pick_tile(mouse_px_, static_cast<float>(win_w_), static_cast<float>(win_h_), sim_.state());
+                    int mbtn = (ev.button.button == SDL_BUTTON_LEFT) ? 1 : (ev.button.button == SDL_BUTTON_RIGHT ? 2 : 3);
+                    if (mod_mgr_.hook_on_mouse_down(sim_.state(), mouse_px_.x, mouse_px_.y, mbtn, ht)) {
+                        continue;
+                    }
+                }
             }
 
             if (ev.button.button == SDL_BUTTON_MIDDLE) {
@@ -3018,6 +3072,15 @@ void App::handle_events() {
             mouse_px_ = {static_cast<float>(ev.button.x), static_cast<float>(ev.button.y)};
 
             if (ev.button.button == SDL_BUTTON_MIDDLE) mmb_down_ = false;
+            if (ev.button.button == SDL_BUTTON_LEFT) mod_mgr_.input_state_mut().lmb = false;
+            else if (ev.button.button == SDL_BUTTON_RIGHT) mod_mgr_.input_state_mut().rmb = false;
+            else if (ev.button.button == SDL_BUTTON_MIDDLE) mod_mgr_.input_state_mut().mmb = false;
+            if (!settings_ui_state_.open && !lan_client_.has_pending_mod_prompt() && preview_mod_warning_.empty() &&
+                !drop_install_pending_ && hud_.mode != AppMode::Editor) {
+                TileId ht = cam_.pick_tile(mouse_px_, static_cast<float>(win_w_), static_cast<float>(win_h_), sim_.state());
+                int mbtn = (ev.button.button == SDL_BUTTON_LEFT) ? 1 : (ev.button.button == SDL_BUTTON_RIGHT ? 2 : 3);
+                mod_mgr_.hook_on_mouse_up(sim_.state(), mouse_px_.x, mouse_px_.y, mbtn, ht);
+            }
             if (ev.button.button == SDL_BUTTON_LEFT) {
                 lmb_held_ = false;
                 if (editor_painting_) {
@@ -3089,6 +3152,7 @@ void App::handle_events() {
 }
 
 void App::update(float dt) {
+    last_dt_ = dt;
     time_s_ += dt;
     text_edit_.blink_t += dt;
     if (hud_.toast_timer > 0.0f) hud_.toast_timer = std::max(0.0f, hud_.toast_timer - dt);
@@ -3115,7 +3179,7 @@ void App::update(float dt) {
                                : (hud_.editing_name || hud_.editing_ip || hud_.editing_save_name ||
                                   hud_.editing_saves_dir || hud_.editing_seed || hud_.editing_room_name ||
                                   hud_.editing_host_port || hud_.editing_host_password || hud_.editing_join_password));
-    if (!any_text_focus) {
+    if (!any_text_focus && !mod_mgr_.camera_state().disable_vanilla_controls) {
         const Uint8* keys = SDL_GetKeyboardState(nullptr);
         float rx = 0.0f, ry = 0.0f;
         if (keys[SDL_SCANCODE_D] || keys[SDL_SCANCODE_RIGHT]) rx += 1.0f;
@@ -3131,9 +3195,17 @@ void App::update(float dt) {
     // Real-time mod lifecycle ticks (run on pause and on LAN clients)
     real_time_s_ += dt;
     mod_mgr_.set_real_time(real_time_s_);
+    mod_mgr_.set_shaders_allowed(settings_.allow_mod_shaders);
     mod_mgr_.set_net_context(!is_lan_client_, is_lan_client_,
                              is_lan_client_ ? lan_client_.assigned_peer_id()
                                             : (lan_host_.is_running() ? kPeerHost : 0));
+    if (lan_host_.is_running()) {
+        mod_mgr_.set_peer_nations(lan_host_.collect_peer_nations());
+    } else if (!is_lan_client_) {
+        std::unordered_map<uint32_t, NationId> sp;
+        if (!hud_.is_spectator && hud_.player_nation != kNeutralNation) sp[kPeerHost] = hud_.player_nation;
+        mod_mgr_.set_peer_nations(sp);
+    }
     if (hud_.mode != last_hook_mode_) {
         last_hook_mode_ = hud_.mode;
         mod_mgr_.hook_on_mode_change(sim_.state(), app_mode_name(hud_.mode));
@@ -3161,8 +3233,33 @@ void App::update(float dt) {
         if (settings_ui_state_.uninstall_confirm_timer <= 0.0f) settings_ui_state_.uninstall_confirm_id.clear();
     }
     mod_mgr_.set_ui_context(hud_.player_nation, hud_.selected_tile);
-
+    auto& mcam = mod_mgr_.camera_state_mut();
+    if (mcam.dirty_pose) {
+        cam_.set_lon_lat(mcam.lon, mcam.lat);
+        mcam.dirty_pose = false;
+    }
+    if (mcam.dirty_zoom) {
+        if (mcam.zoom_immediate) cam_.set_zoom_immediate(mcam.target_zoom);
+        else cam_.add_zoom_delta(mcam.target_zoom - cam_.target_zoom());
+        mcam.dirty_zoom = false;
+    }
     cam_.update(dt);
+    mcam.lon = cam_.lon();
+    mcam.lat = cam_.lat();
+    mcam.zoom = cam_.zoom();
+    mcam.target_zoom = cam_.target_zoom();
+    mcam.morph_t = cam_.morph_t();
+
+    if (!is_lan_client_) {
+        if (sim_.state().mod_pause_req_dirty) {
+            hud_.paused = sim_.state().mod_pause_req;
+            sim_.state().mod_pause_req_dirty = false;
+        }
+        if (sim_.state().mod_speed_req > 0) {
+            hud_.sim_speed = normalize_sim_speed(sim_.state().mod_speed_req);
+            sim_.state().mod_speed_req = 0;
+        }
+    }
 
     // Prune dead selected divisions & sunk ships
     hud_.selected_divisions.erase(
@@ -3367,6 +3464,9 @@ void App::render_frame() {
     wri.textures = &textures_;
     wri.theme = &mod_mgr_.merged_ui_theme();
     wri.tex_pack = &mod_mgr_.merged_texture_pack();
+    wri.mod_mgr = &mod_mgr_;
+    wri.allow_mod_shaders = settings_.allow_mod_shaders;
+    mod_mgr_.hook_on_draw_world(sim_.state(), last_dt_);
     if (wri.in_editor && hovered >= 0 && !editor_ui_.hits_ui(mouse_px_) && !hits_any_modal(mouse_px_)) {
         wri.editor_brush_preview = editor_.collect_brush_tiles(sim_.state(), hovered);
     }
@@ -3467,6 +3567,9 @@ void App::render_frame() {
             }
         }
         HudAction act;
+        hud_.hud_vis = &mod_mgr_.hud_visibility();
+        hud_.mod_canvas = &mod_mgr_.canvas_cmds();
+        mod_mgr_.hook_on_draw_ui(sim_.state(), vw, vh);
         hud_renderer_.render(sim_.state(), hud_, world_cfg_, ui_renderer_, font_, vw, vh,
                              mouse_px_, bg_clicked, bg_held, lan_host_, lan_client_,
                              cam_.zoom(), act);
@@ -3661,7 +3764,11 @@ bool App::run_screenshot_test(const std::string& output_dir) {
 
     TileId cap = st.nations.empty() ? 0 : st.nations.front().capital_tile;
     if (cap >= 0 && cap < static_cast<TileId>(st.tiles.size())) {
-        st.tiles[cap].slots[2] = {BuildingType::Custom1, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f};
+        BuildingSlot cs;
+        cs.type = BuildingType::Custom1;
+        cs.build_progress = 1.0f;
+        cs.operational = true;
+        st.tiles[cap].slots[2] = cs;
         hud_.selected_tile = cap;
         hud_.inspect_tile_override = true;
         hud_.selected_divisions.clear();
@@ -3829,8 +3936,18 @@ bool App::run_screenshot_test(const std::string& output_dir) {
         TileId rec_base = st.nations.front().capital_tile;
         if (rec_base >= 0 && rec_base < static_cast<TileId>(st.tiles.size())) {
             st.tiles[static_cast<size_t>(rec_base)].owner = p1;
-            st.tiles[static_cast<size_t>(rec_base)].slots[0] = {BuildingType::Barracks, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f, p1};
-            st.tiles[static_cast<size_t>(rec_base)].slots[1] = {BuildingType::MilitaryFactory, 1.0f, true, 0.0f, 0, 0, 0.0f, 0.0f, p1};
+            BuildingSlot bs;
+            bs.type = BuildingType::Barracks;
+            bs.build_progress = 1.0f;
+            bs.operational = true;
+            bs.slot_owner = p1;
+            st.tiles[static_cast<size_t>(rec_base)].slots[0] = bs;
+            BuildingSlot ms;
+            ms.type = BuildingType::MilitaryFactory;
+            ms.build_progress = 1.0f;
+            ms.operational = true;
+            ms.slot_owner = p1;
+            st.tiles[static_cast<size_t>(rec_base)].slots[1] = ms;
             recompute_supply_zones(st);
             st.recruit_orders.clear();
             st.tiles[static_cast<size_t>(rec_base)].recruit_pool = kTileRecruitPoolMax;

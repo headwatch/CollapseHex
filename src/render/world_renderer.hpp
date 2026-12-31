@@ -8,6 +8,7 @@
 #include "render/ui_glass.hpp"
 #include "simulation/game_state.hpp"
 #include <array>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -42,6 +43,8 @@ struct WorldRenderInput {
     const TextureStore* textures = nullptr;
     const mods::ModUiTheme* theme = nullptr;
     const mods::ModTexturePack* tex_pack = nullptr;
+    const mods::ModManager* mod_mgr = nullptr;
+    bool allow_mod_shaders = true;
 };
 
 struct DivBadgeHit {
@@ -74,6 +77,9 @@ public:
 
     bool init();
     void shutdown();
+
+    void sync_mod_shaders(const std::vector<mods::ModShaderEntry>& shaders, std::vector<std::string>& out_errors);
+    void clear_mod_shaders();
 
     void rebuild_static_mesh(const GameState& state);
 
@@ -171,17 +177,20 @@ private:
     gl::Framebuffer scene_fbo_;
     gl::Framebuffer blur_a_;
     gl::Framebuffer blur_b_;
+    std::unordered_map<std::string, gl::ShaderProgram> mod_post_shaders_;
 
     void update_tile_attributes(const GameState& state, const WorldRenderInput& input);
     void rebuild_nation_tex_mesh(const GameState& state, const TextureStore* textures);
     void draw_nation_tex_overlays(const GameState& state, const TextureStore* textures);
     void draw_building_miniatures(const GameState& state, const Camera& cam, const Mat4& vp);
+    void draw_mod_world_draws(const GameState& state, const Camera& cam, const Mat4& vp, float time_s,
+                              const mods::ModManager& mod_mgr);
     void draw_overlay_lines(const std::vector<LineVert>& verts, GLenum mode, float line_width,
                             const Camera& cam, const Mat4& vp, float time_s, float dash_mode);
     void draw_borders(const GameState& state, const Camera& cam, const Mat4& vp, float time_s);
     void draw_paths_and_arcs(const GameState& state, const Camera& cam, const Mat4& vp, float time_s,
                              const WorldRenderInput& input);
-    void blit_scene_to_screen(int fb_w, int fb_h);
+    void blit_scene_to_screen(int fb_w, int fb_h, float time_s, const WorldRenderInput& input);
 };
 
 } // namespace ch

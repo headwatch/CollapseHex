@@ -42,6 +42,12 @@ public:
         rebuild_basis();
     }
 
+    void set_lon_lat(float lon, float lat) {
+        lon_ = wrap_pi(lon);
+        lat_ = clamp_val(lat, -kMaxLat, kMaxLat);
+        rebuild_basis();
+    }
+
     // Keyboard / screen-space pan:
     //   right_delta > 0 moves view RIGHT (D / Right Arrow)
     //   up_delta    > 0 moves view UP    (W / Up Arrow)

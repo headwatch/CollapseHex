@@ -75,6 +75,7 @@ private:
 
     bool running_ = true;
     float time_s_ = 0.0f;
+    float last_dt_ = 0.016f;
     double real_time_s_ = 0.0;
     uint32_t last_sound_seq_ = 0;
     bool suppress_next_textinput_ = false;

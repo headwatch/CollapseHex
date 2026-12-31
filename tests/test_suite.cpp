@@ -6832,6 +6832,588 @@ static void test_recruitment_concurrency_fifo_queue_and_slower_regen() {
     pass("Building-limited concurrent FIFO recruitment, bipartite matching, slower regen & v16 sync");
 }
 
+static void test_mod_v3_host_client_split_and_readonly_security() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "ch_test_mod_v3_split";
+    fs::remove_all(dir);
+
+    write_text_file(dir / "tc_one" / "mod.json", R"({
+        "id": "tc_one",
+        "name": "Total Conversion One",
+        "kind": "total_conversion",
+        "host_script": "host.lua",
+        "client_script": "client.lua"
+    })");
+    write_text_file(dir / "tc_one" / "host.lua", R"(
+        function on_load()
+            ch.sync.set("host_role", ch.net.role())
+            ch.sync.set("host_auth", tostring(ch.net.is_authoritative()))
+            ch.sync.set("peer2_nat", tostring(ch.net.peer_nation(2)))
+            local ok = ch.set_tile_owner(0, 1)
+            ch.sync.set("host_mut_ok", tostring(ok))
+        end
+    )");
+    write_text_file(dir / "tc_one" / "client.lua", R"(
+        function on_load()
+            ch.set_menu_banner("CLIENT:" .. ch.net.role() .. ":" .. tostring(ch.net.is_authoritative()))
+            local ok1, e1 = ch.set_tile_owner(0, 2)
+            local ok2, e2 = ch.grant_resources(1, 500, 500)
+            local ok3, e3 = ch.sim.set_system_enabled("economy", false)
+            local ok4, e4 = ch.resources.set(1, "gold", 999)
+            local ok5, e5 = ch.sync.set("evil", "hacked")
+            if ok1 or ok2 or ok3 or ok4 or ok5 then
+                ch.toast("BREACH")
+            elseif e1 == "host_only" and e2 == "host_only" and e3 == "host_only" and e4 == "host_only" and e5 == "host_only" then
+                ch.toast("ALL_DENIED")
+            end
+        end
+    )");
+    write_text_file(dir / "tc_two" / "mod.json", R"({
+        "id": "tc_two",
+        "name": "Conflicting TC",
+        "kind": "total_conversion"
+    })");
+
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 9701ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+    TileId orig_owner0 = st.tiles[0].owner;
+
+    mods::ModManager mgr;
+    mgr.set_net_context(true, false, kPeerHost);
+    mgr.set_peer_nations({{kPeerHost, 1}, {2, 2}});
+    mgr.scan_and_load(dir.generic_string(), {"tc_one", "tc_two"}, &st);
+
+    CHECK(mgr.loaded_mods().size() == 1);
+    CHECK(mgr.loaded_mods()[0].desc.kind == mods::ModKind::TotalConversion);
+    CHECK((mgr.loaded_mods()[0].desc.caps & mods::ModCap_TotalConversion) != 0);
+    bool saw_conflict = false;
+    for (const auto& e : mgr.errors()) {
+        if (e.find("total_conversion conflict") != std::string::npos) saw_conflict = true;
+    }
+    CHECK(saw_conflict);
+    CHECK(mgr.lua_vm_count() == 2); // separate host + client VMs
+    CHECK(st.replicated_mod_state["host_role"].value == "host");
+    CHECK(st.replicated_mod_state["host_auth"].value == "true");
+    CHECK(st.replicated_mod_state["peer2_nat"].value == "2");
+    CHECK(st.replicated_mod_state["host_mut_ok"].value == "true");
+    CHECK(st.tiles[0].owner == 1 || orig_owner0 == 1);
+    CHECK(mgr.merged_ui_theme().menu_banner == "CLIENT:client:false");
+    auto toasts = mgr.drain_toasts();
+    CHECK(!toasts.empty() && toasts.back().text == "ALL_DENIED");
+    CHECK((st.disabled_sim_systems & SimSys_Economy) == 0);
+    CHECK(st.replicated_mod_state.find("evil") == st.replicated_mod_state.end());
+
+    // Also verify Shared entry_script is read-only when running as a LAN client
+    fs::path dir2 = fs::temp_directory_path() / "ch_test_mod_v3_shared_cli";
+    fs::remove_all(dir2);
+    write_text_file(dir2 / "sh_mod" / "mod.json", R"({"id":"sh_mod","name":"Shared","entry_script":"main.lua"})");
+    write_text_file(dir2 / "sh_mod" / "main.lua", R"(
+        function on_load()
+            local ok, err = ch.set_tile_owner(1, 2)
+            ch.set_menu_banner(tostring(ok) .. ":" .. tostring(err))
+        end
+    )");
+    mods::ModManager cmgr;
+    cmgr.set_net_context(false, true, 2);
+    cmgr.scan_and_load(dir2.generic_string(), {"sh_mod"}, &st);
+    CHECK(cmgr.merged_ui_theme().menu_banner == "false:host_only");
+
+    fs::remove_all(dir);
+    fs::remove_all(dir2);
+    pass("Modding v3 host/client split, read-only client security & single TotalConversion rule");
+}
+
+static void test_mod_v3_pipeline_override_sim_ai_and_victory() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "ch_test_mod_v3_pipeline";
+    fs::remove_all(dir);
+    write_text_file(dir / "ov_mod" / "mod.json", R"({
+        "id": "ov_mod",
+        "name": "Pipeline Override",
+        "disable_systems": ["economy", "combat", "ai", "victory"],
+        "entry_script": "main.lua"
+    })");
+    write_text_file(dir / "ov_mod" / "main.lua", R"(
+        local sim_ticks = 0
+        local ai_ticks = 0
+        function on_sim_tick(dt)
+            sim_ticks = sim_ticks + 1
+            ch.sync.set("sim_ticks", tostring(sim_ticks))
+        end
+        function on_ai_tick(nid, dt)
+            ai_ticks = ai_ticks + 1
+            ch.sync.set("ai_ticks", tostring(ai_ticks))
+        end
+        ch.console.register("win1", "Force victory 1", function()
+            ch.sim.set_victory(1)
+            ch.sim.set_system_enabled("economy", true)
+        end)
+    )");
+
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 9801ULL;
+    Simulation sim;
+    mods::ModManager mgr;
+    sim.set_mod_manager(&mgr);
+    sim.new_game(wcfg, 1);
+    mgr.scan_and_load(dir.generic_string(), {"ov_mod"}, &sim.state());
+
+    auto& st = sim.state();
+    CHECK((st.disabled_sim_systems & SimSys_Economy) != 0);
+    CHECK((st.disabled_sim_systems & SimSys_Combat) != 0);
+    CHECK((st.disabled_sim_systems & SimSys_AI) != 0);
+    CHECK((st.disabled_sim_systems & SimSys_Victory) != 0);
+
+    // Eliminate nation 2 -> vanilla victory MUST stay off while SimSys_Victory is disabled
+    for (auto& t : st.tiles) if (t.owner == 2) t.owner = 1;
+    st.divisions.clear();
+    float m0 = st.richest_zone(1)->metal;
+
+    AiController ai;
+    for (int i = 0; i < 4; ++i) {
+        ai.update(sim, 0.2f);
+        sim.step(0.05f);
+    }
+    CHECK(st.replicated_mod_state["sim_ticks"].value == "4");
+    CHECK(std::stoi(st.replicated_mod_state["ai_ticks"].value) >= 1);
+    CHECK(ai.total_actions_issued() == 0);
+    CHECK(std::abs(st.richest_zone(1)->metal - m0) < 0.001f);
+    CHECK(!st.game_over);
+
+    CHECK(mgr.exec_console_line(st, "win1"));
+    CHECK(st.game_over && st.winner_id == 1);
+    CHECK((st.disabled_sim_systems & SimSys_Economy) == 0);
+
+    fs::remove_all(dir);
+    pass("Modding v3 pipeline override (disable_systems, on_sim_tick, on_ai_tick, custom victory)");
+}
+
+static void test_mod_v3_command_intercept_and_world_gen() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "ch_test_mod_v3_cmd_wg";
+    fs::remove_all(dir);
+    write_text_file(dir / "wg_mod" / "mod.json", R"({
+        "id": "wg_mod",
+        "name": "WorldGen & Cmd Intercept",
+        "world_gen": true,
+        "entry_script": "main.lua"
+    })");
+    write_text_file(dir / "wg_mod" / "main.lua", R"(
+        function on_generate_world(cfg)
+            ch.clear_all_tiles()
+            local tc = ch.tile_count()
+            for i = 0, tc - 1 do
+                if i < 6 then
+                    ch.set_tile_biome(i, 1)
+                    ch.set_tile_elevation(i, 0.75)
+                elseif i < 12 then
+                    ch.set_tile_biome(i, 1)
+                else
+                    ch.set_tile_biome(i, 0)
+                end
+            end
+            while #ch.list_nations() > 0 do
+                local ns = ch.list_nations()
+                ch.remove_nation(ns[1].id)
+            end
+            local a = ch.create_nation("Alpha", "#EF4444", 0)
+            local b = ch.create_nation("Beta", "#10B981", 6)
+            for i = 0, 5 do ch.set_tile_owner(i, a) end
+            for i = 6, 11 do ch.set_tile_owner(i, b) end
+            ch.recompute_coastal()
+        end
+
+        function on_command(cmd, issuer)
+            if cmd.type == 1 then -- MoveDivisions
+                return false
+            end
+            if cmd.type == 18 then -- CustomizeNation
+                ch.nation_data.set(issuer, "custom_handled", "yes")
+                return "handled"
+            end
+            return true
+        end
+    )");
+
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 4; wcfg.seed = 9901ULL;
+    Simulation sim;
+    mods::ModManager mgr;
+    sim.set_mod_manager(&mgr);
+    mgr.scan_and_load(dir.generic_string(), {"wg_mod"}, nullptr);
+    sim.new_game(wcfg, 1);
+
+    auto& st = sim.state();
+    CHECK(st.nations.size() == 2);
+    CHECK(st.nations[0].name == "Alpha" && st.nations[1].name == "Beta");
+    CHECK(std::abs(st.tiles[0].elevation - 0.75f) < 0.01f);
+    CHECK(st.tiles[0].owner == st.nations[0].id);
+    CHECK(st.tiles[6].owner == st.nations[1].id);
+
+    GameCommand mv;
+    mv.type = CommandType::MoveDivisions;
+    mv.target_tile = 1;
+    CHECK(!sim.apply_command(mv, st.nations[0].id)); // vetoed by Lua
+
+    GameCommand cn;
+    cn.type = CommandType::CustomizeNation;
+    cn.nation_id = st.nations[0].id;
+    cn.text = "RenamedShouldNotApply";
+    CHECK(sim.apply_command(cn, st.nations[0].id)); // handled by Lua
+    CHECK(st.nations[0].name == "Alpha");
+    CHECK(st.nation_mod_data[st.nations[0].id]["custom_handled"] == "yes");
+
+    fs::remove_all(dir);
+    pass("Modding v3 command interception (veto/handled) & Lua on_generate_world");
+}
+
+static void test_mod_v3_dynamic_resources_buildings_and_v17_save() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "ch_test_mod_v3_dyn";
+    fs::remove_all(dir);
+    write_text_file(dir / "dyn_mod" / "mod.json", R"({
+        "id": "dyn_mod",
+        "name": "Dynamic Economy",
+        "resources": [
+            {"id":"gold","name":"Gold","short_code":"GLD","color":"#F59E0B","start_amount":50,"max_cap":200,"base_rate":3.0,"show_in_hud":true},
+            {"id":"mana","name":"Mana","short_code":"MNA","color":"#8B5CF6","start_amount":0,"max_cap":100,"base_rate":0.0,"show_in_hud":true}
+        ],
+        "buildings": [
+            {"id":"b1","name":"B1","short_code":"B1","metal_cost":10,"build_time":1.0},
+            {"id":"b2","name":"B2","short_code":"B2","metal_cost":10,"build_time":1.0},
+            {"id":"b3","name":"B3","short_code":"B3","metal_cost":10,"build_time":1.0},
+            {"id":"b4","name":"B4","short_code":"B4","metal_cost":10,"build_time":1.0},
+            {"id":"b5","name":"B5","short_code":"B5","metal_cost":10,"build_time":1.0},
+            {"id":"b6","name":"B6","short_code":"B6","metal_cost":10,"build_time":1.0},
+            {"id":"b7","name":"B7","short_code":"B7","metal_cost":10,"build_time":1.0},
+            {"id":"mana_spire","name":"Mana Spire","short_code":"MSP","metal_cost":10,"build_time":1.0,"energy_upkeep":0.0,"wall_defense":1.0,"resource_costs":{"gold":20},"resource_rates":{"mana":5.0}}
+        ]
+    })");
+
+    CHECK(kCollexSchemaVersion == 17);
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 10001ULL;
+    Simulation sim;
+    mods::ModManager mgr;
+    sim.set_mod_manager(&mgr);
+    mgr.scan_and_load(dir.generic_string(), {"dyn_mod"}, nullptr);
+    sim.new_game(wcfg, 1);
+
+    auto& st = sim.state();
+    CHECK(st.dynamic_buildings.size() == 8); // > legacy 6 cap
+    CHECK(st.custom_resource_defs.size() == 2);
+    CHECK(std::abs(st.get_nation_resource(1, "gold") - 50.0f) < 0.01f);
+
+    TileId build_tile = kInvalidTile;
+    for (const auto& t : st.tiles) {
+        if (t.owner == 1 && t.biome != Biome::Water && t.slots[0].type == BuildingType::None) {
+            build_tile = t.id;
+            break;
+        }
+    }
+    CHECK(build_tile != kInvalidTile);
+    st.richest_zone(1)->metal = 500.0f;
+
+    GameCommand bc;
+    bc.type = CommandType::BuildStructure;
+    bc.tile = build_tile;
+    bc.slot = 0;
+    bc.sub_type = static_cast<uint8_t>(BuildingType::DynamicMod);
+    bc.text = "mana_spire";
+    CHECK(sim.apply_command(bc, 1));
+    CHECK(std::abs(st.get_nation_resource(1, "gold") - 30.0f) < 0.01f);
+    CHECK(st.tiles[static_cast<size_t>(build_tile)].slots[0].type == BuildingType::DynamicMod);
+    CHECK(st.tiles[static_cast<size_t>(build_tile)].slots[0].custom_id == "mana_spire");
+
+    // Advance simulation so Mana Spire completes and generates mana while gold ticks base_rate
+    for (int i = 0; i < 40; ++i) sim.step(0.05f);
+    CHECK(st.tiles[static_cast<size_t>(build_tile)].slots[0].operational);
+    CHECK(st.get_nation_resource(1, "mana") > 1.0f);
+    CHECK(st.get_nation_resource(1, "gold") > 34.0f);
+
+    st.tile_mod_data[build_tile]["biome_tag"] = "crystal";
+    st.nation_mod_data[1]["doctrine"] = "arcane";
+    st.disabled_sim_systems = SimSys_Recruitment;
+    st.set_replicated_mod_value("round_name", "AgeOfHex", 0);
+
+    fs::path save_path = dir / "v17_roundtrip.collex";
+    std::string err;
+    CHECK(save_collex_file(save_path.generic_string(), st, 1, "v17test", &err));
+
+    GameState loaded;
+    NationId lp = 0;
+    CHECK(load_collex_file(save_path.generic_string(), loaded, lp, &err));
+    CHECK(lp == 1);
+    CHECK(loaded.disabled_sim_systems == SimSys_Recruitment);
+    CHECK(loaded.custom_resource_defs.size() == 2);
+    CHECK(loaded.dynamic_buildings.size() == 8);
+    CHECK(loaded.tiles[static_cast<size_t>(build_tile)].slots[0].type == BuildingType::DynamicMod);
+    CHECK(loaded.tiles[static_cast<size_t>(build_tile)].slots[0].custom_id == "mana_spire");
+    CHECK(loaded.get_nation_resource(1, "mana") > 1.0f);
+    CHECK(loaded.tile_mod_data[build_tile]["biome_tag"] == "crystal");
+    CHECK(loaded.nation_mod_data[1]["doctrine"] == "arcane");
+    CHECK(loaded.replicated_mod_state["round_name"].value == "AgeOfHex");
+    CHECK(loaded.get_slot_display_name(loaded.tiles[static_cast<size_t>(build_tile)].slots[0]) == "Mana Spire");
+
+    fs::remove_all(dir);
+    pass("Modding v3 dynamic resources, >6 dynamic buildings, mod data & .collex v17 round-trip");
+}
+
+static void test_mod_v3_lan_delta_sync_and_private_visibility() {
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 3; wcfg.seed = 10101ULL;
+    Simulation hsim, c1sim, c2sim;
+    hsim.new_game(wcfg, 3);
+    c1sim.new_game(wcfg, 3);
+    c2sim.new_game(wcfg, 3);
+
+    net::LanHost host;
+    CHECK(host.start(28592, "DeltaRoom", 0));
+    host.set_host_nation(3);
+
+    net::LanClient c1, c2;
+    CHECK(c1.connect_to("127.0.0.1", 28592, "Player1"));
+    CHECK(c2.connect_to("127.0.0.1", 28592, "Player2"));
+
+    bool both_joined = false;
+    for (int i = 0; i < 80; ++i) {
+        host.tick(0.05f, hsim, false, wcfg);
+        bool s1 = false, l1 = false, f1 = false, s2 = false, l2 = false, f2 = false;
+        c1.tick(0.05f, c1sim, s1, l1, f1);
+        c2.tick(0.05f, c2sim, s2, l2, f2);
+        if (c1.is_connected() && c2.is_connected() && host.connected_clients() == 2) {
+            both_joined = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(both_joined);
+    c1.send_select_nation(1, "N1", Color4::from_hex(0x3B82F6));
+    c2.send_select_nation(2, "N2", Color4::from_hex(0xEF4444));
+    for (int i = 0; i < 30; ++i) {
+        host.tick(0.05f, hsim, false, wcfg);
+        bool s1 = false, l1 = false, f1 = false, s2 = false, l2 = false, f2 = false;
+        c1.tick(0.05f, c1sim, s1, l1, f1);
+        c2.tick(0.05f, c2sim, s2, l2, f2);
+        if (c1.assigned_nation() == 1 && c2.assigned_nation() == 2) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(c1.assigned_nation() == 1 && c2.assigned_nation() == 2);
+
+    // Public key visible to both; private key visibility_nation=1 ONLY sent to Nation 1
+    hsim.state().set_replicated_mod_value("phase", "2", 0);
+    hsim.state().set_replicated_mod_value("secret_n1", "intel_alpha", 1);
+    hsim.state().tile_mod_data[0]["zone_tag"] = "capital";
+    ++hsim.state().tile_nation_data_rev;
+
+    bool synced = false;
+    for (int i = 0; i < 60; ++i) {
+        host.tick(0.05f, hsim, false, wcfg);
+        bool s1 = false, l1 = false, f1 = false, s2 = false, l2 = false, f2 = false;
+        c1.tick(0.05f, c1sim, s1, l1, f1);
+        c2.tick(0.05f, c2sim, s2, l2, f2);
+        if (c1sim.state().replicated_mod_state.count("secret_n1") &&
+            c2sim.state().replicated_mod_state.count("phase")) {
+            synced = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(synced);
+    CHECK(c1sim.state().replicated_mod_state["phase"].value == "2");
+    CHECK(c2sim.state().replicated_mod_state["phase"].value == "2");
+    CHECK(c1sim.state().replicated_mod_state["secret_n1"].value == "intel_alpha");
+    CHECK(c2sim.state().replicated_mod_state.count("secret_n1") == 0); // anti-maphack!
+    CHECK(c1sim.state().tile_mod_data[0]["zone_tag"] == "capital");
+
+    // Tombstone deletion propagates to both clients
+    CHECK(hsim.state().erase_replicated_mod_value("phase"));
+    bool deleted = false;
+    for (int i = 0; i < 60; ++i) {
+        host.tick(0.05f, hsim, false, wcfg);
+        bool s1 = false, l1 = false, f1 = false, s2 = false, l2 = false, f2 = false;
+        c1.tick(0.05f, c1sim, s1, l1, f1);
+        c2.tick(0.05f, c2sim, s2, l2, f2);
+        if (c1sim.state().replicated_mod_state.count("phase") == 0 &&
+            c2sim.state().replicated_mod_state.count("phase") == 0) {
+            deleted = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(deleted);
+
+    // Byte-budget DoS rate limit on C2S_ModNetMsg (64 KB budget vs 15 x 6000 B = 90 KB flood)
+    std::string big_payload(6000, 'X');
+    for (int i = 0; i < 15; ++i) {
+        c1.send_mod_msg_to_host("spam_mod", "flood", big_payload);
+    }
+    int received_big = 0;
+    for (int i = 0; i < 20; ++i) {
+        bool s1 = false, l1 = false, f1 = false;
+        c1.tick(0.0f, c1sim, s1, l1, f1);
+        host.tick(0.0f, hsim, false, wcfg);
+        received_big += static_cast<int>(host.drain_incoming_mod_msgs().size());
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(received_big > 0 && received_big <= 11); // 65536 / 6000 = 10 max
+
+    c1.disconnect();
+    c2.disconnect();
+    host.stop();
+    pass("Modding v3 LAN S2C_ModStateDelta, private visibility anti-maphack, tombstones & byte budget");
+}
+
+static void test_mod_v3_shader_validator_and_obj_mesh_loader() {
+    namespace fs = std::filesystem;
+    std::string err;
+    std::string good_sh = R"(
+        vec4 mod_post_effect(vec2 uv, vec4 color, float time, vec2 res, vec4 params) {
+            float gray = dot(color.rgb, vec3(0.299, 0.587, 0.114));
+            vec3 sepia = vec3(gray * 1.15, gray * 0.95, gray * 0.72);
+            return vec4(mix(color.rgb, sepia, 0.5), 1.0);
+        }
+    )";
+    CHECK(mods::validate_mod_fragment_shader(good_sh, &err));
+    std::string wrapped = mods::wrap_mod_post_shader(good_sh);
+    CHECK(wrapped.find("#version 330 core") != std::string::npos);
+    CHECK(wrapped.find("uniform sampler2D u_scene;") != std::string::npos);
+    CHECK(wrapped.find("void main()") != std::string::npos);
+
+    CHECK(!mods::validate_mod_fragment_shader("", &err));
+    CHECK(!mods::validate_mod_fragment_shader("vec4 mod_post_effect(vec2 u,vec4 c,float t,vec2 r,vec4 p){while(true){} return c;}", &err));
+    CHECK(!mods::validate_mod_fragment_shader("vec4 mod_post_effect(vec2 u,vec4 c,float t,vec2 r,vec4 p){for(int i=0;i<9;i++){} return c;}", &err));
+    CHECK(!mods::validate_mod_fragment_shader("vec4 mod_post_effect(vec2 u,vec4 c,float t,vec2 r,vec4 p){do{}while(true); return c;}", &err));
+    CHECK(!mods::validate_mod_fragment_shader("#version 450\nvec4 mod_post_effect(vec2 u,vec4 c,float t,vec2 r,vec4 p){return c;}", &err));
+    CHECK(!mods::validate_mod_fragment_shader("vec4 mod_post_effect(vec2 u,vec4 c,float t,vec2 r,vec4 p){imageStore(x,y,c); return c;}", &err));
+    CHECK(!mods::validate_mod_fragment_shader("void main(){}\nvec4 mod_post_effect(vec2 u,vec4 c,float t,vec2 r,vec4 p){return c;}", &err));
+    CHECK(!mods::validate_mod_fragment_shader("/* unclosed\nvec4 mod_post_effect(vec2 u,vec4 c,float t,vec2 r,vec4 p){return c;}", &err));
+    std::string too_many_tex = "vec4 mod_post_effect(vec2 u,vec4 c,float t,vec2 r,vec4 p){ vec4 a=c;";
+    for (int i = 0; i < 17; ++i) too_many_tex += " a += texture(u_scene, u);";
+    too_many_tex += " return a; }";
+    CHECK(!mods::validate_mod_fragment_shader(too_many_tex, &err));
+
+    fs::path dir = fs::temp_directory_path() / "ch_test_mod_v3_mesh";
+    fs::remove_all(dir);
+    write_text_file(dir / "cube.obj", R"(
+v -1 0 -1
+v  1 0 -1
+v  1 0  1
+v -1 0  1
+v -1 2 -1
+v  1 2 -1
+v  1 2  1
+v -1 2  1
+f 1 2 3 4
+f 5 6 7 8
+f 1 2 6 5
+f 2 3 7 6
+f 3 4 8 7
+f 4 1 5 8
+)");
+    mods::ModMeshData mesh;
+    CHECK(mods::load_obj_mesh_safe((dir / "cube.obj").generic_string(), mesh, &err));
+    CHECK(mesh.tris.size() == 12);
+    for (const auto& tri : mesh.tris) {
+        CHECK(tri.p0.y >= -1e-4f && tri.p1.y >= -1e-4f && tri.p2.y >= -1e-4f);
+        CHECK(tri.p0.len() <= 1.001f && tri.p1.len() <= 1.001f && tri.p2.len() <= 1.001f);
+        CHECK(std::abs(tri.n0.len() - 1.0f) < 0.01f);
+    }
+
+    write_text_file(dir / "bad_idx.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 99\n");
+    CHECK(!mods::load_obj_mesh_safe((dir / "bad_idx.obj").generic_string(), mesh, &err));
+    write_text_file(dir / "bad_nan.obj", "v nan 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+    CHECK(!mods::load_obj_mesh_safe((dir / "bad_nan.obj").generic_string(), mesh, &err));
+    std::string huge_obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\n";
+    for (int i = 0; i < 4100; ++i) huge_obj += "f 1 2 3\n";
+    write_text_file(dir / "huge.obj", huge_obj);
+    CHECK(!mods::load_obj_mesh_safe((dir / "huge.obj").generic_string(), mesh, &err));
+
+    CHECK(mods::is_allowed_extension("model.obj"));
+    CHECK(mods::is_allowed_extension("crt.glsl"));
+    CHECK(mods::is_allowed_extension("vignette.frag"));
+    CHECK(!mods::is_allowed_extension("hack.dll"));
+    CHECK(!mods::is_allowed_extension("hack.so"));
+    CHECK(!mods::is_allowed_extension("hack.exe"));
+
+    fs::remove_all(dir);
+    pass("Modding v3 GLSL post-shader validator & safe OBJ mesh loader security");
+}
+
+static void test_mod_v3_canvas_camera_input_and_hud_visibility() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "ch_test_mod_v3_ui";
+    fs::remove_all(dir);
+    write_text_file(dir / "ui_mod" / "mod.json", R"({
+        "id": "ui_mod",
+        "name": "Custom HUD Mod",
+        "hide_vanilla_ui": ["top_bar", "bottom_dock"],
+        "entry_script": "main.lua"
+    })");
+    write_text_file(dir / "ui_mod" / "main.lua", R"(
+        function on_load()
+            ch.camera.set(0.5, -0.2, 0.75)
+            ch.camera.set_vanilla_controls(false)
+            ch.ui.create_panel("ctrl", {title="Controls", x=10, y=10, w=260, h=200, visible=true})
+            ch.ui.add_slider("ctrl", "s1", "Gain", 0.0, 10.0, 2.5, "on_s1")
+            ch.ui.add_checkbox("ctrl", "c1", "Enabled", false, "on_c1")
+        end
+        function on_s1(v)
+            ch.sync.set("s1", string.format("%.1f", v))
+        end
+        function on_c1(b)
+            ch.sync.set("c1", tostring(b))
+        end
+        function on_draw_ui(vw, vh)
+            ch.canvas.rect(0, 0, 120, 40, "#0F172A", 6)
+            ch.canvas.text(10, 10, "HUD " .. tostring(vw), 14, "#FFFFFF", true, false)
+            local px, py = ch.camera.project_tile(0, 0.35)
+            local pk = ch.camera.pick_tile(100, 200)
+            ch.sync.set("proj", string.format("%.0f,%.0f,%d", px, py, pk))
+            for i = 1, 2100 do
+                ch.canvas.circle(i, 10, 2, "#38BDF8")
+            end
+        end
+        function on_mouse_down(x, y, btn, tid)
+            return btn == 1
+        end
+        function on_key_down(k)
+            return k == "z"
+        end
+    )");
+
+    WorldGenConfig wcfg; wcfg.freq_n = 6; wcfg.num_nations = 2; wcfg.seed = 10301ULL;
+    Simulation sim;
+    sim.new_game(wcfg, 1);
+    auto& st = sim.state();
+
+    mods::ModManager mgr;
+    mgr.set_project_tile_cb([](TileId tid, float, Vec2& out) { out = {42.0f + tid, 84.0f}; return true; });
+    mgr.set_pick_tile_cb([](float sx, float sy) { return (sx > 50 && sy > 100) ? 7 : kInvalidTile; });
+    mgr.scan_and_load(dir.generic_string(), {"ui_mod"}, &st);
+
+    CHECK(!mgr.hud_visibility().top_bar);
+    CHECK(!mgr.hud_visibility().bottom_dock);
+    CHECK(mgr.hud_visibility().lobby);
+    CHECK(mgr.camera_state().disable_vanilla_controls);
+    CHECK(mgr.camera_state().dirty_pose && std::abs(mgr.camera_state().lon - 0.5f) < 0.01f);
+
+    mgr.hook_on_draw_ui(st, 1280.0f, 720.0f);
+    CHECK(mgr.canvas_cmds().size() == mods::kMaxCanvasCmdsPerFrame); // capped at 2048
+    CHECK(st.replicated_mod_state["proj"].value == "42,84,7");
+
+    CHECK(mgr.hook_on_mouse_down(st, 100, 100, 1, 0));
+    CHECK(!mgr.hook_on_mouse_down(st, 100, 100, 2, 0));
+    CHECK(mgr.hook_on_key_down(st, "z"));
+    CHECK(!mgr.hook_on_key_down(st, "x"));
+
+    CHECK(mgr.dispatch_ui_slider(st, "ctrl", "s1", 7.5f));
+    CHECK(st.replicated_mod_state["s1"].value == "7.5");
+    CHECK(mgr.dispatch_ui_checkbox(st, "ctrl", "c1", true));
+    CHECK(st.replicated_mod_state["c1"].value == "true");
+
+    fs::remove_all(dir);
+    pass("Modding v3 canvas (2048 cap), camera, input hooks, HUD visibility & Slider/Checkbox");
+}
+
 int main() {
     test_goldberg_geometry();
     test_world_gen();
@@ -6929,6 +7511,13 @@ int main() {
     test_lan_map_hash_sync_after_editor_update();
     test_water_hex_accessible_with_fleet();
     test_recruitment_concurrency_fifo_queue_and_slower_regen();
+    test_mod_v3_host_client_split_and_readonly_security();
+    test_mod_v3_pipeline_override_sim_ai_and_victory();
+    test_mod_v3_command_intercept_and_world_gen();
+    test_mod_v3_dynamic_resources_buildings_and_v17_save();
+    test_mod_v3_lan_delta_sync_and_private_visibility();
+    test_mod_v3_shader_validator_and_obj_mesh_loader();
+    test_mod_v3_canvas_camera_input_and_hud_visibility();
     std::printf("\nALL %d TESTS PASSED\n", g_passed);
     return 0;
 }

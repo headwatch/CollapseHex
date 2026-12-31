@@ -42,7 +42,8 @@ enum class MsgType : uint8_t {
     C2S_ModNetMsg = 19,
     S2C_ModNetMsg = 20,
     C2S_RequestLobbyWorld = 21,
-    C2S_WorldSynced = 22
+    C2S_WorldSynced = 22,
+    S2C_ModStateDelta = 23
 };
 
 struct LobbyParticipant {
@@ -703,6 +704,50 @@ inline void write_snapshot(ByteWriter& w, const GameState& st) {
         w.u8((o.is_heavy ? 1 : 0) | (o.active ? 2 : 0));
         w.f32(o.progress_timer);
     }
+
+    // Schema v17 snapshot tail: disabled systems, custom resources, dynamic building slot IDs
+    w.u32(st.disabled_sim_systems);
+    uint8_t cr_cnt = static_cast<uint8_t>(std::min<size_t>(st.custom_resource_defs.size(), 32));
+    w.u8(cr_cnt);
+    for (uint8_t i = 0; i < cr_cnt; ++i) {
+        const auto& cr = st.custom_resource_defs[i];
+        w.str(cr.id);
+        w.str(cr.name);
+        w.str(cr.short_code);
+        w.color4(cr.color);
+        w.f32(cr.max_cap);
+        w.u8(cr.show_in_hud ? 1 : 0);
+    }
+    uint16_t ncr_n = static_cast<uint16_t>(std::min<size_t>(st.nation_custom_resources.size(), 128));
+    w.u16(ncr_n);
+    uint16_t ncr_w = 0;
+    for (const auto& [nid, rmap] : st.nation_custom_resources) {
+        if (ncr_w++ >= ncr_n) break;
+        w.u16(nid);
+        uint8_t rn = static_cast<uint8_t>(std::min<size_t>(rmap.size(), 32));
+        w.u8(rn);
+        uint8_t rw = 0;
+        for (const auto& [rid, val] : rmap) {
+            if (rw++ >= rn) break;
+            w.str(rid);
+            w.f32(val);
+        }
+    }
+    std::vector<std::tuple<TileId, uint8_t, std::string>> dslots;
+    for (const auto& t : st.tiles) {
+        for (int s = 0; s < kMaxBuildingSlots; ++s) {
+            if (is_dynamic_building(t.slots[s].type) && !t.slots[s].custom_id.empty()) {
+                dslots.emplace_back(t.id, static_cast<uint8_t>(s), t.slots[s].custom_id);
+            }
+        }
+    }
+    uint16_t ds_cnt = static_cast<uint16_t>(std::min<size_t>(dslots.size(), 2000));
+    w.u16(ds_cnt);
+    for (uint16_t i = 0; i < ds_cnt; ++i) {
+        w.i32(std::get<0>(dslots[i]));
+        w.u8(std::get<1>(dslots[i]));
+        w.str(std::get<2>(dslots[i]));
+    }
 }
 
 inline bool read_snapshot(ByteReader& r, GameState& st) {
@@ -765,7 +810,9 @@ inline bool read_snapshot(ByteReader& r, GameState& st) {
             for (int s = 0; s < kMaxBuildingSlots; ++s) {
                 if ((slot_mask & (1u << s)) == 0) continue;
                 auto& sl = t.slots[s];
-                sl.type = static_cast<BuildingType>(r.u8());
+                uint8_t raw_bt = r.u8();
+                if (raw_bt >= kMaxBuildingTypes) return false;
+                sl.type = static_cast<BuildingType>(raw_bt);
                 sl.build_progress = r.f32();
                 sl.operational = (r.u8() != 0);
                 sl.prod_timer = r.f32();
@@ -1189,7 +1236,190 @@ inline bool read_snapshot(ByteReader& r, GameState& st) {
         }
         sync_tile_recruit_mirrors(st);
     }
+    if (r.remaining() > 0) {
+        st.disabled_sim_systems = r.u32();
+        uint8_t cr_cnt = r.u8();
+        if (!r.ok() || cr_cnt > 32) return false;
+        st.custom_resource_defs.clear();
+        for (uint8_t i = 0; i < cr_cnt; ++i) {
+            CustomResourceDef cr;
+            cr.id = r.str().substr(0, 48);
+            cr.name = r.str().substr(0, 40);
+            cr.short_code = r.str().substr(0, 6);
+            cr.color = r.color4();
+            cr.max_cap = std::max(0.0f, r.f32());
+            cr.show_in_hud = (r.u8() != 0);
+            if (!r.ok()) return false;
+            if (!cr.id.empty()) st.custom_resource_defs.push_back(std::move(cr));
+        }
+        uint16_t ncr_n = r.u16();
+        if (!r.ok() || ncr_n > 128) return false;
+        st.nation_custom_resources.clear();
+        for (uint16_t i = 0; i < ncr_n; ++i) {
+            NationId nid = r.u16();
+            uint8_t rn = r.u8();
+            if (!r.ok() || rn > 32) return false;
+            for (uint8_t j = 0; j < rn; ++j) {
+                std::string rid = r.str().substr(0, 48);
+                float val = r.f32();
+                if (!r.ok()) return false;
+                if (!rid.empty() && std::isfinite(val)) {
+                    st.nation_custom_resources[nid][rid] = std::max(0.0f, val);
+                }
+            }
+        }
+        uint16_t ds_cnt = r.u16();
+        if (!r.ok() || ds_cnt > 2000) return false;
+        for (uint16_t i = 0; i < ds_cnt; ++i) {
+            TileId tid = r.i32();
+            uint8_t s = r.u8();
+            std::string cid = r.str().substr(0, 48);
+            if (!r.ok()) return false;
+            if (tid >= 0 && tid < static_cast<TileId>(st.tiles.size()) && s < kMaxBuildingSlots) {
+                st.tiles[static_cast<size_t>(tid)].slots[s].custom_id = std::move(cid);
+            }
+        }
+    }
     st.sanitize_divisions();
+    return r.ok();
+}
+
+inline void write_mod_state_delta(ByteWriter& w, const GameState& st,
+                                  NationId for_nation, bool is_spectator,
+                                  uint32_t since_rep_rev, uint32_t since_data_rev,
+                                  bool full_sync) {
+    w.u8(full_sync ? 1 : 0);
+    w.u32(st.replicated_state_rev);
+
+    // Filter replicated keys strictly by private visibility (anti-maphack).
+    std::vector<std::pair<std::string, const ReplicatedModEntry*>> updates;
+    for (const auto& [k, ent] : st.replicated_mod_state) {
+        bool visible = (ent.visibility_nation == 0) ||
+                       (!is_spectator && ent.visibility_nation == for_nation);
+        if (!visible) continue;
+        if (full_sync || ent.rev > since_rep_rev) {
+            updates.emplace_back(k, &ent);
+        }
+    }
+    uint16_t up_cnt = static_cast<uint16_t>(std::min<size_t>(updates.size(), 1024));
+    w.u16(up_cnt);
+    for (uint16_t i = 0; i < up_cnt; ++i) {
+        w.str(updates[i].first);
+        w.str(updates[i].second->value);
+        w.u32(updates[i].second->rev);
+        w.u16(updates[i].second->visibility_nation);
+    }
+
+    std::vector<std::string> tombstones;
+    if (!full_sync) {
+        for (const auto& dk : st.replicated_deleted_keys) {
+            if (dk.rev > since_rep_rev) tombstones.push_back(dk.key);
+        }
+    }
+    uint16_t del_cnt = static_cast<uint16_t>(std::min<size_t>(tombstones.size(), 512));
+    w.u16(del_cnt);
+    for (uint16_t i = 0; i < del_cnt; ++i) {
+        w.str(tombstones[i]);
+    }
+
+    bool send_tn = full_sync || (st.tile_nation_data_rev > since_data_rev);
+    w.u8(send_tn ? 1 : 0);
+    w.u32(st.tile_nation_data_rev);
+    if (send_tn) {
+        uint32_t td_cnt = static_cast<uint32_t>(std::min<size_t>(st.tile_mod_data.size(), 4096));
+        w.u32(td_cnt);
+        uint32_t td_w = 0;
+        for (const auto& [tid, kv] : st.tile_mod_data) {
+            if (td_w++ >= td_cnt) break;
+            w.i32(tid);
+            uint16_t kvn = static_cast<uint16_t>(std::min<size_t>(kv.size(), 32));
+            w.u16(kvn);
+            uint16_t kvw = 0;
+            for (const auto& [k, v] : kv) {
+                if (kvw++ >= kvn) break;
+                w.str(k);
+                w.str(v);
+            }
+        }
+        uint16_t nd_cnt = static_cast<uint16_t>(std::min<size_t>(st.nation_mod_data.size(), 128));
+        w.u16(nd_cnt);
+        uint16_t nd_w = 0;
+        for (const auto& [nid, kv] : st.nation_mod_data) {
+            if (nd_w++ >= nd_cnt) break;
+            w.u16(nid);
+            uint16_t kvn = static_cast<uint16_t>(std::min<size_t>(kv.size(), 64));
+            w.u16(kvn);
+            uint16_t kvw = 0;
+            for (const auto& [k, v] : kv) {
+                if (kvw++ >= kvn) break;
+                w.str(k);
+                w.str(v);
+            }
+        }
+    }
+}
+
+inline bool apply_mod_state_delta(ByteReader& r, GameState& st) {
+    bool full_clear = (r.u8() != 0);
+    uint32_t rep_rev = r.u32();
+    uint16_t up_cnt = r.u16();
+    if (!r.ok() || up_cnt > 1024) return false;
+    if (full_clear) st.replicated_mod_state.clear();
+    for (uint16_t i = 0; i < up_cnt; ++i) {
+        std::string k = r.str().substr(0, 96);
+        std::string v = r.str().substr(0, 2048);
+        uint32_t rev = r.u32();
+        NationId vis = r.u16();
+        if (!r.ok()) return false;
+        if (!k.empty()) {
+            st.replicated_mod_state[k] = ReplicatedModEntry{std::move(v), rev, vis};
+        }
+    }
+    uint16_t del_cnt = r.u16();
+    if (!r.ok() || del_cnt > 512) return false;
+    for (uint16_t i = 0; i < del_cnt; ++i) {
+        std::string dk = r.str();
+        if (!r.ok()) return false;
+        st.replicated_mod_state.erase(dk);
+    }
+    st.replicated_state_rev = rep_rev;
+
+    bool has_tn = (r.u8() != 0);
+    uint32_t tn_rev = r.u32();
+    if (!r.ok()) return false;
+    if (has_tn) {
+        uint32_t td_cnt = r.u32();
+        if (!r.ok() || td_cnt > 4096) return false;
+        st.tile_mod_data.clear();
+        for (uint32_t i = 0; i < td_cnt; ++i) {
+            TileId tid = r.i32();
+            uint16_t kvn = r.u16();
+            if (!r.ok() || kvn > 32) return false;
+            for (uint16_t j = 0; j < kvn; ++j) {
+                std::string k = r.str().substr(0, 64);
+                std::string v = r.str().substr(0, 512);
+                if (!r.ok()) return false;
+                if (tid >= 0 && tid < static_cast<TileId>(st.tiles.size()) && !k.empty()) {
+                    st.tile_mod_data[tid][k] = std::move(v);
+                }
+            }
+        }
+        uint16_t nd_cnt = r.u16();
+        if (!r.ok() || nd_cnt > 128) return false;
+        st.nation_mod_data.clear();
+        for (uint16_t i = 0; i < nd_cnt; ++i) {
+            NationId nid = r.u16();
+            uint16_t kvn = r.u16();
+            if (!r.ok() || kvn > 64) return false;
+            for (uint16_t j = 0; j < kvn; ++j) {
+                std::string k = r.str().substr(0, 64);
+                std::string v = r.str().substr(0, 512);
+                if (!r.ok()) return false;
+                if (!k.empty()) st.nation_mod_data[nid][k] = std::move(v);
+            }
+        }
+        st.tile_nation_data_rev = tn_rev;
+    }
     return r.ok();
 }
 

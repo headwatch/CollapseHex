@@ -832,10 +832,15 @@ bool update_combat_and_capture(GameState& state, float dt) {
         int walls = tile.count_operational(BuildingType::Wall);
         float custom_wall = 0.0f;
         for (const auto& sl : tile.slots) {
-            if (sl.operational && is_custom_building(sl.type)) {
+            if (!sl.operational) continue;
+            if (is_custom_building(sl.type)) {
                 int ci = custom_building_index(sl.type);
                 if (ci >= 0 && ci < 6 && state.custom_buildings[static_cast<size_t>(ci)].active) {
                     custom_wall += state.custom_buildings[static_cast<size_t>(ci)].wall_defense;
+                }
+            } else if (is_dynamic_building(sl.type)) {
+                if (const auto* db = state.find_dynamic_building(sl.custom_id)) {
+                    custom_wall += db->wall_defense;
                 }
             }
         }

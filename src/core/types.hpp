@@ -44,19 +44,56 @@ enum class BuildingType : uint8_t {
     Custom3 = 15,
     Custom4 = 16,
     Custom5 = 17,
-    Custom6 = 18
+    Custom6 = 18,
+    DynamicMod = 19
 };
 
 constexpr int kBuildingTypeCount = 13;
-constexpr int kMaxBuildingTypes = 19;
+constexpr int kMaxBuildingTypes = 20;
 
 inline bool is_custom_building(BuildingType bt) {
     int v = static_cast<int>(bt);
-    return v >= static_cast<int>(BuildingType::Custom1) && v < kMaxBuildingTypes;
+    return v >= static_cast<int>(BuildingType::Custom1) && v <= static_cast<int>(BuildingType::Custom6);
+}
+
+inline bool is_dynamic_building(BuildingType bt) {
+    return bt == BuildingType::DynamicMod;
 }
 
 inline int custom_building_index(BuildingType bt) {
     return static_cast<int>(bt) - static_cast<int>(BuildingType::Custom1);
+}
+
+enum SimSystemFlag : uint32_t {
+    SimSys_None        = 0u,
+    SimSys_Economy     = 1u << 0,
+    SimSys_Production  = 1u << 1,
+    SimSys_Divisions   = 1u << 2,
+    SimSys_Combat      = 1u << 3,
+    SimSys_Logistics   = 1u << 4,
+    SimSys_AirMissiles = 1u << 5,
+    SimSys_Naval       = 1u << 6,
+    SimSys_Diplomacy   = 1u << 7,
+    SimSys_AI          = 1u << 8,
+    SimSys_Victory     = 1u << 9,
+    SimSys_Recruitment = 1u << 10,
+    SimSys_All         = 0x7FFu
+};
+
+inline uint32_t parse_sim_system_flag(const std::string& name) {
+    if (name == "economy") return SimSys_Economy;
+    if (name == "production") return SimSys_Production;
+    if (name == "divisions") return SimSys_Divisions;
+    if (name == "combat") return SimSys_Combat;
+    if (name == "logistics") return SimSys_Logistics;
+    if (name == "air_missiles" || name == "air" || name == "missiles") return SimSys_AirMissiles;
+    if (name == "naval") return SimSys_Naval;
+    if (name == "diplomacy") return SimSys_Diplomacy;
+    if (name == "ai") return SimSys_AI;
+    if (name == "victory") return SimSys_Victory;
+    if (name == "recruitment") return SimSys_Recruitment;
+    if (name == "all") return SimSys_All;
+    return SimSys_None;
 }
 
 enum class MechanicFlag : uint32_t {

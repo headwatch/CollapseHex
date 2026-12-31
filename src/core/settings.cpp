@@ -191,6 +191,7 @@ bool load_settings(AppSettings& out, const std::string& path) {
             else if (key == "vsync") out.vsync = parse_bool(val, out.vsync);
             else if (key == "hud_opacity") out.hud_opacity = std::clamp(std::stof(val), 0.65f, 1.0f);
             else if (key == "show_miniatures") out.show_miniatures = parse_bool(val, out.show_miniatures);
+            else if (key == "allow_mod_shaders") out.allow_mod_shaders = parse_bool(val, out.allow_mod_shaders);
             else if (key == "camera_pan_speed") out.camera_pan_speed = std::clamp(std::stof(val), 0.3f, 3.0f);
             else if (key == "camera_zoom_speed") out.camera_zoom_speed = std::clamp(std::stof(val), 0.3f, 3.0f);
             else if (key == "default_lan_port") {
@@ -237,6 +238,7 @@ bool save_settings(const AppSettings& s, const std::string& path) {
     f << "vsync=" << (s.vsync ? 1 : 0) << "\n";
     f << "hud_opacity=" << std::clamp(s.hud_opacity, 0.65f, 1.0f) << "\n";
     f << "show_miniatures=" << (s.show_miniatures ? 1 : 0) << "\n";
+    f << "allow_mod_shaders=" << (s.allow_mod_shaders ? 1 : 0) << "\n";
     f << "camera_pan_speed=" << std::clamp(s.camera_pan_speed, 0.3f, 3.0f) << "\n";
     f << "camera_zoom_speed=" << std::clamp(s.camera_zoom_speed, 0.3f, 3.0f) << "\n";
     f << "default_lan_port=" << s.default_lan_port << "\n";

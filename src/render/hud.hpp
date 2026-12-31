@@ -125,6 +125,10 @@ struct HudAction {
     std::string mod_widget_id;
     bool mod_ui_submit = false;
     std::string mod_input_value;
+    bool mod_ui_slider = false;
+    float mod_slider_val = 0.0f;
+    bool mod_ui_checkbox = false;
+    bool mod_checkbox_val = false;
 
     bool toggle_stats = false;
     bool toggle_diplomacy = false;
@@ -219,6 +223,8 @@ struct HudState {
     const TextureStore* textures = nullptr;
     const mods::ModUiTheme* theme = nullptr;
     const mods::ModTexturePack* tex_pack = nullptr;
+    const mods::ModHudVisibility* hud_vis = nullptr;
+    const std::vector<mods::ModCanvasCmd>* mod_canvas = nullptr;
     std::vector<std::pair<std::string, Rect>> mod_panel_log_rects;
     NationId diplo_selected_nation = 2;
     std::vector<SaveFileMeta> save_list;
@@ -361,6 +367,9 @@ private:
     void draw_mod_panels(const GameState& state, HudState& hud,
                          UiGlassRenderer& ui, FontRenderer& font,
                          float view_w, float view_h, Vec2 mouse, bool clicked, bool lmb_held, HudAction& act);
+
+    void draw_mod_canvas(HudState& hud, UiGlassRenderer& ui, FontRenderer& font,
+                         float view_w, float view_h);
 };
 
 } // namespace ch

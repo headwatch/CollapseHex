@@ -670,6 +670,129 @@ void write_full_state(ByteWriter& w, const GameState& st) {
         w.u8((o.is_heavy ? 1 : 0) | (o.active ? 2 : 0));
         w.f32(o.progress_timer);
     }
+
+    // Schema v17+: Modding Engine v3 (disabled systems, custom resources, dynamic buildings, mod data, replicated state)
+    w.u32(st.disabled_sim_systems);
+    uint8_t cr_cnt = static_cast<uint8_t>(std::min<size_t>(st.custom_resource_defs.size(), 32));
+    w.u8(cr_cnt);
+    for (uint8_t i = 0; i < cr_cnt; ++i) {
+        const auto& r = st.custom_resource_defs[i];
+        w.str(r.id);
+        w.str(r.name);
+        w.str(r.short_code);
+        w.color4(r.color);
+        w.f32(r.start_amount);
+        w.f32(r.max_cap);
+        w.f32(r.base_rate);
+        w.u8(r.show_in_hud ? 1 : 0);
+    }
+    uint16_t ncr_n = static_cast<uint16_t>(std::min<size_t>(st.nation_custom_resources.size(), 128));
+    w.u16(ncr_n);
+    uint16_t ncr_written = 0;
+    for (const auto& [nid, rmap] : st.nation_custom_resources) {
+        if (ncr_written++ >= ncr_n) break;
+        w.u16(nid);
+        uint8_t r_cnt = static_cast<uint8_t>(std::min<size_t>(rmap.size(), 32));
+        w.u8(r_cnt);
+        uint8_t rw = 0;
+        for (const auto& [rid, val] : rmap) {
+            if (rw++ >= r_cnt) break;
+            w.str(rid);
+            w.f32(val);
+        }
+    }
+    uint8_t db_cnt = static_cast<uint8_t>(std::min<size_t>(st.dynamic_buildings.size(), 64));
+    w.u8(db_cnt);
+    for (uint8_t i = 0; i < db_cnt; ++i) {
+        const auto& b = st.dynamic_buildings[i];
+        w.str(b.id);
+        w.str(b.name);
+        w.str(b.short_code);
+        w.str(b.desc);
+        w.f32(b.metal_cost);
+        w.f32(b.build_time);
+        w.f32(b.energy_upkeep);
+        w.f32(b.energy_prod);
+        w.f32(b.raw_output);
+        w.f32(b.factory_cap);
+        w.f32(b.wall_defense);
+        w.u8((b.requires_coastal ? 1 : 0) | (b.water_only ? 2 : 0));
+        w.color4(b.miniature_color);
+        w.str(b.miniature_shape);
+        w.str(b.icon_texture);
+        uint8_t rc_n = static_cast<uint8_t>(std::min<size_t>(b.resource_costs.size(), 16));
+        w.u8(rc_n);
+        uint8_t rc_w = 0;
+        for (const auto& [rid, amt] : b.resource_costs) {
+            if (rc_w++ >= rc_n) break;
+            w.str(rid);
+            w.f32(amt);
+        }
+        uint8_t rr_n = static_cast<uint8_t>(std::min<size_t>(b.resource_rates.size(), 16));
+        w.u8(rr_n);
+        uint8_t rr_w = 0;
+        for (const auto& [rid, amt] : b.resource_rates) {
+            if (rr_w++ >= rr_n) break;
+            w.str(rid);
+            w.f32(amt);
+        }
+    }
+    std::vector<std::tuple<TileId, uint8_t, std::string>> dyn_slots;
+    for (const auto& t : st.tiles) {
+        for (int s = 0; s < kMaxBuildingSlots; ++s) {
+            if (is_dynamic_building(t.slots[s].type) && !t.slots[s].custom_id.empty()) {
+                dyn_slots.emplace_back(t.id, static_cast<uint8_t>(s), t.slots[s].custom_id);
+            }
+        }
+    }
+    uint32_t ds_cnt = static_cast<uint32_t>(std::min<size_t>(dyn_slots.size(), 10000));
+    w.u32(ds_cnt);
+    for (uint32_t i = 0; i < ds_cnt; ++i) {
+        w.i32(std::get<0>(dyn_slots[i]));
+        w.u8(std::get<1>(dyn_slots[i]));
+        w.str(std::get<2>(dyn_slots[i]));
+    }
+    uint32_t td_cnt = static_cast<uint32_t>(std::min<size_t>(st.tile_mod_data.size(), 4096));
+    w.u32(td_cnt);
+    uint32_t td_w = 0;
+    for (const auto& [tid, kv] : st.tile_mod_data) {
+        if (td_w++ >= td_cnt) break;
+        w.i32(tid);
+        uint16_t kvn = static_cast<uint16_t>(std::min<size_t>(kv.size(), 32));
+        w.u16(kvn);
+        uint16_t kvw = 0;
+        for (const auto& [k, v] : kv) {
+            if (kvw++ >= kvn) break;
+            w.str(k);
+            w.str(v);
+        }
+    }
+    uint16_t nd_cnt = static_cast<uint16_t>(std::min<size_t>(st.nation_mod_data.size(), 128));
+    w.u16(nd_cnt);
+    uint16_t nd_w = 0;
+    for (const auto& [nid, kv] : st.nation_mod_data) {
+        if (nd_w++ >= nd_cnt) break;
+        w.u16(nid);
+        uint16_t kvn = static_cast<uint16_t>(std::min<size_t>(kv.size(), 64));
+        w.u16(kvn);
+        uint16_t kvw = 0;
+        for (const auto& [k, v] : kv) {
+            if (kvw++ >= kvn) break;
+            w.str(k);
+            w.str(v);
+        }
+    }
+    w.u32(st.replicated_state_rev);
+    uint16_t rep_cnt = static_cast<uint16_t>(std::min<size_t>(st.replicated_mod_state.size(), 1024));
+    w.u16(rep_cnt);
+    uint16_t rep_w = 0;
+    for (const auto& [k, ent] : st.replicated_mod_state) {
+        if (rep_w++ >= rep_cnt) break;
+        w.str(k);
+        w.str(ent.value);
+        w.u32(ent.rev);
+        w.u16(ent.visibility_nation);
+    }
 }
 
 uint64_t compute_world_sync_hash(const GameState& st) {
@@ -743,6 +866,8 @@ uint64_t compute_world_sync_hash(const GameState& st) {
         mix_u64(static_cast<uint64_t>(p.status));
         mix_u64(static_cast<uint64_t>(static_cast<int32_t>(p.nap_timer)));
     }
+    mix_u64(static_cast<uint64_t>(st.disabled_sim_systems));
+    mix_u64(static_cast<uint64_t>(st.custom_resource_defs.size()));
     return h;
 }
 
@@ -804,6 +929,7 @@ bool read_full_state(ByteReader& r, GameState& st, uint32_t schema_version) {
             if (schema_version < 12 && raw_bt >= 11 && raw_bt <= 16) {
                 raw_bt = static_cast<uint8_t>(raw_bt + 2); // Map legacy Custom1..6 past StorageDepot/SeaMine.
             }
+            if (raw_bt >= kMaxBuildingTypes) return false;
             sl.type = static_cast<BuildingType>(raw_bt);
             sl.build_progress = r.f32();
             sl.operational = (r.u8() != 0);
@@ -1497,6 +1623,139 @@ bool read_full_state(ByteReader& r, GameState& st, uint32_t schema_version) {
             if (!r.ok()) return false;
         }
         assign_active_recruit_orders(tmp);
+    }
+
+    if (schema_version >= 17 && r.remaining() > 0) {
+        tmp.disabled_sim_systems = r.u32();
+        uint8_t cr_cnt = r.u8();
+        if (!r.ok() || cr_cnt > 32) return false;
+        tmp.custom_resource_defs.clear();
+        tmp.custom_resource_defs.reserve(cr_cnt);
+        for (uint8_t i = 0; i < cr_cnt; ++i) {
+            CustomResourceDef cr;
+            cr.id = r.str().substr(0, 48);
+            cr.name = r.str().substr(0, 40);
+            cr.short_code = r.str().substr(0, 6);
+            cr.color = r.color4();
+            cr.start_amount = std::max(0.0f, r.f32());
+            cr.max_cap = std::max(0.0f, r.f32());
+            cr.base_rate = r.f32();
+            cr.show_in_hud = (r.u8() != 0);
+            if (!r.ok()) return false;
+            if (!cr.id.empty()) tmp.custom_resource_defs.push_back(std::move(cr));
+        }
+        uint16_t ncr_n = r.u16();
+        if (!r.ok() || ncr_n > 128) return false;
+        tmp.nation_custom_resources.clear();
+        for (uint16_t i = 0; i < ncr_n; ++i) {
+            NationId nid = r.u16();
+            uint8_t r_cnt = r.u8();
+            if (!r.ok() || r_cnt > 32) return false;
+            for (uint8_t j = 0; j < r_cnt; ++j) {
+                std::string rid = r.str().substr(0, 48);
+                float val = r.f32();
+                if (!r.ok()) return false;
+                if (!rid.empty() && std::isfinite(val)) {
+                    tmp.nation_custom_resources[nid][rid] = std::max(0.0f, val);
+                }
+            }
+        }
+        uint8_t db_cnt = r.u8();
+        if (!r.ok() || db_cnt > 64) return false;
+        tmp.dynamic_buildings.clear();
+        tmp.dynamic_buildings.reserve(db_cnt);
+        for (uint8_t i = 0; i < db_cnt; ++i) {
+            DynamicBuildingDef b;
+            b.active = true;
+            b.id = r.str().substr(0, 48);
+            b.name = r.str().substr(0, 40);
+            b.short_code = r.str().substr(0, 6);
+            b.desc = r.str().substr(0, 140);
+            b.metal_cost = std::max(0.0f, r.f32());
+            b.build_time = std::max(0.1f, r.f32());
+            b.energy_upkeep = std::max(0.0f, r.f32());
+            b.energy_prod = std::max(0.0f, r.f32());
+            b.raw_output = std::max(0.0f, r.f32());
+            b.factory_cap = std::max(0.0f, r.f32());
+            b.wall_defense = std::max(0.0f, r.f32());
+            uint8_t fl = r.u8();
+            b.requires_coastal = (fl & 1) != 0;
+            b.water_only = (fl & 2) != 0;
+            b.miniature_color = r.color4();
+            b.miniature_shape = r.str().substr(0, 24);
+            b.icon_texture = r.str().substr(0, 48);
+            uint8_t rc_n = r.u8();
+            if (!r.ok() || rc_n > 16) return false;
+            for (uint8_t j = 0; j < rc_n; ++j) {
+                std::string rid = r.str().substr(0, 48);
+                float amt = std::max(0.0f, r.f32());
+                if (!r.ok()) return false;
+                if (!rid.empty()) b.resource_costs[rid] = amt;
+            }
+            uint8_t rr_n = r.u8();
+            if (!r.ok() || rr_n > 16) return false;
+            for (uint8_t j = 0; j < rr_n; ++j) {
+                std::string rid = r.str().substr(0, 48);
+                float amt = r.f32();
+                if (!r.ok()) return false;
+                if (!rid.empty() && std::isfinite(amt)) b.resource_rates[rid] = amt;
+            }
+            if (!b.id.empty()) tmp.dynamic_buildings.push_back(std::move(b));
+        }
+        uint32_t ds_cnt = r.u32();
+        if (!r.ok() || ds_cnt > 10000) return false;
+        for (uint32_t i = 0; i < ds_cnt; ++i) {
+            TileId tid = r.i32();
+            uint8_t s = r.u8();
+            std::string cid = r.str().substr(0, 48);
+            if (!r.ok()) return false;
+            if (tid >= 0 && tid < static_cast<TileId>(tmp.tiles.size()) && s < kMaxBuildingSlots) {
+                tmp.tiles[static_cast<size_t>(tid)].slots[s].custom_id = std::move(cid);
+            }
+        }
+        uint32_t td_cnt = r.u32();
+        if (!r.ok() || td_cnt > 4096) return false;
+        tmp.tile_mod_data.clear();
+        for (uint32_t i = 0; i < td_cnt; ++i) {
+            TileId tid = r.i32();
+            uint16_t kvn = r.u16();
+            if (!r.ok() || kvn > 32) return false;
+            for (uint16_t j = 0; j < kvn; ++j) {
+                std::string k = r.str().substr(0, 64);
+                std::string v = r.str().substr(0, 512);
+                if (!r.ok()) return false;
+                if (tid >= 0 && tid < static_cast<TileId>(tmp.tiles.size()) && !k.empty()) {
+                    tmp.tile_mod_data[tid][k] = std::move(v);
+                }
+            }
+        }
+        uint16_t nd_cnt = r.u16();
+        if (!r.ok() || nd_cnt > 128) return false;
+        tmp.nation_mod_data.clear();
+        for (uint16_t i = 0; i < nd_cnt; ++i) {
+            NationId nid = r.u16();
+            uint16_t kvn = r.u16();
+            if (!r.ok() || kvn > 64) return false;
+            for (uint16_t j = 0; j < kvn; ++j) {
+                std::string k = r.str().substr(0, 64);
+                std::string v = r.str().substr(0, 512);
+                if (!r.ok()) return false;
+                if (!k.empty()) tmp.nation_mod_data[nid][k] = std::move(v);
+            }
+        }
+        tmp.replicated_state_rev = r.u32();
+        uint16_t rep_cnt = r.u16();
+        if (!r.ok() || rep_cnt > 1024) return false;
+        tmp.replicated_mod_state.clear();
+        for (uint16_t i = 0; i < rep_cnt; ++i) {
+            std::string k = r.str().substr(0, 96);
+            std::string v = r.str().substr(0, 2048);
+            uint32_t rev = r.u32();
+            NationId vis = r.u16();
+            if (!r.ok()) return false;
+            if (!k.empty()) tmp.replicated_mod_state[k] = ReplicatedModEntry{std::move(v), rev, vis};
+        }
+        if (td_cnt > 0 || nd_cnt > 0) tmp.tile_nation_data_rev = 1;
     } else if (schema_version == 15) {
         // Migrate legacy v15 per-tile queues into ordered FIFO recruit_orders.
         tmp.recruit_orders.clear();
@@ -1513,6 +1772,139 @@ bool read_full_state(ByteReader& r, GameState& st, uint32_t schema_version) {
             }
         }
         assign_active_recruit_orders(tmp);
+    }
+
+    if (schema_version >= 17 && r.remaining() > 0) {
+        tmp.disabled_sim_systems = r.u32();
+        uint8_t cr_cnt = r.u8();
+        if (!r.ok() || cr_cnt > 32) return false;
+        tmp.custom_resource_defs.clear();
+        tmp.custom_resource_defs.reserve(cr_cnt);
+        for (uint8_t i = 0; i < cr_cnt; ++i) {
+            CustomResourceDef cr;
+            cr.id = r.str().substr(0, 48);
+            cr.name = r.str().substr(0, 40);
+            cr.short_code = r.str().substr(0, 6);
+            cr.color = r.color4();
+            cr.start_amount = std::max(0.0f, r.f32());
+            cr.max_cap = std::max(0.0f, r.f32());
+            cr.base_rate = r.f32();
+            cr.show_in_hud = (r.u8() != 0);
+            if (!r.ok()) return false;
+            if (!cr.id.empty()) tmp.custom_resource_defs.push_back(std::move(cr));
+        }
+        uint16_t ncr_n = r.u16();
+        if (!r.ok() || ncr_n > 128) return false;
+        tmp.nation_custom_resources.clear();
+        for (uint16_t i = 0; i < ncr_n; ++i) {
+            NationId nid = r.u16();
+            uint8_t r_cnt = r.u8();
+            if (!r.ok() || r_cnt > 32) return false;
+            for (uint8_t j = 0; j < r_cnt; ++j) {
+                std::string rid = r.str().substr(0, 48);
+                float val = r.f32();
+                if (!r.ok()) return false;
+                if (!rid.empty() && std::isfinite(val)) {
+                    tmp.nation_custom_resources[nid][rid] = std::max(0.0f, val);
+                }
+            }
+        }
+        uint8_t db_cnt = r.u8();
+        if (!r.ok() || db_cnt > 64) return false;
+        tmp.dynamic_buildings.clear();
+        tmp.dynamic_buildings.reserve(db_cnt);
+        for (uint8_t i = 0; i < db_cnt; ++i) {
+            DynamicBuildingDef b;
+            b.active = true;
+            b.id = r.str().substr(0, 48);
+            b.name = r.str().substr(0, 40);
+            b.short_code = r.str().substr(0, 6);
+            b.desc = r.str().substr(0, 140);
+            b.metal_cost = std::max(0.0f, r.f32());
+            b.build_time = std::max(0.1f, r.f32());
+            b.energy_upkeep = std::max(0.0f, r.f32());
+            b.energy_prod = std::max(0.0f, r.f32());
+            b.raw_output = std::max(0.0f, r.f32());
+            b.factory_cap = std::max(0.0f, r.f32());
+            b.wall_defense = std::max(0.0f, r.f32());
+            uint8_t fl = r.u8();
+            b.requires_coastal = (fl & 1) != 0;
+            b.water_only = (fl & 2) != 0;
+            b.miniature_color = r.color4();
+            b.miniature_shape = r.str().substr(0, 24);
+            b.icon_texture = r.str().substr(0, 48);
+            uint8_t rc_n = r.u8();
+            if (!r.ok() || rc_n > 16) return false;
+            for (uint8_t j = 0; j < rc_n; ++j) {
+                std::string rid = r.str().substr(0, 48);
+                float amt = std::max(0.0f, r.f32());
+                if (!r.ok()) return false;
+                if (!rid.empty()) b.resource_costs[rid] = amt;
+            }
+            uint8_t rr_n = r.u8();
+            if (!r.ok() || rr_n > 16) return false;
+            for (uint8_t j = 0; j < rr_n; ++j) {
+                std::string rid = r.str().substr(0, 48);
+                float amt = r.f32();
+                if (!r.ok()) return false;
+                if (!rid.empty() && std::isfinite(amt)) b.resource_rates[rid] = amt;
+            }
+            if (!b.id.empty()) tmp.dynamic_buildings.push_back(std::move(b));
+        }
+        uint32_t ds_cnt = r.u32();
+        if (!r.ok() || ds_cnt > 10000) return false;
+        for (uint32_t i = 0; i < ds_cnt; ++i) {
+            TileId tid = r.i32();
+            uint8_t s = r.u8();
+            std::string cid = r.str().substr(0, 48);
+            if (!r.ok()) return false;
+            if (tid >= 0 && tid < static_cast<TileId>(tmp.tiles.size()) && s < kMaxBuildingSlots) {
+                tmp.tiles[static_cast<size_t>(tid)].slots[s].custom_id = std::move(cid);
+            }
+        }
+        uint32_t td_cnt = r.u32();
+        if (!r.ok() || td_cnt > 4096) return false;
+        tmp.tile_mod_data.clear();
+        for (uint32_t i = 0; i < td_cnt; ++i) {
+            TileId tid = r.i32();
+            uint16_t kvn = r.u16();
+            if (!r.ok() || kvn > 32) return false;
+            for (uint16_t j = 0; j < kvn; ++j) {
+                std::string k = r.str().substr(0, 64);
+                std::string v = r.str().substr(0, 512);
+                if (!r.ok()) return false;
+                if (tid >= 0 && tid < static_cast<TileId>(tmp.tiles.size()) && !k.empty()) {
+                    tmp.tile_mod_data[tid][k] = std::move(v);
+                }
+            }
+        }
+        uint16_t nd_cnt = r.u16();
+        if (!r.ok() || nd_cnt > 128) return false;
+        tmp.nation_mod_data.clear();
+        for (uint16_t i = 0; i < nd_cnt; ++i) {
+            NationId nid = r.u16();
+            uint16_t kvn = r.u16();
+            if (!r.ok() || kvn > 64) return false;
+            for (uint16_t j = 0; j < kvn; ++j) {
+                std::string k = r.str().substr(0, 64);
+                std::string v = r.str().substr(0, 512);
+                if (!r.ok()) return false;
+                if (!k.empty()) tmp.nation_mod_data[nid][k] = std::move(v);
+            }
+        }
+        tmp.replicated_state_rev = r.u32();
+        uint16_t rep_cnt = r.u16();
+        if (!r.ok() || rep_cnt > 1024) return false;
+        tmp.replicated_mod_state.clear();
+        for (uint16_t i = 0; i < rep_cnt; ++i) {
+            std::string k = r.str().substr(0, 96);
+            std::string v = r.str().substr(0, 2048);
+            uint32_t rev = r.u32();
+            NationId vis = r.u16();
+            if (!r.ok()) return false;
+            if (!k.empty()) tmp.replicated_mod_state[k] = ReplicatedModEntry{std::move(v), rev, vis};
+        }
+        if (td_cnt > 0 || nd_cnt > 0) tmp.tile_nation_data_rev = 1;
     }
 
     for (auto& sh : tmp.naval_units) {

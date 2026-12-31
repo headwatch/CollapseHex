@@ -160,7 +160,11 @@ bool HudRenderer::render(const GameState& state, HudState& hud,
     lmb_held_ = lmb_held;
 
     if (hud.mode == AppMode::Lobby) {
-        draw_lobby(state, hud, world_cfg, ui, font, view_w, view_h, mouse, clicked, lmb_held, lan_host, lan_client, out_action);
+        if (!hud.hud_vis || hud.hud_vis->lobby) {
+            draw_lobby(state, hud, world_cfg, ui, font, view_w, view_h, mouse, clicked, lmb_held, lan_host, lan_client, out_action);
+        }
+        draw_mod_canvas(hud, ui, font, view_w, view_h);
+        draw_mod_panels(state, hud, ui, font, view_w, view_h, mouse, clicked, lmb_held, out_action);
         if (hud.show_save_modal) {
             draw_save_load_modal(state, hud, ui, font, view_w, view_h, mouse, clicked, false,
                                  lan_host.is_running(), lan_host.allow_midgame_join(), out_action);
@@ -171,10 +175,16 @@ bool HudRenderer::render(const GameState& state, HudState& hud,
                                         lan_host.is_running(), lan_host.allow_midgame_join(), out_action);
         }
     } else {
-        draw_top_bar(state, hud, ui, font, view_w, mouse, clicked, out_action);
+        if (!hud.hud_vis || hud.hud_vis->top_bar) {
+            draw_top_bar(state, hud, ui, font, view_w, mouse, clicked, out_action);
+        }
         draw_disconnected_banner(state, hud, ui, font, view_w, mouse, clicked, lan_host, out_action);
-        draw_incoming_proposals(state, hud, ui, font, view_w, mouse, clicked, out_action);
-        draw_bottom_dock(state, hud, ui, font, view_w, view_h, mouse, clicked, zoom_val, out_action);
+        if (!hud.hud_vis || hud.hud_vis->proposals || hud.hud_vis->war_alerts) {
+            draw_incoming_proposals(state, hud, ui, font, view_w, mouse, clicked, out_action);
+        }
+        if (!hud.hud_vis || hud.hud_vis->bottom_dock) {
+            draw_bottom_dock(state, hud, ui, font, view_w, view_h, mouse, clicked, zoom_val, out_action);
+        }
 
         if (hud.show_stats) {
             draw_stats_modal(state, hud, ui, font, view_w, view_h, mouse, clicked, out_action);
@@ -189,12 +199,13 @@ bool HudRenderer::render(const GameState& state, HudState& hud,
         if (hud.show_comp_menu) {
             draw_comp_modal(state, hud, ui, font, view_w, view_h, mouse, clicked, out_action);
         }
-        if (!state.extra_planets.empty()) {
+        if (!state.extra_planets.empty() && (!hud.hud_vis || hud.hud_vis->planet_switcher)) {
             draw_planet_switcher(state, hud, ui, font, view_w, mouse, clicked, out_action);
         }
         if (hud.expanded_div_menu_tile != kInvalidTile) {
             draw_expanded_div_menu(state, hud, ui, font, view_w, view_h, mouse, clicked, out_action);
         }
+        draw_mod_canvas(hud, ui, font, view_w, view_h);
         draw_mod_panels(state, hud, ui, font, view_w, view_h, mouse, clicked, lmb_held, out_action);
 
         // Targeting banner (or interactive Territory Selection toolbar)
@@ -1433,6 +1444,22 @@ void HudRenderer::draw_top_bar(const GameState& state, HudState& hud,
         }
         x += zw + 6;
 
+        // Compact custom mod resource pills (up to 4)
+        int shown_cr = 0;
+        for (const auto& cr : state.custom_resource_defs) {
+            if (!cr.show_in_hud || shown_cr >= 4) continue;
+            float val = state.get_nation_resource(me->id, cr.id);
+            char cbuf[48];
+            std::snprintf(cbuf, sizeof(cbuf), "%s %.0f", cr.short_code.c_str(), val);
+            float cw = std::max(54.0f, font.measure_text(cbuf, 10, true).x + 14.0f);
+            if (x + cw > bar.x + bar.w - 220.0f) break;
+            Rect cpill{x, cy - 11, cw, 22};
+            ui.draw_solid_rect(cpill, 11.0f, cr.color.with_alpha(0.18f), cr.color.with_alpha(0.70f));
+            font.draw_text_centered(cbuf, x + cw * 0.5f, cy, 10, Color4::from_hex(0x0F172A), true);
+            x += cw + 5;
+            ++shown_cr;
+        }
+
         // Forces summary pill
         int air_cnt = 0, ship_cnt = 0;
         for (const auto& a : state.air_units) if (a.owner == hud.player_nation && a.state != AirState::Destroyed) ++air_cnt;
@@ -1511,6 +1538,7 @@ void HudRenderer::draw_incoming_proposals(const GameState& state, HudState& hud,
     int shown = 0;
 
     // War declaration alerts (against player OR against player's ally with Join War action)
+    if (!hud.hud_vis || hud.hud_vis->war_alerts)
     for (auto it = state.diplomacy.war_alerts.rbegin(); it != state.diplomacy.war_alerts.rend(); ++it) {
         if (shown >= 3) break;
         const auto& wa = *it;
@@ -1581,6 +1609,7 @@ void HudRenderer::draw_incoming_proposals(const GameState& state, HudState& hud,
         y += 96.0f;
     }
 
+    if (!hud.hud_vis || hud.hud_vis->proposals)
     for (const auto& pr : state.diplomacy.proposals) {
         if (pr.to != hud.player_nation) continue;
         if (shown >= 3) break;
@@ -2449,7 +2478,7 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
 
             draw_building_icon_ext(ui, state, hud, sl.type, {sr.x + 6, sr.y + 8, 28, 28}, kIconMonoDark, sl.type == BuildingType::None ? 0.34f : 1.0f);
 
-            font.draw_text(state.get_building_short_code(sl.type), sr.x + 38, sr.y + 8, 11, Color4::from_hex(0x0F172A), true);
+            font.draw_text(state.get_slot_short_code(sl), sr.x + 38, sr.y + 8, 11, Color4::from_hex(0x0F172A), true);
             font.draw_text(std::string(tr("Slot ", "Сл. ")) + std::to_string(s + 1), sr.x + 38, sr.y + 23, 9, Color4::from_hex(0x64748B));
             if (sel_tile->owner == hud.player_nation && sl.operational && sl.auto_produce &&
                 (sl.type == BuildingType::Barracks || sl.type == BuildingType::MilitaryFactory ||
@@ -2657,7 +2686,7 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
                     if (cbtn.contains(mouse)) {
                         hud.has_tooltip = true;
                         hud.tooltip_anchor = cbtn;
-                        hud.tooltip_title = std::string(tr("Demolish: ", "Снести: ")) + state.get_building_display_name(sl.type);
+                        hud.tooltip_title = std::string(tr("Demolish: ", "Снести: ")) + state.get_slot_display_name(sl);
                         char rb[64];
                         std::snprintf(rb, sizeof(rb), tr("Refund: +%.0f Metal (40%%)", "Возврат: +%.0f Металла (40%%)"), state.effective_metal_cost(state.get_building_metal_cost(sl.type)) * 0.4f);
                         hud.tooltip_cost = rb;
@@ -3114,6 +3143,7 @@ void HudRenderer::draw_bottom_dock(const GameState& state, HudState& hud,
 
     // ===================== RIGHT SECTION: Diplomacy, Stats, Save/Menu, Speed/3D =====================
     int incoming_cnt = 0;
+    if (!hud.hud_vis || hud.hud_vis->proposals)
     for (const auto& pr : state.diplomacy.proposals) {
         if (pr.to == hud.player_nation) ++incoming_cnt;
     }
@@ -4536,6 +4566,34 @@ void HudRenderer::draw_mod_panels(const GameState& /*state*/, HudState& hud,
                     w.value.clear();
                 }
                 wy += 32.0f;
+            } else if (w.kind == mods::ModWidgetKind::Slider) {
+                if (row_h > 0.0f) { wy += row_h + 6.0f; cur_x = wx; row_h = 0.0f; }
+                char sbuf[96];
+                std::snprintf(sbuf, sizeof(sbuf), "%s: %.2f", w.text.c_str(), w.num_val);
+                font.draw_text(sbuf, wx, wy, 10, Color4::from_hex(0x1E293B), true);
+                wy += 15.0f;
+                float prev_v = w.num_val;
+                ui.draw_slider({wx, wy, max_w, 18.0f}, w.num_val, w.min_val, w.max_val,
+                               mouse, lmb_held, clicked, Color4::from_hex(0x2563EB));
+                if (std::abs(w.num_val - prev_v) > 1e-4f) {
+                    act.mod_ui_slider = true;
+                    act.mod_panel_id = panel.id;
+                    act.mod_widget_id = w.id;
+                    act.mod_slider_val = w.num_val;
+                }
+                wy += 22.0f;
+            } else if (w.kind == mods::ModWidgetKind::Checkbox) {
+                if (row_h > 0.0f) { wy += row_h + 6.0f; cur_x = wx; row_h = 0.0f; }
+                std::string lbl = std::string(w.bool_val ? "[x] " : "[ ] ") + w.text;
+                if (ui.draw_button(font, {wx, wy, max_w, 24.0f}, lbl, mouse, clicked, w.bool_val, true,
+                                   w.bool_val ? Color4::from_hex(0x059669) : Color4::from_hex(0x64748B), 10)) {
+                    w.bool_val = !w.bool_val;
+                    act.mod_ui_checkbox = true;
+                    act.mod_panel_id = panel.id;
+                    act.mod_widget_id = w.id;
+                    act.mod_checkbox_val = w.bool_val;
+                }
+                wy += 28.0f;
             } else if (w.kind == mods::ModWidgetKind::Image) {
                 if (row_h > 0.0f) { wy += row_h + 6.0f; cur_x = wx; row_h = 0.0f; }
                 const auto* tex = (hud.textures && !w.texture_id.empty()) ? hud.textures->get(w.texture_id) : nullptr;
@@ -4581,6 +4639,50 @@ void HudRenderer::draw_mod_panels(const GameState& /*state*/, HudState& hud,
                 ui.draw_solid_rect({lb.x + lb.w - 7.0f, lb.y + 6.0f, 3.0f, track_h}, 1.5f, Color4{0.12f, 0.16f, 0.22f, 0.12f});
                 ui.draw_solid_rect({lb.x + lb.w - 7.0f, thumb_y, 3.0f, thumb_h}, 1.5f, Color4{0.15f, 0.39f, 0.92f, 0.65f});
             }
+        }
+    }
+}
+
+void HudRenderer::draw_mod_canvas(HudState& hud, UiGlassRenderer& ui, FontRenderer& font,
+                                  float /*view_w*/, float /*view_h*/) {
+    if (!hud.mod_canvas || hud.mod_canvas->empty()) return;
+    for (const auto& c : *hud.mod_canvas) {
+        switch (c.kind) {
+            case mods::ModCanvasCmdKind::Rect:
+                ui.draw_solid_rect({c.x, c.y, c.w, c.h}, c.radius, c.color, c.border);
+                break;
+            case mods::ModCanvasCmdKind::GlassPanel:
+                ui.draw_glass_panel({c.x, c.y, c.w, c.h}, c.radius, c.color, c.border, 0.16f);
+                break;
+            case mods::ModCanvasCmdKind::Circle:
+                ui.draw_circle({c.x, c.y}, c.radius, c.color, c.border);
+                break;
+            case mods::ModCanvasCmdKind::Line:
+                ui.draw_capsule_aa({c.x, c.y}, {c.x2, c.y2}, c.stroke * 0.5f, c.color);
+                break;
+            case mods::ModCanvasCmdKind::Triangle:
+                ui.draw_triangle_aa({c.x, c.y}, {c.x2, c.y2}, {c.x3, c.y3}, c.color);
+                break;
+            case mods::ModCanvasCmdKind::Arc:
+                ui.draw_arc_aa({c.x, c.y}, c.radius, c.stroke, c.a0, c.a1, c.color);
+                break;
+            case mods::ModCanvasCmdKind::Text:
+                if (c.centered) font.draw_text_centered(c.text, c.x, c.y, c.font_size, c.color, c.bold);
+                else font.draw_text(c.text, c.x, c.y, c.font_size, c.color, c.bold);
+                break;
+            case mods::ModCanvasCmdKind::Image:
+                if (hud.textures) {
+                    if (const auto* tex = hud.textures->get(c.texture_id); tex && tex->id != 0) {
+                        ui.draw_textured_rect({c.x, c.y, c.w, c.h}, tex->id, c.radius, c.color.a, c.color);
+                    }
+                }
+                break;
+            case mods::ModCanvasCmdKind::ProgressBar:
+                ui.draw_progress_bar({c.x, c.y, c.w, c.h}, c.frac, c.color, c.border);
+                break;
+            case mods::ModCanvasCmdKind::BlockRect:
+                blocked_rects_.push_back({c.x, c.y, c.w, c.h});
+                break;
         }
     }
 }

@@ -66,7 +66,26 @@ bool WorldRenderer::init() {
     return true;
 }
 
+void WorldRenderer::clear_mod_shaders() {
+    mod_post_shaders_.clear();
+}
+
+void WorldRenderer::sync_mod_shaders(const std::vector<mods::ModShaderEntry>& shaders,
+                                     std::vector<std::string>& out_errors) {
+    mod_post_shaders_.clear();
+    for (const auto& se : shaders) {
+        if (se.id.empty() || se.wrapped_frag_src.empty()) continue;
+        gl::ShaderProgram prog;
+        if (!prog.build(shaders::kSkyVert, se.wrapped_frag_src.c_str(), se.id.c_str())) {
+            out_errors.push_back("Shader '" + se.id + "' GLSL compile error");
+            continue;
+        }
+        mod_post_shaders_.emplace(se.id, std::move(prog));
+    }
+}
+
 void WorldRenderer::shutdown() {
+    mod_post_shaders_.clear();
     scene_fbo_.destroy();
     blur_a_.destroy();
     blur_b_.destroy();
@@ -753,18 +772,33 @@ void WorldRenderer::draw_building_miniatures(const GameState& state, const Camer
                     break;
 
                 default:
-                    if (is_custom_building(sl.type)) {
-                        int ci = custom_building_index(sl.type);
-                        if (ci >= 0 && ci < 6 && state.custom_buildings[static_cast<size_t>(ci)].active) {
-                            const auto& cb = state.custom_buildings[static_cast<size_t>(ci)];
-                            Color4 mc = cb.miniature_color;
-                            if (cb.miniature_shape == "tower") {
+                    if (is_custom_building(sl.type) || is_dynamic_building(sl.type)) {
+                        Color4 mc{0.35f, 0.48f, 0.62f, 1.0f};
+                        std::string mshape = "block";
+                        bool valid = false;
+                        if (is_dynamic_building(sl.type)) {
+                            if (const auto* db = state.find_dynamic_building(sl.custom_id)) {
+                                mc = db->miniature_color;
+                                mshape = db->miniature_shape;
+                                valid = true;
+                            }
+                        } else {
+                            int ci = custom_building_index(sl.type);
+                            if (ci >= 0 && ci < 6 && state.custom_buildings[static_cast<size_t>(ci)].active) {
+                                const auto& cb = state.custom_buildings[static_cast<size_t>(ci)];
+                                mc = cb.miniature_color;
+                                mshape = cb.miniature_shape;
+                                valid = true;
+                            }
+                        }
+                        if (valid) {
+                            if (mshape == "tower") {
                                 add_box(t.center, org, bx, by, -unit_s * 0.42f, -unit_s * 0.42f,
                                         unit_s * 0.42f, unit_s * 0.42f, base_alt, base_alt + 1.25f * h_sc, mc, col_light);
-                            } else if (cb.miniature_shape == "dome") {
+                            } else if (mshape == "dome") {
                                 add_prism(t.center, org, bx, by, unit_s * 0.60f, 8, base_alt, base_alt + 0.42f * h_sc, col_stone, mc);
                                 add_cone(t.center, org, bx, by, unit_s * 0.54f, 8, base_alt + 0.42f * h_sc, base_alt + 0.96f * h_sc, mc);
-                            } else if (cb.miniature_shape == "spire") {
+                            } else if (mshape == "spire") {
                                 add_cone(t.center, org, bx, by, unit_s * 0.45f, 6, base_alt, base_alt + 1.55f * h_sc, mc);
                             } else {
                                 add_box(t.center, org, bx, by, -unit_s * 0.65f, -unit_s * 0.55f,
@@ -1192,11 +1226,117 @@ void WorldRenderer::draw_paths_and_arcs(const GameState& state, const Camera& ca
     draw_overlay_lines(flight_arcs, GL_LINES, 3.0f, cam, vp, time_s, 0.0f);
 }
 
-void WorldRenderer::blit_scene_to_screen(int fb_w, int fb_h) {
+void WorldRenderer::draw_mod_world_draws(const GameState& state, const Camera& cam, const Mat4& vp, float time_s,
+                                         const mods::ModManager& mod_mgr) {
+    const auto& cmds = mod_mgr.world_draw_cmds();
+    if (cmds.empty()) return;
+
+    std::vector<BldgVert> mverts;
+    std::vector<LineVert> lverts;
+    std::vector<LineVert> dverts;
+    const size_t nt = state.tiles.size();
+
+    for (const auto& cmd : cmds) {
+        if (cmd.kind == mods::ModWorldDrawKind::Mesh) {
+            if (cmd.tile < 0 || static_cast<size_t>(cmd.tile) >= nt) continue;
+            const auto* mesh = mod_mgr.find_mesh(cmd.asset_id);
+            if (!mesh || mesh->tris.empty()) continue;
+            const TileState& t = state.tiles[static_cast<size_t>(cmd.tile)];
+            Vec3 ref = (std::abs(t.center.y) < 0.9f) ? Vec3{0, 1, 0} : Vec3{1, 0, 0};
+            Vec3 bx = ref.cross(t.center).normalized();
+            Vec3 by = t.center.cross(bx).normalized();
+            float cy = std::cos(cmd.yaw_rad);
+            float sy = std::sin(cmd.yaw_rad);
+            Vec3 rx = bx * cy + by * sy;
+            Vec3 ry = by * cy - bx * sy;
+            float horiz_sc = state.avg_tile_radius * 0.52f * cmd.scale;
+            float alt_sc = 1.6f * cmd.scale;
+            auto xform_pt = [&](const Vec3& p, float& out_alt) -> Vec3 {
+                out_alt = cmd.alt + p.y * alt_sc;
+                return (t.center + rx * (p.x * horiz_sc) + ry * (p.z * horiz_sc)).normalized();
+            };
+            auto xform_n = [&](const Vec3& n) -> Vec3 {
+                Vec3 w = rx * n.x + ry * n.z + t.center * n.y;
+                return (w.len_sq() > 1e-10f) ? w.normalized() : t.center;
+            };
+            for (const auto& tri : mesh->tris) {
+                float a0, a1, a2;
+                Vec3 p0 = xform_pt(tri.p0, a0);
+                Vec3 p1 = xform_pt(tri.p1, a1);
+                Vec3 p2 = xform_pt(tri.p2, a2);
+                Vec3 n0 = xform_n(tri.n0);
+                Vec3 n1 = xform_n(tri.n1);
+                Vec3 n2 = xform_n(tri.n2);
+                mverts.push_back({p0.x, p0.y, p0.z, t.center.x, t.center.y, t.center.z, a0, n0.x, n0.y, n0.z, cmd.color.r, cmd.color.g, cmd.color.b, cmd.color.a});
+                mverts.push_back({p1.x, p1.y, p1.z, t.center.x, t.center.y, t.center.z, a1, n1.x, n1.y, n1.z, cmd.color.r, cmd.color.g, cmd.color.b, cmd.color.a});
+                mverts.push_back({p2.x, p2.y, p2.z, t.center.x, t.center.y, t.center.z, a2, n2.x, n2.y, n2.z, cmd.color.r, cmd.color.g, cmd.color.b, cmd.color.a});
+            }
+        } else if (cmd.kind == mods::ModWorldDrawKind::WorldLine) {
+            if (cmd.tile < 0 || static_cast<size_t>(cmd.tile) >= nt ||
+                cmd.tile2 < 0 || static_cast<size_t>(cmd.tile2) >= nt) continue;
+            const Vec3& a = state.tiles[static_cast<size_t>(cmd.tile)].center;
+            const Vec3& b = state.tiles[static_cast<size_t>(cmd.tile2)].center;
+            auto& dst = cmd.dashed ? dverts : lverts;
+            const int segs = 14;
+            for (int i = 0; i < segs; ++i) {
+                float u0 = static_cast<float>(i) / segs;
+                float u1 = static_cast<float>(i + 1) / segs;
+                Vec3 p0 = slerp_unit(a, b, u0);
+                Vec3 p1 = slerp_unit(a, b, u1);
+                float h0 = 0.35f + cmd.alt * std::sin(u0 * kPi);
+                float h1 = 0.35f + cmd.alt * std::sin(u1 * kPi);
+                dst.push_back({p0.x, p0.y, p0.z, h0, cmd.color.r, cmd.color.g, cmd.color.b, cmd.color.a, u0 * 10.0f});
+                dst.push_back({p1.x, p1.y, p1.z, h1, cmd.color.r, cmd.color.g, cmd.color.b, cmd.color.a, u1 * 10.0f});
+            }
+        }
+    }
+
+    if (!mverts.empty()) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+        glDepthMask(GL_TRUE);
+        bldg_prog_.use();
+        bldg_prog_.set_mat4("u_view_proj", vp.m);
+        bldg_prog_.set_v3("u_right", cam.right().x, cam.right().y, cam.right().z);
+        bldg_prog_.set_v3("u_up", cam.up().x, cam.up().y, cam.up().z);
+        bldg_prog_.set_v3("u_forward", cam.forward().x, cam.forward().y, cam.forward().z);
+        bldg_prog_.set_f("u_morph_t", cam.morph_t());
+        bldg_prog_.set_f("u_lod_alpha", 1.0f);
+        glBindVertexArray(bldg_vao_);
+        glBindBuffer(GL_ARRAY_BUFFER, bldg_vbo_);
+        glBufferData(GL_ARRAY_BUFFER, mverts.size() * sizeof(BldgVert), mverts.data(), GL_STREAM_DRAW);
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(mverts.size()));
+        glBindVertexArray(0);
+    }
+    if (!lverts.empty()) draw_overlay_lines(lverts, GL_LINES, 2.5f, cam, vp, time_s, 0.0f);
+    if (!dverts.empty()) draw_overlay_lines(dverts, GL_LINES, 2.5f, cam, vp, time_s, 2.0f);
+}
+
+void WorldRenderer::blit_scene_to_screen(int fb_w, int fb_h, float time_s, const WorldRenderInput& input) {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, fb_w, fb_h);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
+
+    if (input.allow_mod_shaders && input.mod_mgr && !input.mod_mgr->active_post_shader().shader_id.empty()) {
+        const auto& req = input.mod_mgr->active_post_shader();
+        auto it = mod_post_shaders_.find(req.shader_id);
+        if (it != mod_post_shaders_.end()) {
+            it->second.use();
+            it->second.set_i("u_scene", 0);
+            it->second.set_f("u_time", time_s);
+            it->second.set_v2("u_resolution", static_cast<float>(fb_w), static_cast<float>(fb_h));
+            it->second.set_v4("u_params", req.params[0], req.params[1], req.params[2], req.params[3]);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, scene_fbo_.color_tex);
+            glBindVertexArray(empty_vao_);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glBindVertexArray(0);
+            return;
+        }
+    }
 
     blur_prog_.use();
     blur_prog_.set_i("u_tex", 0);
@@ -1247,6 +1387,11 @@ void WorldRenderer::render_world_and_blur(const GameState& state, const Camera& 
         sky_top = input.theme->sky_top;
         sky_bot = input.theme->sky_bottom;
         halo_col = input.theme->halo_col;
+    }
+    if (input.mod_mgr && input.mod_mgr->has_sky_override()) {
+        sky_top = input.mod_mgr->sky_override_top();
+        sky_bot = input.mod_mgr->sky_override_bot();
+        halo_col = input.mod_mgr->sky_override_halo();
     }
     sky_prog_.set_v3("u_sky_top", sky_top.r, sky_top.g, sky_top.b);
     sky_prog_.set_v3("u_sky_bot", sky_bot.r, sky_bot.g, sky_bot.b);
@@ -1301,6 +1446,9 @@ void WorldRenderer::render_world_and_blur(const GameState& state, const Camera& 
     if (input.show_miniatures) {
         draw_building_miniatures(state, cam, vp);
     }
+    if (input.mod_mgr) {
+        draw_mod_world_draws(state, cam, vp, time_s, *input.mod_mgr);
+    }
     if (!input.in_lobby) {
         draw_paths_and_arcs(state, cam, vp, time_s, input);
     }
@@ -1339,8 +1487,8 @@ void WorldRenderer::render_world_and_blur(const GameState& state, const Camera& 
 
     glBindVertexArray(0);
 
-    // 3. Blit sharp scene_fbo_ to screen
-    blit_scene_to_screen(fb_w, fb_h);
+    // 3. Blit sharp scene_fbo_ to screen (with optional validated mod post shader)
+    blit_scene_to_screen(fb_w, fb_h, time_s, input);
 }
 
 void WorldRenderer::render_world_markers(const GameState& state, const Camera& cam,
@@ -1350,6 +1498,21 @@ void WorldRenderer::render_world_markers(const GameState& state, const Camera& c
     last_div_hits_.clear();
     last_ship_hits_.clear();
     last_cluster_hits_.clear();
+    if (input.mod_mgr && input.textures) {
+        for (const auto& cmd : input.mod_mgr->world_draw_cmds()) {
+            if (cmd.kind != mods::ModWorldDrawKind::Billboard) continue;
+            if (cmd.tile < 0 || cmd.tile >= static_cast<TileId>(state.tiles.size())) continue;
+            const auto* tex = input.textures->get(cmd.asset_id);
+            if (!tex || tex->id == 0) continue;
+            Vec2 px;
+            if (!cam.project_to_screen(state.tiles[static_cast<size_t>(cmd.tile)].center, cmd.alt, view_w, view_h, px)) continue;
+            float sz = cmd.size_px;
+            ui.draw_textured_rect({px.x - sz * 0.5f, px.y - sz * 0.5f, sz, sz}, tex->id, 0.0f, cmd.color.a, cmd.color);
+        }
+    }
+    if (input.mod_mgr && !input.mod_mgr->hud_visibility().markers) {
+        return;
+    }
     if (input.in_lobby) {
         // Only show subtle nation name pins in lobby
         for (const auto& n : state.nations) {

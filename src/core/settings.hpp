@@ -19,6 +19,7 @@ struct AppSettings {
     bool vsync = true;
     float hud_opacity = 0.90f;
     bool show_miniatures = true;
+    bool allow_mod_shaders = true;
     float camera_pan_speed = 1.0f;
     float camera_zoom_speed = 1.0f;
 

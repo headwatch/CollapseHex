@@ -158,6 +158,8 @@ HEADLESS_SRCS=(
     src/mods/json_lite.cpp
     src/mods/mod_manager.cpp
     src/mods/mod_archive.cpp
+    src/mods/mod_shader_validator.cpp
+    src/mods/mod_mesh.cpp
     src/map_gen/goldberg.cpp
     src/map_gen/world_gen.cpp
     src/simulation/pathfinding.cpp

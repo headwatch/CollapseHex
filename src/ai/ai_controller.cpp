@@ -1,4 +1,5 @@
 #include "ai/ai_controller.hpp"
+#include "mods/mod_manager.hpp"
 #include "simulation/combat.hpp"
 #include "simulation/pathfinding.hpp"
 
@@ -55,6 +56,12 @@ bool AiController::has_overseas_theater(const GameState& st, NationId nid, const
 }
 
 void AiController::update(Simulation& sim, float dt) {
+    if (auto* mm = sim.mod_manager()) {
+        mm->hook_on_ai_tick(sim.state(), dt);
+    }
+    if ((sim.state().disabled_sim_systems & SimSys_AI) != 0) {
+        return;
+    }
     const DifficultyDef& diff = get_difficulty_def(sim.state().difficulty);
 
     // Decay pending transport operation TTLs

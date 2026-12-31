@@ -185,8 +185,8 @@ bool SettingsUiRenderer::draw_settings_modal(AppSettings& settings, SettingsUiSt
         const auto& errs = mod_mgr.errors();
 
         char hdr[128];
-        std::snprintf(hdr, sizeof(hdr), tr("Found: %zu | Loaded: %zu | Lua 5.4 (16 MB / 500k ops)",
-                                           "Найдено: %zu | Активно: %zu | Lua 5.4 (16 МБ / 500k ops)"),
+        std::snprintf(hdr, sizeof(hdr), tr("Found: %zu | Loaded: %zu | Lua 5.4 (24 MB / 1M ops)",
+                                           "Найдено: %zu | Активно: %zu | Lua 5.4 (24 МБ / 1M ops)"),
                       avail.size(), mod_mgr.loaded_mods().size());
         font.draw_text(hdr, cx, cy + 4.0f, 11, sub);
         if (ui.draw_button(font, {cx + cw - 128.0f, cy - 2.0f, 128.0f, 24.0f},
@@ -217,6 +217,15 @@ bool SettingsUiRenderer::draw_settings_modal(AppSettings& settings, SettingsUiSt
         if (ui.draw_button(font, {cx, cy, 180.0f, 24.0f}, tr("Open Mods Folder", "Открыть папку модов"),
                            mouse, clicked, false, true, Color4::from_hex(0x475569), 10)) {
             act.open_mods_folder = true;
+            consumed = true;
+        }
+        if (ui.draw_button(font, {cx + 188.0f, cy, 240.0f, 24.0f},
+                           settings.allow_mod_shaders
+                               ? tr("Mod Shaders (GLSL): ON", "Шейдеры модов (GLSL): ВКЛ")
+                               : tr("Mod Shaders (GLSL): OFF", "Шейдеры модов (GLSL): ВЫКЛ"),
+                           mouse, clicked, settings.allow_mod_shaders, true,
+                           settings.allow_mod_shaders ? Color4::from_hex(0x0284C7) : Color4::from_hex(0x64748B), 10)) {
+            settings.allow_mod_shaders = !settings.allow_mod_shaders;
             consumed = true;
         }
         cy += 30.0f;
@@ -353,9 +362,25 @@ bool SettingsUiRenderer::draw_mod_warning_modal(const std::vector<mods::ModDescr
                        Color4::from_hex(0xFFFBEB, 0.98f), Color4::from_hex(0xF59E0B, 0.9f));
     font.draw_text(tr("SECURITY WARNING: Host Requires Mods", "ПРЕДУПРЕЖДЕНИЕ: Хост требует моды"),
                         modal.x + 28.0f, modal.y + 24.0f, 16, Color4::from_hex(0x92400E), true);
-    font.draw_text(tr("Mods are NOT auto-installed. Only download from hosts you trust. Lua runs sandboxed (8 MB / no io/os).",
-                      "Моды НЕ ставятся автоматически. Скачивайте только от доверенных хостов. Lua работает в песочнице."),
+    font.draw_text(tr("Mods are NOT auto-installed. Only download from hosts you trust. Lua runs sandboxed (24 MB / no io/os).",
+                      "Моды НЕ ставятся автоматически. Скачивайте только от доверенных хостов. Lua работает в песочнице (24 МБ)."),
                    modal.x + 28.0f, modal.y + 48.0f, 11, Color4::from_hex(0xB45309));
+    bool any_tc = false, any_shd = false;
+    for (const auto& pm : pending_mods) {
+        if ((pm.caps & mods::ModCap_TotalConversion) != 0 || pm.kind == mods::ModKind::TotalConversion) any_tc = true;
+        if ((pm.caps & mods::ModCap_Shaders) != 0) any_shd = true;
+    }
+    if (any_tc || any_shd) {
+        std::string extra = any_tc && any_shd
+            ? tr("Includes Total Conversion & validated GLSL post-shaders (no loops, toggleable in Settings).",
+                 "Содержит полную конверсию и проверенные GLSL-шейдеры (без циклов, отключаются в Настройках).")
+            : (any_tc
+                ? tr("Includes Total Conversion (replaces gameplay systems / HUD).",
+                     "Содержит полную конверсию (подмена систем / интерфейса).")
+                : tr("Includes validated GLSL post-shaders (no loops, toggleable in Settings).",
+                     "Содержит проверенные GLSL-шейдеры (без циклов, отключаются в Настройках)."));
+        font.draw_text(extra, modal.x + 28.0f, modal.y + 62.0f, 9, Color4::from_hex(0x991B1B), true);
+    }
 
     float y = modal.y + 90.0f;
     int max_show = 4;
@@ -423,8 +448,8 @@ bool SettingsUiRenderer::draw_drop_install_modal(const mods::ModDescriptor& pend
                    " | " + std::to_string(std::max<uint32_t>(1, pending_desc.total_bytes / 1024)) + " KB",
                    modal.x + 22.0f, modal.y + 78.0f, 11, Color4::from_hex(0x475569));
     font.draw_text(source_path, modal.x + 22.0f, modal.y + 104.0f, 10, Color4::from_hex(0x64748B));
-    font.draw_text(tr("Lua scripts run sandboxed (16 MB RAM / no io, os, debug).",
-                      "Скрипты Lua работают в песочнице (16 МБ / без io, os, debug)."),
+    font.draw_text(tr("Lua scripts run sandboxed (24 MB RAM / no io, os, debug).",
+                      "Скрипты Lua работают в песочнице (24 МБ / без io, os, debug)."),
                    modal.x + 22.0f, modal.y + 132.0f, 11, Color4::from_hex(0xB45309));
     if (!pending_desc.description.empty()) {
         font.draw_text(pending_desc.description, modal.x + 22.0f, modal.y + 158.0f, 11, Color4::from_hex(0x334155));

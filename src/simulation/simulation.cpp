@@ -171,6 +171,14 @@ void Simulation::init_from_world(const GeneratedWorld& world, NationId human_nat
         z.metal = std::round(95.0f * rdef.start_res_mult);
         z.energy = clamp_val(std::round(110.0f * rdef.start_res_mult), 0.0f, z.energy_cap);
     }
+    if (mod_mgr_) {
+        mod_mgr_->apply_to_game_state(state_);
+    }
+    for (const auto& cr : state_.custom_resource_defs) {
+        for (const auto& n : state_.nations) {
+            state_.set_nation_resource(n.id, cr.id, cr.start_amount);
+        }
+    }
     tick_economy(0.0f);
     aggregate_nation_stats();
     state_.stats_history.clear();
@@ -196,6 +204,30 @@ void Simulation::new_game(const WorldGenConfig& cfg, NationId human_nation_id) {
         z.metal = std::round(95.0f * rdef.start_res_mult);
         z.energy = clamp_val(std::round(110.0f * rdef.start_res_mult), 0.0f, z.energy_cap);
     }
+    if (mod_mgr_ && mod_mgr_->hook_on_generate_world(state_, cfg)) {
+        const size_t n_tiles = state_.tiles.size();
+        for (size_t i = 0; i < n_tiles; ++i) {
+            auto& t = state_.tiles[i];
+            t.is_coastal = false;
+            if (t.biome == Biome::Water) continue;
+            for (TileId nb : t.neighbors) {
+                if (nb >= 0 && static_cast<size_t>(nb) < n_tiles && state_.tiles[static_cast<size_t>(nb)].biome == Biome::Water) {
+                    t.is_coastal = true;
+                    break;
+                }
+            }
+        }
+        recompute_supply_zones(state_);
+        state_.diplomacy.init_for_nations(state_.nations);
+        for (const auto& cr : state_.custom_resource_defs) {
+            for (const auto& n : state_.nations) {
+                if (state_.nation_custom_resources[n.id].find(cr.id) == state_.nation_custom_resources[n.id].end()) {
+                    state_.set_nation_resource(n.id, cr.id, cr.start_amount);
+                }
+            }
+        }
+        state_.planet_mesh_dirty = true;
+    }
     tick_economy(0.0f);
     aggregate_nation_stats();
     state_.stats_history.clear();
@@ -205,6 +237,11 @@ void Simulation::new_game(const WorldGenConfig& cfg, NationId human_nation_id) {
 }
 
 bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
+    if (mod_mgr_) {
+        auto hr = mod_mgr_->hook_on_command(state_, cmd, issuer);
+        if (hr == mods::CommandHookResult::Vetoed) return false;
+        if (hr == mods::CommandHookResult::Handled) return true;
+    }
     auto unique_div_ids = [](const std::vector<DivisionId>& src) {
         std::vector<DivisionId> out;
         out.reserve(src.size());
@@ -442,8 +479,27 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             auto bt = static_cast<BuildingType>(cmd.sub_type);
             if (!state_.is_building_available(bt)) return false;
 
-            const bool water_only = state_.get_building_water_only(bt);
-            float eff_cost = state_.effective_metal_cost(state_.get_building_metal_cost(bt));
+            const DynamicBuildingDef* dyn_def = (bt == BuildingType::DynamicMod && !cmd.text.empty())
+                                                ? state_.find_dynamic_building(cmd.text)
+                                                : nullptr;
+            if (bt == BuildingType::DynamicMod && !dyn_def) return false;
+
+            const bool water_only = dyn_def ? dyn_def->water_only : state_.get_building_water_only(bt);
+            const bool req_coastal = dyn_def ? dyn_def->requires_coastal : state_.get_building_requires_coastal(bt);
+            const float base_cost = dyn_def ? dyn_def->metal_cost : state_.get_building_metal_cost(bt);
+            float eff_cost = state_.effective_metal_cost(base_cost);
+
+            if (dyn_def) {
+                for (const auto& [rid, rcost] : dyn_def->resource_costs) {
+                    if (state_.get_nation_resource(issuer, rid) + 1e-4f < rcost) return false;
+                }
+            }
+            auto deduct_dyn_res = [&]() {
+                if (!dyn_def) return;
+                for (const auto& [rid, rcost] : dyn_def->resource_costs) {
+                    state_.add_nation_resource(issuer, rid, -rcost);
+                }
+            };
 
             if (water_only) {
                 if (!state_.is_water_adjacent_to_nation(cmd.tile, issuer)) return false;
@@ -462,9 +518,11 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
                 if (!z || z->metal < eff_cost) return false;
 
                 z->metal -= eff_cost;
+                deduct_dyn_res();
                 auto& slot = tile.slots[chosen_slot];
                 slot = BuildingSlot{};
                 slot.type = bt;
+                if (dyn_def) slot.custom_id = dyn_def->id;
                 slot.slot_owner = issuer;
                 slot.build_progress = 0.0f;
                 slot.operational = false;
@@ -475,7 +533,7 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             if (tile.biome == Biome::Water || tile.owner != issuer) return false;
             // Strict stabilization cooldown prevents building right after capture!
             if (tile.stabilization_timer > 0.0f) return false;
-            if (state_.get_building_requires_coastal(bt) && !tile.is_coastal) return false;
+            if (req_coastal && !tile.is_coastal) return false;
 
             // Auto-select requested slot if free, otherwise pick first free slot (0..2)
             int chosen_slot = (cmd.slot >= 0 && cmd.slot < kMaxBuildingSlots &&
@@ -494,9 +552,11 @@ bool Simulation::apply_command(const GameCommand& cmd, NationId issuer) {
             if (!z || z->metal < eff_cost) return false;
 
             z->metal -= eff_cost;
+            deduct_dyn_res();
             auto& slot = tile.slots[chosen_slot];
             slot = BuildingSlot{};
             slot.type = bt;
+            if (dyn_def) slot.custom_id = dyn_def->id;
             slot.slot_owner = issuer;
             slot.build_progress = 0.0f;
             slot.operational = false;
@@ -1561,15 +1621,19 @@ void Simulation::tick_construction_and_production(float dt) {
         }
 
         // Regenerate shared per-hex manpower pool equally for both light and heavy recruitment
-        float regen_mult = (tile.stabilization_timer > 0.0f) ? 0.25f : 1.0f;
-        tile.recruit_pool = std::min(kTileRecruitPoolMax, tile.recruit_pool + kTileRecruitRegenPerSec * regen_mult * dt);
+        if ((state_.disabled_sim_systems & SimSys_Recruitment) == 0) {
+            float regen_mult = (tile.stabilization_timer > 0.0f) ? 0.25f : 1.0f;
+            tile.recruit_pool = std::min(kTileRecruitPoolMax, tile.recruit_pool + kTileRecruitRegenPerSec * regen_mult * dt);
+        }
 
         for (int slot_idx = 0; slot_idx < kMaxBuildingSlots; ++slot_idx) {
             auto& s = tile.slots[slot_idx];
             if (s.nuke_cooldown > 0.0f) s.nuke_cooldown = std::max(0.0f, s.nuke_cooldown - dt);
             if (s.type == BuildingType::None) continue;
             if (!s.operational) {
-                float btime = state_.get_building_build_time(s.type);
+                float btime = is_dynamic_building(s.type)
+                            ? (state_.find_dynamic_building(s.custom_id) ? state_.find_dynamic_building(s.custom_id)->build_time : 6.0f)
+                            : state_.get_building_build_time(s.type);
                 s.build_progress += (dt * eff) / std::max(0.5f, btime);
                 if (s.build_progress >= 1.0f) {
                     s.build_progress = 1.0f;
@@ -1592,11 +1656,11 @@ void Simulation::tick_construction_and_production(float dt) {
                     }
                     if (s.type == BuildingType::Airport || s.type == BuildingType::Seaport ||
                         s.type == BuildingType::MissileSilo || s.type == BuildingType::MilitaryFactory ||
-                        s.type == BuildingType::Reactor || is_custom_building(s.type)) {
+                        s.type == BuildingType::Reactor || is_custom_building(s.type) || is_dynamic_building(s.type)) {
                         if (const auto* nat = state_.find_nation(tile.owner)) {
                             state_.push_history(HistoryCategory::Economy, tile.owner,
                                                 nat->name + tr(" built ", " построила ") +
-                                                state_.get_building_display_name(s.type) +
+                                                state_.get_slot_display_name(s) +
                                                 " (#" + std::to_string(tile.id) + ")");
                         }
                     }
@@ -1759,6 +1823,7 @@ void Simulation::tick_construction_and_production(float dt) {
     }
 
     // Advance building-limited concurrent FIFO recruitment orders.
+    if ((state_.disabled_sim_systems & SimSys_Recruitment) != 0) return;
     assign_active_recruit_orders(state_);
     bool any_completed = false;
     const TileId nt = static_cast<TileId>(state_.tiles.size());
@@ -1857,7 +1922,21 @@ void Simulation::tick_economy(float dt) {
             const TileState& t = state_.tiles[tid];
             for (const auto& s : t.slots) {
                 if (s.type == BuildingType::None || !s.operational) continue;
-                e_upkeep += state_.get_building_energy_upkeep(s.type);
+                e_upkeep += state_.get_slot_energy_upkeep(s);
+                if (is_dynamic_building(s.type)) {
+                    if (const auto* db = state_.find_dynamic_building(s.custom_id)) {
+                        raw_rate += db->raw_output * out_mult * deposit_richness_mult(t.deposit);
+                        fac_cap += db->factory_cap * out_mult;
+                        e_prod += db->energy_prod;
+                        e_cap += db->energy_prod * 9.0f;
+                        if (dt > 0.0f && t.owner != kNeutralNation) {
+                            for (const auto& [rid, rrate] : db->resource_rates) {
+                                state_.add_nation_resource(t.owner, rid, rrate * dt);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if (is_custom_building(s.type)) {
                     int ci = custom_building_index(s.type);
                     if (ci >= 0 && ci < 6 && state_.custom_buildings[static_cast<size_t>(ci)].active) {
@@ -1970,6 +2049,16 @@ void Simulation::tick_economy(float dt) {
         z.metal_net_rate = metal_rate;
         if (z.metal < m_cap) {
             z.metal = std::min(m_cap, z.metal + metal_rate * dt);
+        }
+    }
+    if (dt > 0.0f && !state_.custom_resource_defs.empty()) {
+        for (const auto& n : state_.nations) {
+            if (!n.alive) continue;
+            for (const auto& cr : state_.custom_resource_defs) {
+                if (std::abs(cr.base_rate) > 1e-6f) {
+                    state_.add_nation_resource(n.id, cr.id, cr.base_rate * dt);
+                }
+            }
         }
     }
 }
@@ -2772,26 +2861,28 @@ void Simulation::aggregate_nation_stats() {
             last_alive = n.id;
         }
     }
-    if (state_.nations.size() >= 2 && alive_count == 1) {
-        state_.game_over = true;
-        state_.winner_id = last_alive;
-    } else if (!state_.game_over && state_.rules.match_time_limit_sec > 1.0f &&
-               state_.sim_time >= state_.rules.match_time_limit_sec) {
-        NationId best_id = kNeutralNation;
-        float best_score = -1.0f;
-        for (const auto& n : state_.nations) {
-            if (!n.alive) continue;
-            float score = n.tile_count * 10.0f + n.total_light + 2.5f * n.total_heavy + 0.05f * n.total_metal;
-            if (score > best_score) {
-                best_score = score;
-                best_id = n.id;
+    if ((state_.disabled_sim_systems & SimSys_Victory) == 0) {
+        if (state_.nations.size() >= 2 && alive_count == 1) {
+            state_.game_over = true;
+            state_.winner_id = last_alive;
+        } else if (!state_.game_over && state_.rules.match_time_limit_sec > 1.0f &&
+                   state_.sim_time >= state_.rules.match_time_limit_sec) {
+            NationId best_id = kNeutralNation;
+            float best_score = -1.0f;
+            for (const auto& n : state_.nations) {
+                if (!n.alive) continue;
+                float score = n.tile_count * 10.0f + n.total_light + 2.5f * n.total_heavy + 0.05f * n.total_metal;
+                if (score > best_score) {
+                    best_score = score;
+                    best_id = n.id;
+                }
             }
-        }
-        state_.game_over = true;
-        state_.winner_id = best_id;
-        if (const auto* wn = state_.find_nation(best_id)) {
-            state_.push_history(HistoryCategory::Diplomacy, best_id,
-                                "Лимит времени матча: победила " + wn->name + " по очкам!");
+            state_.game_over = true;
+            state_.winner_id = best_id;
+            if (const auto* wn = state_.find_nation(best_id)) {
+                state_.push_history(HistoryCategory::Diplomacy, best_id,
+                                    "Лимит времени матча: победила " + wn->name + " по очкам!");
+            }
         }
     }
 }
@@ -2800,37 +2891,54 @@ void Simulation::step(float dt) {
     dt = clamp_val(dt, 0.0f, 0.1f);
     if (dt <= 0.0f) return;
 
+    const uint32_t dis = state_.disabled_sim_systems;
     state_.sim_time += dt;
     state_.tick_count += 1;
-    state_.diplomacy.tick(state_, dt);
-    tick_construction_and_production(dt);
-    tick_economy(dt);
-    const ZoneId zone_gen_after_econ = state_.next_zone_id;
-    update_logistics(state_, dt);
-    tick_divisions(dt);
-    std::vector<NationId> prev_owners;
-    if (mod_mgr_) {
-        prev_owners.reserve(state_.tiles.size());
-        for (const auto& t : state_.tiles) prev_owners.push_back(t.owner);
+    if ((dis & SimSys_Diplomacy) == 0) {
+        state_.diplomacy.tick(state_, dt);
     }
-    bool flipped = update_combat_and_capture(state_, dt);
-    if (flipped) {
+    if ((dis & SimSys_Production) == 0) {
+        tick_construction_and_production(dt);
+    }
+    if ((dis & SimSys_Economy) == 0) {
+        tick_economy(dt);
+    }
+    const ZoneId zone_gen_after_econ = state_.next_zone_id;
+    if ((dis & SimSys_Logistics) == 0) {
+        update_logistics(state_, dt);
+    }
+    if ((dis & SimSys_Divisions) == 0) {
+        tick_divisions(dt);
+    }
+    if ((dis & SimSys_Combat) == 0) {
+        std::vector<NationId> prev_owners;
         if (mod_mgr_) {
-            for (size_t i = 0; i < state_.tiles.size(); ++i) {
-                if (state_.tiles[i].owner != prev_owners[i]) {
-                    mod_mgr_->hook_on_tile_captured(state_, static_cast<TileId>(i),
-                                                    state_.tiles[i].owner, prev_owners[i]);
+            prev_owners.reserve(state_.tiles.size());
+            for (const auto& t : state_.tiles) prev_owners.push_back(t.owner);
+        }
+        bool flipped = update_combat_and_capture(state_, dt);
+        if (flipped) {
+            if (mod_mgr_) {
+                for (size_t i = 0; i < state_.tiles.size(); ++i) {
+                    if (state_.tiles[i].owner != prev_owners[i]) {
+                        mod_mgr_->hook_on_tile_captured(state_, static_cast<TileId>(i),
+                                                        state_.tiles[i].owner, prev_owners[i]);
+                    }
                 }
             }
+            recompute_supply_zones(state_);
         }
-        recompute_supply_zones(state_);
     }
-    tick_air_and_missiles(dt);
-    tick_naval(dt);
+    if ((dis & SimSys_AirMissiles) == 0) {
+        tick_air_and_missiles(dt);
+    }
+    if ((dis & SimSys_Naval) == 0) {
+        tick_naval(dt);
+    }
     tick_planets_and_custom_units(dt);
     tick_vfx(dt);
     state_.sanitize_divisions();
-    if (state_.next_zone_id != zone_gen_after_econ) {
+    if ((dis & SimSys_Economy) == 0 && state_.next_zone_id != zone_gen_after_econ) {
         tick_economy(0.0f);
     }
     aggregate_nation_stats();
@@ -2842,6 +2950,7 @@ void Simulation::step(float dt) {
                 mod_mgr_->hook_on_nuke_detonate(state_, ne.target, ne.attacker);
             }
         }
+        mod_mgr_->hook_on_sim_tick(state_, dt);
         mod_mgr_->hook_on_tick(state_, dt);
     }
     if (state_.sim_time >= state_.next_stats_sample_time) {

@@ -27,6 +27,7 @@ struct BuildingSlot {
     uint8_t auto_unit_type = 0;           // Airport: AirUnitType (0..2); Seaport: NavalUnitType (0..2)
     uint8_t auto_limit = 0;               // 0 = unlimited; Barracks/MilFac: max own divs on hex; Airport/Seaport: 1..5 in slot; Silo: max warheads
     float auto_metal_reserve = 0.0f;      // min Metal kept in SupplyZone before auto-spending
+    std::string custom_id;                // identifier for BuildingType::DynamicMod
 };
 
 struct CaptureContribution {
@@ -335,6 +336,50 @@ struct CustomBuildingDef {
     std::string miniature_shape = "block";
 };
 
+struct CustomResourceDef {
+    std::string id;
+    std::string name;
+    std::string short_code = "RS";
+    Color4 color{0.95f, 0.65f, 0.12f, 1.0f};
+    float start_amount = 0.0f;
+    float max_cap = 0.0f; // 0 = unlimited
+    float base_rate = 0.0f;
+    bool show_in_hud = true;
+};
+
+struct DynamicBuildingDef {
+    bool active = true;
+    std::string id;
+    std::string name;
+    std::string short_code = "MD";
+    std::string desc;
+    float metal_cost = 90.0f;
+    float build_time = 6.0f;
+    float energy_upkeep = 2.0f;
+    float energy_prod = 0.0f;
+    float raw_output = 0.0f;
+    float factory_cap = 0.0f;
+    float wall_defense = 0.0f;
+    bool requires_coastal = false;
+    bool water_only = false;
+    Color4 miniature_color{0.35f, 0.48f, 0.62f, 1.0f};
+    std::string miniature_shape = "block";
+    std::string icon_texture;
+    std::unordered_map<std::string, float> resource_costs;
+    std::unordered_map<std::string, float> resource_rates;
+};
+
+struct ReplicatedModEntry {
+    std::string value;
+    uint32_t rev = 0;
+    NationId visibility_nation = 0; // 0 = public, else only visible to this nation
+};
+
+struct DeletedModKey {
+    std::string key;
+    uint32_t rev = 0;
+};
+
 struct ModUnitTypeDef {
     std::string id;
     std::string name;
@@ -556,9 +601,139 @@ struct GameState {
 
     std::array<CustomBuildingDef, 6> custom_buildings{};
     std::array<CustomBuildingDef, kBuildingTypeCount> vanilla_building_overrides{};
+    std::vector<DynamicBuildingDef> dynamic_buildings;
+    std::vector<CustomResourceDef> custom_resource_defs;
+    std::unordered_map<NationId, std::unordered_map<std::string, float>> nation_custom_resources;
+    uint32_t disabled_sim_systems = 0;
+    std::unordered_map<TileId, std::unordered_map<std::string, std::string>> tile_mod_data;
+    std::unordered_map<NationId, std::unordered_map<std::string, std::string>> nation_mod_data;
+    std::unordered_map<std::string, ReplicatedModEntry> replicated_mod_state;
+    std::vector<DeletedModKey> replicated_deleted_keys;
+    uint32_t replicated_state_rev = 0;
+    uint32_t tile_nation_data_rev = 0;
+    bool mod_pause_req_dirty = false;
+    bool mod_pause_req = false;
+    int mod_speed_req = 0;
     std::vector<ModVfxRuntimeDef> mod_vfx_defs;
     std::vector<CustomVfxInstance> custom_vfx;
     std::vector<std::string> pending_sound_cues;
+
+    DynamicBuildingDef* find_dynamic_building(const std::string& id) {
+        for (auto& b : dynamic_buildings) {
+            if (b.id == id) return &b;
+        }
+        return nullptr;
+    }
+    const DynamicBuildingDef* find_dynamic_building(const std::string& id) const {
+        for (const auto& b : dynamic_buildings) {
+            if (b.id == id) return &b;
+        }
+        return nullptr;
+    }
+    bool register_dynamic_building(const DynamicBuildingDef& def) {
+        if (def.id.empty()) return false;
+        if (auto* existing = find_dynamic_building(def.id)) {
+            *existing = def;
+            existing->active = true;
+            return true;
+        }
+        if (dynamic_buildings.size() >= 64) return false;
+        DynamicBuildingDef cp = def;
+        cp.active = true;
+        dynamic_buildings.push_back(std::move(cp));
+        return true;
+    }
+
+    CustomResourceDef* find_custom_resource(const std::string& id) {
+        for (auto& r : custom_resource_defs) {
+            if (r.id == id) return &r;
+        }
+        return nullptr;
+    }
+    const CustomResourceDef* find_custom_resource(const std::string& id) const {
+        for (const auto& r : custom_resource_defs) {
+            if (r.id == id) return &r;
+        }
+        return nullptr;
+    }
+    bool register_custom_resource(const CustomResourceDef& def) {
+        if (def.id.empty()) return false;
+        if (auto* existing = find_custom_resource(def.id)) {
+            *existing = def;
+            return true;
+        }
+        if (custom_resource_defs.size() >= 32) return false;
+        custom_resource_defs.push_back(def);
+        return true;
+    }
+
+    float get_nation_resource(NationId nid, const std::string& id) const {
+        auto nit = nation_custom_resources.find(nid);
+        if (nit == nation_custom_resources.end()) return 0.0f;
+        auto rit = nit->second.find(id);
+        return (rit != nit->second.end()) ? rit->second : 0.0f;
+    }
+    void set_nation_resource(NationId nid, const std::string& id, float val) {
+        if (!std::isfinite(val)) return;
+        float clamped = std::max(0.0f, val);
+        if (const auto* def = find_custom_resource(id); def && def->max_cap > 0.0f) {
+            clamped = std::min(clamped, def->max_cap);
+        }
+        nation_custom_resources[nid][id] = clamped;
+    }
+    void add_nation_resource(NationId nid, const std::string& id, float delta) {
+        if (!std::isfinite(delta)) return;
+        set_nation_resource(nid, id, get_nation_resource(nid, id) + delta);
+    }
+
+    bool set_replicated_mod_value(const std::string& key, const std::string& val, NationId visibility_nation = 0) {
+        if (key.empty() || key.size() > 96 || val.size() > 2048) return false;
+        auto it = replicated_mod_state.find(key);
+        if (it == replicated_mod_state.end() && replicated_mod_state.size() >= 1024) return false;
+        ++replicated_state_rev;
+        replicated_mod_state[key] = ReplicatedModEntry{val, replicated_state_rev, visibility_nation};
+        return true;
+    }
+    bool erase_replicated_mod_value(const std::string& key) {
+        auto it = replicated_mod_state.find(key);
+        if (it == replicated_mod_state.end()) return false;
+        replicated_mod_state.erase(it);
+        ++replicated_state_rev;
+        if (replicated_deleted_keys.size() >= 512) {
+            replicated_deleted_keys.erase(replicated_deleted_keys.begin());
+        }
+        replicated_deleted_keys.push_back(DeletedModKey{key, replicated_state_rev});
+        return true;
+    }
+
+    std::string get_slot_display_name(const BuildingSlot& sl) const {
+        if (is_dynamic_building(sl.type)) {
+            if (const auto* def = find_dynamic_building(sl.custom_id)) return def->name;
+            return sl.custom_id.empty() ? std::string("Mod Building") : sl.custom_id;
+        }
+        return get_building_display_name(sl.type);
+    }
+    std::string get_slot_short_code(const BuildingSlot& sl) const {
+        if (is_dynamic_building(sl.type)) {
+            if (const auto* def = find_dynamic_building(sl.custom_id)) return def->short_code;
+            return "MD";
+        }
+        return get_building_short_code(sl.type);
+    }
+    std::string get_slot_desc(const BuildingSlot& sl) const {
+        if (is_dynamic_building(sl.type)) {
+            if (const auto* def = find_dynamic_building(sl.custom_id)) return def->desc;
+            return "Dynamic building added by a mod";
+        }
+        return get_building_desc(sl.type);
+    }
+    float get_slot_energy_upkeep(const BuildingSlot& sl) const {
+        if (is_dynamic_building(sl.type)) {
+            if (const auto* def = find_dynamic_building(sl.custom_id)) return def->energy_upkeep;
+            return 0.0f;
+        }
+        return get_building_energy_upkeep(sl.type);
+    }
 
     bool is_building_available(BuildingType bt) const {
         if (bt == BuildingType::None) return false;
@@ -566,6 +741,7 @@ struct GameState {
             int idx = custom_building_index(bt);
             return idx >= 0 && idx < 6 && custom_buildings[static_cast<size_t>(idx)].active;
         }
+        if (is_dynamic_building(bt)) return !dynamic_buildings.empty();
         return static_cast<int>(bt) < kBuildingTypeCount && !rules.is_building_disabled(bt);
     }
 

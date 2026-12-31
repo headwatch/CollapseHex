@@ -719,6 +719,7 @@ void LanHost::send_lobby_world_to(ClientSlot& c, const Simulation& sim) {
 
 void LanHost::send_full_reload_to(ClientSlot& c, const Simulation& sim) {
     if (c.closing || !is_valid_socket(c.fd)) return;
+    c.needs_full_mod_sync = true;
     ByteWriter payload;
     write_full_state(payload, sim.state());
     ByteWriter w;
@@ -827,6 +828,7 @@ void LanHost::send_mod_manifest_to(ClientSlot& c, const std::vector<mods::ModDes
         w.str(m.sha256);
         w.u32(m.total_bytes);
         w.u32(m.caps);
+        w.u8(static_cast<uint8_t>(m.kind));
     }
     queue_and_flush(c, build_frame(MsgType::S2C_ModManifestList, w.data()));
 }
@@ -1007,6 +1009,7 @@ void LanHost::tick(float dt, Simulation& sim, bool game_started, const WorldGenC
         c.cmd_tokens = std::min(40.0f, c.cmd_tokens + dt * 25.0f);
         c.diplo_tokens = std::min(5.0f, c.diplo_tokens + dt * 0.5f);
         c.mod_msg_tokens = std::min(20.0f, c.mod_msg_tokens + dt * 12.0f);
+        c.mod_msg_bytes_budget = std::min(65536.0f, c.mod_msg_bytes_budget + dt * 65536.0f);
 
         bool closed = false;
         bool got_data = false;
@@ -1132,6 +1135,7 @@ void LanHost::tick(float dt, Simulation& sim, bool game_started, const WorldGenC
                             c.is_spectator = true;
                             c.nation_id = 0;
                             c.is_ready = false;
+                            c.needs_full_mod_sync = true;
                             lobby_dirty = true;
                         } else {
                             bool taken = (!host_spectator_ && want == host_nation_);
@@ -1154,6 +1158,7 @@ void LanHost::tick(float dt, Simulation& sim, bool game_started, const WorldGenC
                                 c.is_spectator = false;
                                 c.nation_id = want;
                                 c.is_ready = false;
+                                c.needs_full_mod_sync = true;
                                 if (auto* new_n = sim.state().find_nation(want)) {
                                     new_n->controller = ControllerType::Human;
                                     new_n->controller_peer_id = c.peer_id;
@@ -1194,6 +1199,7 @@ void LanHost::tick(float dt, Simulation& sim, bool game_started, const WorldGenC
                             c.is_spectator = true;
                             c.nation_id = 0;
                             c.is_ready = false;
+                            c.needs_full_mod_sync = true;
                             lobby_dirty = true;
                         } else {
                             NationId picked = pick_unclaimed_nation(sim, c.peer_id, game_started);
@@ -1227,10 +1233,12 @@ void LanHost::tick(float dt, Simulation& sim, bool game_started, const WorldGenC
                     std::string tag = r.str();
                     std::string msg_payload = r.str();
                     if (!r.ok() || mod_id.empty() || mod_id.size() > 48 || !mods::is_safe_mod_id(mod_id) ||
-                        tag.empty() || tag.size() > 48 || msg_payload.size() > 2048) {
+                        tag.empty() || tag.size() > 48 || msg_payload.size() > 8192) {
                         continue;
                     }
+                    if (c.mod_msg_bytes_budget < static_cast<float>(msg_payload.size())) continue;
                     c.mod_msg_tokens -= 1.0f;
+                    c.mod_msg_bytes_budget -= static_cast<float>(msg_payload.size());
                     if (incoming_mod_msgs_.size() < 64) {
                         incoming_mod_msgs_.push_back({c.peer_id, false, std::move(mod_id),
                                                       std::move(tag), std::move(msg_payload)});
@@ -1311,6 +1319,26 @@ void LanHost::tick(float dt, Simulation& sim, bool game_started, const WorldGenC
         }
     }
 
+    // Replicate filtered mod state deltas (public + per-nation private visibility)
+    if (connected_clients() > 0) {
+        const auto& st = sim.state();
+        for (auto& c : clients_) {
+            if (c.closing || c.awaiting_hello || c.awaiting_mods || !is_valid_socket(c.fd)) continue;
+            bool need_delta = c.needs_full_mod_sync ||
+                              (st.replicated_state_rev > c.last_replicated_rev) ||
+                              (st.tile_nation_data_rev > c.last_tile_nation_data_rev);
+            if (!need_delta || c.tx_buf.size() > kSnapshotBackpressureBytes) continue;
+            ByteWriter dw;
+            write_mod_state_delta(dw, st, c.nation_id, c.is_spectator,
+                                  c.last_replicated_rev, c.last_tile_nation_data_rev,
+                                  c.needs_full_mod_sync);
+            queue_and_flush(c, build_frame(MsgType::S2C_ModStateDelta, dw.data()));
+            c.last_replicated_rev = st.replicated_state_rev;
+            c.last_tile_nation_data_rev = st.tile_nation_data_rev;
+            c.needs_full_mod_sync = false;
+        }
+    }
+
     for (auto& c : clients_) {
         if (c.closing || !is_valid_socket(c.fd) || c.tx_buf.empty()) continue;
         bool dead = false;
@@ -1324,7 +1352,7 @@ void LanHost::tick(float dt, Simulation& sim, bool game_started, const WorldGenC
 
 void LanHost::send_mod_msg_broadcast(const std::string& mod_id, const std::string& tag, const std::string& payload) {
     if (!is_valid_socket(listen_fd_) || mod_id.empty() || mod_id.size() > 48 ||
-        !mods::is_safe_mod_id(mod_id) || tag.empty() || tag.size() > 48 || payload.size() > 2048) {
+        !mods::is_safe_mod_id(mod_id) || tag.empty() || tag.size() > 48 || payload.size() > 8192) {
         return;
     }
     ByteWriter w;
@@ -1341,7 +1369,7 @@ void LanHost::send_mod_msg_broadcast(const std::string& mod_id, const std::strin
 void LanHost::send_mod_msg_to(uint32_t peer_id, const std::string& mod_id, const std::string& tag,
                               const std::string& payload) {
     if (!is_valid_socket(listen_fd_) || mod_id.empty() || mod_id.size() > 48 ||
-        !mods::is_safe_mod_id(mod_id) || tag.empty() || tag.size() > 48 || payload.size() > 2048) {
+        !mods::is_safe_mod_id(mod_id) || tag.empty() || tag.size() > 48 || payload.size() > 8192) {
         return;
     }
     ByteWriter w;
@@ -1354,6 +1382,20 @@ void LanHost::send_mod_msg_to(uint32_t peer_id, const std::string& mod_id, const
         queue_and_flush(c, frame);
         break;
     }
+}
+
+std::unordered_map<uint32_t, NationId> LanHost::collect_peer_nations() const {
+    std::unordered_map<uint32_t, NationId> out;
+    if (!host_spectator_ && host_nation_ != kNeutralNation) {
+        out[kPeerHost] = host_nation_;
+    }
+    for (const auto& c : clients_) {
+        if (!c.closing && !c.awaiting_hello && !c.awaiting_mods && is_valid_socket(c.fd) &&
+            !c.is_spectator && c.nation_id != kNeutralNation) {
+            out[c.peer_id] = c.nation_id;
+        }
+    }
+    return out;
 }
 
 std::vector<IncomingModNetMsg> LanHost::drain_incoming_mod_msgs() {
@@ -1648,7 +1690,7 @@ void LanClient::send_command(const GameCommand& cmd) {
 
 void LanClient::send_mod_msg_to_host(const std::string& mod_id, const std::string& tag, const std::string& payload) {
     if (!is_connected() || mod_id.empty() || mod_id.size() > 48 || !mods::is_safe_mod_id(mod_id) ||
-        tag.empty() || tag.size() > 48 || payload.size() > 2048) {
+        tag.empty() || tag.size() > 48 || payload.size() > 8192) {
         return;
     }
     ByteWriter w;
@@ -1874,6 +1916,10 @@ bool LanClient::tick(float dt, Simulation& sim, bool& out_snapshot_applied, bool
                     d.sha256 = r.str();
                     d.total_bytes = r.u32();
                     d.caps = r.u32();
+                    if (r.remaining() >= 1) {
+                        uint8_t kv = r.u8();
+                        d.kind = (kv == 1) ? mods::ModKind::TotalConversion : mods::ModKind::Addon;
+                    }
                     if (!r.ok()) break;
                     pending_mods_.push_back(std::move(d));
                 }
@@ -1944,11 +1990,13 @@ bool LanClient::tick(float dt, Simulation& sim, bool& out_snapshot_applied, bool
             std::string tag = r.str();
             std::string msg_payload = r.str();
             if (r.ok() && !mod_id.empty() && mod_id.size() <= 48 && mods::is_safe_mod_id(mod_id) &&
-                !tag.empty() && tag.size() <= 48 && msg_payload.size() <= 2048 &&
+                !tag.empty() && tag.size() <= 48 && msg_payload.size() <= 8192 &&
                 incoming_mod_msgs_.size() < 64) {
                 incoming_mod_msgs_.push_back({kPeerHost, true, std::move(mod_id),
                                               std::move(tag), std::move(msg_payload)});
             }
+        } else if (mt == MsgType::S2C_ModStateDelta) {
+            apply_mod_state_delta(r, sim.state());
         } else if (mt == MsgType::S2C_Kicked) {
             std::string reason = r.str();
             close_with_error(reason.empty() ? "Хост исключил вас из комнаты" : reason);

@@ -65,6 +65,10 @@ struct ClientSlot {
     float cmd_tokens = 40.0f;
     float diplo_tokens = 5.0f;
     float mod_msg_tokens = 20.0f;
+    float mod_msg_bytes_budget = 65536.0f;
+    uint32_t last_replicated_rev = 0;
+    uint32_t last_tile_nation_data_rev = 0;
+    bool needs_full_mod_sync = true;
     std::vector<uint8_t> rx_buf;
     std::vector<uint8_t> tx_buf;
 };
@@ -137,6 +141,7 @@ public:
     void send_mod_msg_broadcast(const std::string& mod_id, const std::string& tag, const std::string& payload);
     void send_mod_msg_to(uint32_t peer_id, const std::string& mod_id, const std::string& tag, const std::string& payload);
     std::vector<IncomingModNetMsg> drain_incoming_mod_msgs();
+    std::unordered_map<uint32_t, NationId> collect_peer_nations() const;
 
 private:
     SocketHandle listen_fd_ = kInvalidSocket;
